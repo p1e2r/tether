@@ -8,8 +8,9 @@ RUN sed -i 's#members = .*#members = ["crates/tether-proto", "crates/tetherd"]#'
  && cargo build --release -p tetherd
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
- && useradd -r -u 10001 -d /data tether && mkdir -p /data && chown tether /data
+# CA roots for outbound TLS (sign-in providers later), taken from the build image.
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+RUN useradd -r -u 10001 -d /data tether && mkdir -p /data && chown tether /data
 COPY --from=build /src/target/release/tetherd /usr/local/bin/tetherd
 USER tether
 ENV TETHER_DATA=/data TETHER_BIND=0.0.0.0:21800

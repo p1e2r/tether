@@ -100,6 +100,10 @@ fn apply(e: &mut Enigo, ctl: &Control, held: &mut Vec<Key>, m: Msg) -> Result<()
 
 /// Image pixels -> injector coordinates (handles HiDPI scaling).
 fn scale(g: &Geometry, x: i32, y: i32) -> (i32, i32) {
+    if g.img_w == 0 {
+        // Nothing captured yet: pass the position through unchanged.
+        return (x, y);
+    }
     let x = x.clamp(0, g.img_w.max(1) as i32 - 1);
     let y = y.clamp(0, g.img_h.max(1) as i32 - 1);
     if g.img_w == 0 || g.img_w == g.mon_w {

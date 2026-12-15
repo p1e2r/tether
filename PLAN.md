@@ -15,7 +15,8 @@ It is built in rounds. Each round ends with a working, tested build.
 - **tetherd**: the server. One HTTP port (default 21800) serves the rendezvous
   service, the relay and (later) the web console and API, so it works behind a
   reverse proxy or a Cloudflare tunnel. SQLite storage. Docker image.
-- **tether**: the desktop app for macOS, Windows and Linux, with a small egui UI.
+- **tether**: the desktop app for macOS, Windows and Linux, with a small native UI built on GPUI
+  (the UI framework from the Zed editor, written in Rust).
   The same app shares its own screen (host) and controls other computers.
 
 The relay only ever sees ciphertext. The controller pins the host's public key,
@@ -25,16 +26,16 @@ which it gets from the server, and shows its fingerprint.
 
 ### Core (RustDesk free features)
 
-- [ ] Connect by 9-digit ID through the server
-- [ ] One-time password, refreshed after each session
-- [ ] Permanent password for unattended access
-- [ ] End-to-end encryption with key pinning
-- [ ] Screen sharing (changed-tile JPEG streaming, adaptive flow control)
-- [ ] Mouse and keyboard control
+- [x] Connect by 9-digit ID through the server
+- [x] One-time password, refreshed after each session
+- [x] Permanent password for unattended access
+- [x] End-to-end encryption with key pinning
+- [x] Screen sharing (changed-tile JPEG streaming, adaptive flow control)
+- [x] Mouse and keyboard control
 - [ ] Multiple monitors
-- [ ] View-only sessions
+- [x] View-only sessions
 - [ ] Quality and frame rate settings
-- [ ] Relay fallback that works through NAT and firewalls
+- [x] Relay fallback that works through NAT and firewalls
 - [ ] Direct LAN connections
 - [ ] LAN discovery
 - [ ] Wake-on-LAN
@@ -70,15 +71,20 @@ which it gets from the server, and shows its fingerprint.
 - [ ] API tokens and REST API
 - [ ] Custom client generator (branded, pre-configured clients)
 - [ ] Web client (control a computer from a browser tab)
-- [ ] WebSocket transport (built in from day one)
+- [x] WebSocket transport (built in from day one)
 
 ## Rounds
 
-- [ ] **Round 1, core**: server in Docker (rendezvous + relay), desktop app with
+Round 1 was tested in a Linux cloud machine: a full session through the Docker
+server (screen, mouse, keyboard, wrong password, unknown ID, permanent password,
+view-only) and the GPUI window. macOS and Windows builds are not tested yet.
+
+
+- [x] **Round 1, core**: server in Docker (rendezvous + relay), desktop app with
       connect by ID, one-time and permanent passwords, screen sharing, mouse and
       keyboard, end-to-end encryption.
-- [ ] **Round 2, everyday tools**: file transfer, clipboard, chat, multi-monitor,
-      view-only, quality, direct LAN, accept prompt, address book, LAN discovery,
+- [ ] **Round 2, everyday tools**: file transfer, clipboard, chat, multi-monitor
+      (built, needs a test on real hardware), quality presets (built, needs tuning), direct LAN, accept prompt, address book, LAN discovery,
       Wake-on-LAN, TCP tunnels.
 - [ ] **Round 3, accounts**: web console, users, 2FA, managed devices, audit log,
       change ID, API tokens.

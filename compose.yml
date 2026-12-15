@@ -10,4 +10,8 @@ services:
       TETHER_PUBLIC_URL: ""
       RUST_LOG: info
     volumes:
-      - ./data:/data
+      # A named volume keeps the right owner for the server's non-root user.
+      - tether-data:/data
+
+volumes:
+  tether-data:
