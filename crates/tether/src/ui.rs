@@ -2,7 +2,7 @@
 
 use crate::{
     controller::{self, Event},
-    core::{CoreRef, Link},
+    core::{ChatLine, CoreRef, Link},
 };
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
@@ -186,6 +186,18 @@ struct Session {
     mods: Modifiers,
     down: HashSet<String>,
     fps: (Instant, u32, f32),
+    sid: u64,
+    panel: Panel,
+    chat: Vec<ChatLine>,
+    unread: usize,
+    chat_input: Entity<TextField>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Panel {
+    None,
+    Chat,
+    Files,
 }
 
 impl Session {
@@ -250,6 +262,13 @@ impl Session {
                 }
             }
             Event::Cursor { .. } => {}
+            Event::Clipboard(_) => {}
+            Event::Chat(t) => {
+                self.chat.push(ChatLine { mine: false, text: t });
+                if self.panel != Panel::Chat {
+                    self.unread += 1;
+                }
+            }
             Event::Closed(r) => {
                 self.connected = false;
                 self.closed = Some(r);
@@ -407,6 +426,9 @@ struct Shell {
     perm: Entity<TextField>,
     settings: bool,
     toast: Option<(SharedString, Instant)>,
+    next_sid: u64,
+    /// Reply fields for chats in incoming sessions, by session.
+    incoming_chat: std::collections::HashMap<String, Entity<TextField>>,
 }
 
 impl Shell {
@@ -428,7 +450,7 @@ impl Shell {
             cx.subscribe_in(f, window, |this, _, _: &Submit, window, cx| this.connect(SessionKind::Control, window, cx)).detach();
         }
         window.focus(&connect_id.read(cx).focus.clone(), cx);
-        Shell { core, wake, tabs: vec![], active: 0, connect_id, connect_pw, server, perm, settings: false, toast: None }
+        Shell { core, wake, tabs: vec![], active: 0, connect_id, connect_pw, server, perm, settings: false, toast: None, next_sid: 0, incoming_chat: Default::default() }
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
@@ -471,9 +493,29 @@ impl Shell {
 
     fn open_session(&mut self, target: String, password: String, kind: SessionKind, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let wake = self.wake.clone();
-        let handle = controller::start(self.core.clone(), target.clone(), password.clone(), kind, move || {
+        let handle = controller::start(self.core.clone(), target.clone(), password.clone(), kind, true, move || {
             let _ = wake.unbounded_send(());
         });
+        self.next_sid += 1;
+        let sid = self.next_sid;
+        let chat_input = cx.new(|cx| TextField::new("Message", false, false, cx));
+        cx.subscribe_in(&chat_input, window, move |this, field, _: &Submit, _, cx| {
+            let text = field.update(cx, |f, cx| {
+                let t = std::mem::take(&mut f.text);
+                cx.notify();
+                t
+            });
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                t.send(Msg::Chat(text.clone()));
+                t.chat.push(ChatLine { mine: true, text });
+                cx.notify();
+            }
+        })
+        .detach();
         let s = Session {
             target,
             kind,
@@ -499,6 +541,11 @@ impl Shell {
             mods: Modifiers::default(),
             down: HashSet::new(),
             fps: (Instant::now(), 0, 0.0),
+            sid,
+            panel: Panel::None,
+            chat: Vec::new(),
+            unread: 0,
+            chat_input,
         };
         let focus = s.focus.clone();
         let idx = match at {
@@ -600,19 +647,56 @@ impl Shell {
         let id_text = id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| "—".into());
 
         let mut col = div().flex().flex_col().gap_4().p_6();
+        self.incoming_chat.retain(|s, _| incoming.iter().any(|i| &i.session == s));
         for (n, inc) in incoming.into_iter().enumerate() {
-            let what = if inc.kind == SessionKind::View { "viewing" } else { "controlling" };
-            col = col.child(
-                card()
+            let what = match inc.kind {
+                SessionKind::View => "viewing",
+                SessionKind::FileTransfer => "transferring files with",
+                _ => "controlling",
+            };
+            let field = self.incoming_chat.entry(inc.session.clone()).or_insert_with(|| {
+                let f = cx.new(|cx| TextField::new("Reply", false, false, cx));
+                let core = self.core.clone();
+                let session = inc.session.clone();
+                cx.subscribe(&f, move |_, field, _: &Submit, cx| {
+                    let text = field.update(cx, |f, cx| {
+                        let t = std::mem::take(&mut f.text);
+                        cx.notify();
+                        t
+                    });
+                    if !text.trim().is_empty() {
+                        core.incoming_chat(&session, text.trim().to_string());
+                    }
+                })
+                .detach();
+                f
+            });
+            let chat = inc.chat.clone();
+            let field = field.clone();
+            let mut c = card().flex().flex_col().gap_3().border_color(rgb(ACCENT)).child(
+                div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_3()
-                    .border_color(rgb(ACCENT))
                     .child(div().size(px(8.)).rounded_full().bg(rgb(ACCENT)))
                     .child(div().flex_1().child(format!("{} is {what} this computer", inc.who)))
                     .child(button(("drop", n), "Disconnect", Style::Danger).on_click(move |_, _, _| inc.disconnect())),
             );
+            if !chat.is_empty() {
+                let mut log = div().flex().flex_col().gap_1();
+                for l in chat.iter().rev().take(6).rev() {
+                    log = log.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().text_color(rgb(if l.mine { ACCENT } else { MUTED })).child(if l.mine { "You" } else { "Them" }))
+                            .child(l.text.clone()),
+                    );
+                }
+                c = c.child(log).child(field);
+            }
+            col = col.child(c);
         }
 
         let raw_id = id_text.replace(' ', "");
@@ -746,6 +830,20 @@ impl Shell {
         }
         bar = bar.child(div().flex_1());
         if t.connected {
+            if t.perms.chat {
+                let label = if t.unread > 0 { format!("Chat ({})", t.unread) } else { "Chat".to_string() };
+                bar = bar.child(tab_chip("chat", label, t.panel == Panel::Chat).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    if let Some(t) = this.tabs.get_mut(idx) {
+                        t.panel = if t.panel == Panel::Chat { Panel::None } else { Panel::Chat };
+                        t.unread = 0;
+                        let f = if t.panel == Panel::Chat { t.chat_input.read(cx).focus.clone() } else { t.focus.clone() };
+                        window.focus(&f, cx);
+                        cx.notify();
+                    }
+                })));
+            }
+        }
+        if t.connected {
             bar = bar
                 .child(div().text_xs().text_color(rgb(MUTED)).font_family(MONO).child(format!("{:.0} fps  ·  key {}", t.fps.2, t.fingerprint)))
                 .child(button("bye", "Disconnect", Style::Danger).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
@@ -793,7 +891,7 @@ impl Shell {
         let mut area = div()
             .id(("screen", idx))
             .flex_1()
-            .min_h_0()
+            .min_w_0()
             .relative()
             .bg(gpui::black())
             .track_focus(&t.focus)
@@ -876,6 +974,8 @@ impl Shell {
             );
         }
 
+        let side = (t.panel == Panel::Chat).then(|| chat_panel(&t.chat, t.chat_input.clone(), ("chat-log", idx)));
+        let area = div().flex_1().min_h_0().flex().flex_row().child(area).when_some(side, |d, p| d.child(p));
         div()
             .size_full()
             .flex()
@@ -1000,6 +1100,35 @@ impl Render for Shell {
 
 // ---------------------------------------------------------------------------
 // Small building blocks.
+
+fn chat_panel(lines: &[ChatLine], input: Entity<TextField>, id: impl Into<ElementId>) -> Div {
+    let mut log = div().id(id).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2().p_3();
+    if lines.is_empty() {
+        log = log.child(div().text_xs().text_color(rgb(MUTED)).child("Messages go to the person at the other computer."));
+    }
+    for l in lines {
+        log = log.child(
+            div().flex().when(l.mine, |d| d.justify_end()).child(
+                div()
+                    .max_w(px(220.))
+                    .px_3()
+                    .py_1p5()
+                    .rounded_lg()
+                    .bg(rgb(if l.mine { 0x3a2318 } else { 0x26262c }))
+                    .child(l.text.clone()),
+            ),
+        );
+    }
+    div()
+        .w(px(300.))
+        .flex()
+        .flex_col()
+        .bg(rgb(CARD))
+        .border_l_1()
+        .border_color(rgb(BORDER))
+        .child(log)
+        .child(div().p_3().border_t_1().border_color(rgb(BORDER)).child(input))
+}
 
 fn card() -> Div {
     div().p_5().rounded_xl().bg(rgb(CARD)).border_1().border_color(rgb(BORDER))

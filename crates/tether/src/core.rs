@@ -31,11 +31,35 @@ pub struct Incoming {
     pub who: String,
     pub kind: SessionKind,
     pub cancel: Arc<tokio::sync::Notify>,
+    /// Messages for the controller (chat replies from the person here).
+    pub to_peer: mpsc::UnboundedSender<tether_proto::msg::Msg>,
+    pub chat: Vec<ChatLine>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatLine {
+    /// Written by the person at this computer.
+    pub mine: bool,
+    pub text: String,
 }
 
 impl Incoming {
     pub fn disconnect(&self) {
         self.cancel.notify_one();
+    }
+}
+
+impl Core {
+    /// Chat line in an incoming session, written by the person here.
+    pub fn incoming_chat(&self, session: &str, text: String) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(i) = st.incoming.iter_mut().find(|i| i.session == session) {
+            if i.to_peer.send(tether_proto::msg::Msg::Chat(text.clone())).is_ok() {
+                i.chat.push(ChatLine { mine: true, text });
+            }
+        }
+        drop(st);
+        self.changed();
     }
 }
 

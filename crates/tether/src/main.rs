@@ -12,6 +12,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod capture;
+mod clipboard;
 mod config;
 mod controller;
 mod core;
@@ -101,14 +102,17 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let kind = if args.iter().any(|a| a == "--view-only") { SessionKind::View } else { SessionKind::Control };
-    let h = controller::start(core.clone(), target, password, kind, || {});
+    let h = controller::start(core.clone(), target, password, kind, false, || {});
     let snapshot = flag(args, "--snapshot").map(str::to_string);
     let mv = flag(args, "--move").and_then(|s| s.split_once(',')).and_then(|(x, y)| Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?)));
     let text = flag(args, "--type").map(str::to_string);
+    let clip = flag(args, "--clip").map(str::to_string);
+    let chat = flag(args, "--chat").map(str::to_string);
     let mut canvas: Option<image::RgbaImage> = None;
     let mut frames = 0;
     let mut finish_at: Option<tokio::time::Instant> = None;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let wait: u64 = flag(args, "--wait").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30 + wait);
     let events = h.events;
     loop {
         if tokio::time::Instant::now() > deadline {
@@ -143,6 +147,12 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 if let Some(t) = &text {
                     h.to_host.send(Msg::Text(t.clone()))?;
                 }
+                if let Some(t) = &clip {
+                    h.to_host.send(Msg::Clipboard(t.clone()))?;
+                }
+                if let Some(t) = &chat {
+                    h.to_host.send(Msg::Chat(t.clone()))?;
+                }
             }
             controller::Event::Frame { size, patches, full, .. } => {
                 frames += 1;
@@ -157,9 +167,11 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 }
                 println!("frame {frames}: {}x{} full={full} patches={} ({} KiB raw)", size.0, size.1, patches.len(), bytes / 1024);
                 // Wait a little for follow-up frames (e.g. the effect of test input).
-                finish_at = Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+                finish_at = Some(tokio::time::Instant::now() + Duration::from_millis(1500 + wait * 1000));
             }
             controller::Event::Cursor { .. } => {}
+            controller::Event::Clipboard(t) => println!("remote clipboard: {t}"),
+            controller::Event::Chat(t) => println!("chat: {t}"),
             controller::Event::Closed(r) => bail!("closed: {r}"),
         }
     }

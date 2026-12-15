@@ -24,3 +24,4 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 jpeg-encoder = "0.7"
 dirs = "6"
 whoami = "1"
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }

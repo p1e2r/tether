@@ -27,6 +27,9 @@ pub enum Event {
     /// A new frame; `size` is the full remote display size.
     Frame { size: (usize, usize), full: bool, patches: Vec<Patch> },
     Cursor { x: i32, y: i32 },
+    /// The other computer's clipboard changed (already applied locally when syncing).
+    Clipboard(String),
+    Chat(String),
     Closed(String),
 }
 
@@ -36,7 +39,15 @@ pub struct Handle {
 }
 
 /// Start a session in the background. `repaint` is called after each event.
-pub fn start(core: CoreRef, target: String, password: String, kind: SessionKind, repaint: impl Fn() + Send + Sync + 'static) -> Handle {
+/// `sync_clipboard` links this computer's clipboard to the other one's.
+pub fn start(
+    core: CoreRef,
+    target: String,
+    password: String,
+    kind: SessionKind,
+    sync_clipboard: bool,
+    repaint: impl Fn() + Send + Sync + 'static,
+) -> Handle {
     let (to_host, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, events) = std::sync::mpsc::channel();
     let rt = core.rt.clone();
@@ -45,7 +56,7 @@ pub fn start(core: CoreRef, target: String, password: String, kind: SessionKind,
             let _ = ev_tx.send(e);
             repaint();
         };
-        let reason = match run(&core, &target, &password, kind, cmd_rx, &emit).await {
+        let reason = match run(&core, &target, &password, kind, sync_clipboard, cmd_rx, &emit).await {
             Ok(r) => r,
             Err(e) => format!("{e:#}"),
         };
@@ -59,6 +70,7 @@ async fn run(
     target: &str,
     password: &str,
     kind: SessionKind,
+    sync_clipboard: bool,
     mut cmd_rx: mpsc::UnboundedReceiver<Msg>,
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<String> {
@@ -109,8 +121,19 @@ async fn run(
 
     let mut tx = e.tx;
     let mut rx = e.rx;
+    let sync_clipboard = sync_clipboard && perms.clipboard;
+    let mut clip = sync_clipboard.then(crate::clipboard::subscribe);
+    if sync_clipboard {
+        // What you copied before connecting is ready to paste over there.
+        if let Some(t) = tokio::task::spawn_blocking(crate::clipboard::current).await? {
+            tx.send(&Msg::Clipboard(t)).await?;
+        }
+    }
     loop {
         tokio::select! {
+            Some(t) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
+                tx.send(&Msg::Clipboard(t)).await?
+            }
             m = rx.recv() => {
                 let Some(m) = m? else { return Ok("the other side closed the session".into()) };
                 match m {
@@ -120,6 +143,13 @@ async fn run(
                         emit(Event::Frame { size: (width as usize, height as usize), full, patches });
                     }
                     Msg::Cursor { x, y, .. } => emit(Event::Cursor { x, y }),
+                    Msg::Clipboard(t) => {
+                        if sync_clipboard {
+                            crate::clipboard::set(t.clone());
+                        }
+                        emit(Event::Clipboard(t));
+                    }
+                    Msg::Chat(t) => emit(Event::Chat(t)),
                     Msg::Bye(r) => return Ok(r),
                     Msg::Ping(n) => tx.send(&Msg::Pong(n)).await?,
                     _ => {}

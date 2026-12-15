@@ -118,9 +118,17 @@ async fn serve(
     let who = format!("{name}{}", from_id.as_deref().map(|i| format!(" ({})", tether_proto::id::pretty(i))).unwrap_or_default());
     info!("{who} connected ({kind:?})");
     let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<Msg>();
     {
         let mut st = core.state.lock().unwrap();
-        st.incoming.push(crate::core::Incoming { session: session.to_string(), who: who.clone(), kind, cancel: cancel.clone() });
+        st.incoming.push(crate::core::Incoming {
+            session: session.to_string(),
+            who: who.clone(),
+            kind,
+            cancel: cancel.clone(),
+            to_peer: peer_tx,
+            chat: Vec::new(),
+        });
     }
     core.changed();
     let _ = to_server.send(ToServer::Audit(AuditEvent::SessionStart {
@@ -137,6 +145,7 @@ async fn serve(
     let (frame_tx, mut frame_rx) = mpsc::channel::<Msg>(2);
     let capture_thread = perms.view.then(|| capture::spawn(ctl.clone(), frame_tx));
     let injector = perms.input.then(|| Injector::spawn(ctl.clone()));
+    let mut clip = perms.clipboard.then(crate::clipboard::subscribe);
 
     let mut tx = e.tx;
     let mut rx = e.rx;
@@ -144,6 +153,10 @@ async fn serve(
         loop {
             tokio::select! {
                 _ = cancel.notified() => break,
+                Some(m) = peer_rx.recv() => tx.send(&m).await?,
+                Some(t) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
+                    tx.send(&Msg::Clipboard(t)).await?
+                }
                 f = frame_rx.recv() => match f {
                     Some(f) => tx.send(&f).await?,
                     None => if perms.view { bail!("capture stopped") },
@@ -165,6 +178,16 @@ async fn serve(
                             if let Some(inj) = &injector { inj.send(m) }
                         }
                         Msg::Action(a) => if perms.actions { if let Some(inj) = &injector { inj.send(Msg::Action(a)) } },
+                        Msg::Clipboard(t) => if perms.clipboard { crate::clipboard::set(t) },
+                        Msg::Chat(t) => if perms.chat {
+                            info!("chat from {who}: {t}");
+                            let mut st = core.state.lock().unwrap();
+                            if let Some(i) = st.incoming.iter_mut().find(|i| i.session == session) {
+                                i.chat.push(crate::core::ChatLine { mine: false, text: t });
+                            }
+                            drop(st);
+                            core.changed();
+                        },
                         Msg::Ping(n) => tx.send(&Msg::Pong(n)).await?,
                         Msg::Bye(_) => break,
                         _ => {}
