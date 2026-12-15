@@ -33,6 +33,10 @@ full feature list and rounds.
 
 ## Later rounds (not started)
 
+- Release round, after round 2: tagged releases built by GitHub Actions for
+  Windows, macOS and Linux, a Windows installer with uninstall, a published
+  Docker image, and what SignPath Foundation asks for (code signing policy,
+  team roles, privacy line).
 - Round 3, accounts: web console, users, 2FA, managed devices, audit log,
   change ID, API tokens.
 - Round 4, control: user and device groups, access control, cross-group
@@ -40,7 +44,7 @@ full feature list and rounds.
 - Round 5, identity: OIDC, GitHub sign-in, LDAP, email verification.
 - Round 6, scale and distribution: distributed relays, custom client
   generator, web client, session recording, audio, privacy mode, system
-  service install, release builds for macOS, Windows and Linux.
+  service install.
 
 ## Known gaps
 
