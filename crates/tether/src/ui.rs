@@ -1,6 +1,7 @@
 //! Desktop UI, built on GPUI (Zed's native, GPU-rendered Rust UI framework).
 
 use crate::{
+    config::Accept,
     controller::{self, Event},
     core::{ChatLine, CoreRef, Link},
 };
@@ -42,6 +43,7 @@ const MONO: &str = "DejaVu Sans Mono";
 const MAC: bool = cfg!(target_os = "macos");
 
 pub fn run(core: CoreRef) -> anyhow::Result<()> {
+    core.ui.store(true, std::sync::atomic::Ordering::Relaxed);
     let (wake_tx, wake_rx) = mpsc::unbounded::<()>();
     {
         let tx = wake_tx.clone();
@@ -446,6 +448,8 @@ struct Shell {
     next_sid: u64,
     /// Reply fields for chats in incoming sessions, by session.
     incoming_chat: std::collections::HashMap<String, Entity<TextField>>,
+    /// Session of the accept prompt last brought to the front.
+    last_ask: Option<String>,
 }
 
 impl Shell {
@@ -467,7 +471,7 @@ impl Shell {
             cx.subscribe_in(f, window, |this, _, _: &Submit, window, cx| this.connect(SessionKind::Control, window, cx)).detach();
         }
         window.focus(&connect_id.read(cx).focus.clone(), cx);
-        Shell { core, wake, tabs: vec![], active: 0, connect_id, connect_pw, server, perm, settings: false, toast: None, next_sid: 0, incoming_chat: Default::default() }
+        Shell { core, wake, tabs: vec![], active: 0, connect_id, connect_pw, server, perm, settings: false, toast: None, next_sid: 0, incoming_chat: Default::default(), last_ask: None }
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
@@ -1238,6 +1242,51 @@ impl Shell {
             .child(list)
     }
 
+    /// Someone without a password asks to come in.
+    fn ask_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ask = self.core.state.lock().unwrap().asks.first().cloned()?;
+        if self.last_ask.as_deref() != Some(ask.session.as_str()) {
+            self.last_ask = Some(ask.session.clone());
+            window.activate_window();
+        }
+        let what = match ask.kind {
+            SessionKind::View => "see your screen",
+            SessionKind::FileTransfer => "transfer files with this computer",
+            SessionKind::Tunnel => "forward ports through this computer",
+            SessionKind::Control => "control this computer",
+        };
+        let (yes, no) = (self.core.clone(), self.core.clone());
+        let (s1, s2) = (ask.session.clone(), ask.session.clone());
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x000000b0))
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    card()
+                        .w(px(420.))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).child(ask.who.clone()))
+                        .child(div().text_color(rgb(MUTED)).child(format!("wants to {what}.")))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(button("ask-no", "Decline", Style::Ghost).on_click(move |_, _, _| no.answer(&s2, false)))
+                                .child(button("ask-yes", "Accept", Style::Primary).on_click(move |_, _, _| yes.answer(&s1, true))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn settings_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.core.cfg();
         let fp = tether_proto::crypto::fingerprint(&cfg.keypair.public);
@@ -1301,6 +1350,20 @@ impl Shell {
                                 })))
                             }),
                     )
+                    .child(div().text_xs().text_color(rgb(MUTED)).mt_2().child("Let people in with"))
+                    .child({
+                        let mut row = div().flex().gap_2();
+                        for (n, (mode, label)) in
+                            [(Accept::Password, "Password"), (Accept::Click, "Click to accept"), (Accept::Both, "Either")].into_iter().enumerate()
+                        {
+                            let style = if cfg.accept == mode { Style::Primary } else { Style::Ghost };
+                            row = row.child(button(("accept-mode", n), label, style).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.core.update_cfg(|c| c.accept = mode);
+                                cx.notify();
+                            })));
+                        }
+                        row
+                    })
                     .child(div().mt_2().text_xs().text_color(rgb(MUTED)).font_family(MONO).child(format!("Key fingerprint  {fp}")))
                     .child(div().text_xs().text_color(rgb(MUTED)).child(format!("Tether {}  ·  MIT license", env!("CARGO_PKG_VERSION"))))
                     .child(div().flex().justify_end().child(button("close-settings", "Done", Style::Ghost).on_click(cx.listener(
@@ -1331,6 +1394,7 @@ impl Render for Shell {
             .child(self.tab_bar(cx))
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .when(self.settings, |d| d.child(self.settings_panel(cx)))
+            .when_some(self.ask_prompt(window, cx), |d, p| d.child(p))
             .when_some(toast, |d, t| {
                 d.child(
                     div().absolute().bottom_6().left_0().right_0().flex().justify_center().child(

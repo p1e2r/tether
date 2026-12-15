@@ -124,9 +124,21 @@ async fn run(
         version: env!("CARGO_PKG_VERSION").into(),
     })
     .await?;
-    let Some(Msg::Challenge { salt, .. }) = recv(&mut e.rx, 20).await? else { bail!("the other side hung up") };
-    let proof = crypto::password_proof(&crypto::password_verifier(&salt, password.trim()), &e.handshake_hash);
-    e.tx.send(&Msg::Auth { proof: Some(proof.to_vec()), ask_approval: false }).await?;
+    let Some(Msg::Challenge { salt, password: pw_ok, approval, .. }) = recv(&mut e.rx, 20).await? else {
+        bail!("the other side hung up")
+    };
+    let pw = password.trim();
+    if !pw.is_empty() && pw_ok {
+        let proof = crypto::password_proof(&crypto::password_verifier(&salt, pw), &e.handshake_hash);
+        e.tx.send(&Msg::Auth { proof: Some(proof.to_vec()), ask_approval: false }).await?;
+    } else if approval {
+        emit(Event::Status("Waiting for the other person to accept…".into()));
+        e.tx.send(&Msg::Auth { proof: None, ask_approval: true }).await?;
+    } else if pw_ok {
+        bail!("enter the other computer's password");
+    } else {
+        bail!("that computer only lets people in when someone there clicks Accept, and nobody is there");
+    }
     let Some(Msg::AuthResult { ok, reason, perms, displays, info: host_info }) = recv(&mut e.rx, 130).await? else {
         bail!("the other side hung up")
     };

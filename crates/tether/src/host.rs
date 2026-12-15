@@ -1,6 +1,6 @@
 //! Host side of a session: someone is connecting to this computer.
 
-use crate::{capture, core::CoreRef, input::Injector};
+use crate::{capture, config::Accept, core::CoreRef, input::Injector};
 use anyhow::{anyhow, bail, Result};
 use std::{sync::atomic::Ordering, time::{Duration, Instant}};
 use tether_proto::{
@@ -13,6 +13,8 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 const MAX_FAILURES_PER_MINUTE: usize = 5;
+/// How long an accept prompt waits for an answer.
+const ASK_SECONDS: u64 = 60;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -74,27 +76,56 @@ async fn serve(
     if hello_kind != kind {
         bail!("session kind mismatch");
     }
-    e.tx.send(&Msg::Challenge { salt: cfg.salt.clone(), password: true, approval: false, preauthorized: false }).await?;
-    let Some(Msg::Auth { proof, .. }) = recv_timeout(&mut e.rx, 120).await? else {
+    let who = format!("{name}{}", from_id.as_deref().map(|i| format!(" ({})", tether_proto::id::pretty(i))).unwrap_or_default());
+    let pw_allowed = cfg.accept != Accept::Click;
+    let ask_allowed = cfg.accept != Accept::Password && core.ui.load(Ordering::Relaxed);
+    e.tx.send(&Msg::Challenge { salt: cfg.salt.clone(), password: pw_allowed, approval: ask_allowed, preauthorized: false }).await?;
+    let Some(Msg::Auth { proof, ask_approval }) = recv_timeout(&mut e.rx, 120).await? else {
         bail!("expected auth");
     };
-    let otp = core.state.lock().unwrap().otp.clone();
-    let ok = proof.as_deref().is_some_and(|p| {
+    let refuse = |reason: &str| Msg::AuthResult { ok: false, reason: Some(reason.into()), perms: Permissions::NONE, displays: vec![], info: None };
+    if let Some(p) = proof.filter(|_| pw_allowed) {
+        let otp = core.state.lock().unwrap().otp.clone();
         let otp_ok = !otp.is_empty()
-            && crypto::ct_eq(p, &crypto::password_proof(&crypto::password_verifier(&cfg.salt, &otp), &e.handshake_hash));
+            && crypto::ct_eq(&p, &crypto::password_proof(&crypto::password_verifier(&cfg.salt, &otp), &e.handshake_hash));
         let perm_ok = cfg.permanent.as_deref().is_some_and(|v| {
-            <[u8; 32]>::try_from(v).is_ok_and(|v| crypto::ct_eq(p, &crypto::password_proof(&v, &e.handshake_hash)))
+            <[u8; 32]>::try_from(v).is_ok_and(|v| crypto::ct_eq(&p, &crypto::password_proof(&v, &e.handshake_hash)))
         });
-        otp_ok || perm_ok
-    });
-    if !ok {
-        core.state.lock().unwrap().failures.push(Instant::now());
-        let _ = to_server.send(ToServer::Audit(AuditEvent::Alarm {
-            kind: "wrong_password".into(),
-            detail: format!("from {} ({})", from_id.as_deref().unwrap_or("?"), controller.ip),
-        }));
-        e.tx.send(&Msg::AuthResult { ok: false, reason: Some("wrong password".into()), perms: Permissions::NONE, displays: vec![], info: None })
-            .await?;
+        if !(otp_ok || perm_ok) {
+            core.state.lock().unwrap().failures.push(Instant::now());
+            let _ = to_server.send(ToServer::Audit(AuditEvent::Alarm {
+                kind: "wrong_password".into(),
+                detail: format!("from {} ({})", from_id.as_deref().unwrap_or("?"), controller.ip),
+            }));
+            e.tx.send(&refuse("wrong password")).await?;
+            return Ok(false);
+        }
+    } else if ask_approval && ask_allowed {
+        info!("{who} asks to connect ({kind:?})");
+        let (atx, arx) = tokio::sync::oneshot::channel();
+        core.state.lock().unwrap().asks.push(crate::core::Ask {
+            session: session.to_string(),
+            who: who.clone(),
+            kind,
+            answer: std::sync::Arc::new(std::sync::Mutex::new(Some(atx))),
+        });
+        core.changed();
+        let answer = tokio::select! {
+            a = arx => a.unwrap_or(false),
+            _ = tokio::time::sleep(Duration::from_secs(ASK_SECONDS)) => false,
+            // The other side gave up while waiting.
+            _ = e.rx.recv() => false,
+        };
+        core.state.lock().unwrap().asks.retain(|a| a.session != session);
+        core.changed();
+        if !answer {
+            info!("{who} was not let in");
+            let _ = e.tx.send(&refuse("the other person didn't accept")).await;
+            return Ok(false);
+        }
+        info!("{who} was accepted");
+    } else {
+        e.tx.send(&refuse(if pw_allowed { "a password is needed" } else { "nobody is at that computer to accept" })).await?;
         return Ok(false);
     }
 
@@ -115,7 +146,6 @@ async fn serve(
         }),
     })
     .await?;
-    let who = format!("{name}{}", from_id.as_deref().map(|i| format!(" ({})", tether_proto::id::pretty(i))).unwrap_or_default());
     info!("{who} connected ({kind:?})");
     let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
     let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<Msg>();

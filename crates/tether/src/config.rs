@@ -27,6 +27,22 @@ pub struct Config {
     pub last_id: Option<String>,
     #[serde(default)]
     pub provision: ProvisionConfig,
+    /// How incoming sessions get in.
+    #[serde(default)]
+    pub accept: Accept,
+}
+
+/// How an incoming session is let in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Accept {
+    /// Only with the one-time or permanent password.
+    Password,
+    /// Only when the person here clicks Accept.
+    Click,
+    /// Either one.
+    #[default]
+    Both,
 }
 
 pub fn dir() -> PathBuf {
@@ -78,6 +94,7 @@ impl Config {
                 recent: Vec::new(),
                 last_id: None,
                 provision: ProvisionConfig::default(),
+                accept: Accept::default(),
             },
         };
         if prov != ProvisionConfig::default() && prov != cfg.provision {

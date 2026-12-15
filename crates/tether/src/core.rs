@@ -43,6 +43,15 @@ pub struct ChatLine {
     pub text: String,
 }
 
+/// Someone without a password asks the person here to let them in.
+#[derive(Clone)]
+pub struct Ask {
+    pub session: String,
+    pub who: String,
+    pub kind: SessionKind,
+    pub answer: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
+}
+
 impl Incoming {
     pub fn disconnect(&self) {
         self.cancel.notify_one();
@@ -50,6 +59,20 @@ impl Incoming {
 }
 
 impl Core {
+    /// Answer an accept prompt.
+    pub fn answer(&self, session: &str, yes: bool) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(pos) = st.asks.iter().position(|a| a.session == session) {
+            let a = st.asks.remove(pos);
+            let tx = a.answer.lock().unwrap().take();
+            if let Some(tx) = tx {
+                let _ = tx.send(yes);
+            }
+        }
+        drop(st);
+        self.changed();
+    }
+
     /// Chat line in an incoming session, written by the person here.
     pub fn incoming_chat(&self, session: &str, text: String) {
         let mut st = self.state.lock().unwrap();
@@ -69,6 +92,8 @@ pub struct State {
     pub id: Option<String>,
     pub otp: String,
     pub incoming: Vec<Incoming>,
+    /// Accept prompts waiting for the person here.
+    pub asks: Vec<Ask>,
     /// Failed password attempts in the current minute (brute-force guard).
     pub failures: Vec<std::time::Instant>,
 }
@@ -82,6 +107,8 @@ pub struct Core {
     /// Called when state changes (GUI repaint).
     pub notify: Mutex<Option<Box<dyn Fn() + Send>>>,
     reconnect: tokio::sync::Notify,
+    /// A window is open, so someone can answer accept prompts.
+    pub ui: std::sync::atomic::AtomicBool,
 }
 
 pub type CoreRef = Arc<Core>;
@@ -95,6 +122,7 @@ impl Core {
                 link: Link::Connecting,
                 otp: crypto::random_password(6),
                 incoming: Vec::new(),
+                asks: Vec::new(),
                 failures: Vec::new(),
             }),
             to_server: Mutex::new(None),
@@ -103,6 +131,7 @@ impl Core {
             rt: rt.clone(),
             notify: Mutex::new(None),
             reconnect: tokio::sync::Notify::new(),
+            ui: std::sync::atomic::AtomicBool::new(false),
         });
         let c = core.clone();
         rt.spawn(async move { c.rendezvous_loop().await });
