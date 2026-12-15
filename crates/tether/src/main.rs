@@ -144,6 +144,15 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
         };
         match ev {
             controller::Event::Status(s) => println!("{s}"),
+            controller::Event::NeedPassword { waiting, error } => {
+                if let Some(e) = error {
+                    bail!("{e}");
+                }
+                if !waiting {
+                    bail!("enter the other computer's password with --password");
+                }
+            }
+            controller::Event::Perms(p) => println!("permissions changed: {p:?}"),
             controller::Event::Connected { displays, fingerprint, info, .. } => {
                 println!("connected; host key {fingerprint}; {} display(s); {:?}", displays.len(), info.map(|i| i.hostname));
                 if let Some((x, y)) = mv {

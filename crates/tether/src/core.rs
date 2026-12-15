@@ -34,6 +34,11 @@ pub struct Incoming {
     /// Messages for the controller (chat replies from the person here).
     pub to_peer: mpsc::UnboundedSender<tether_proto::msg::Msg>,
     pub chat: Vec<ChatLine>,
+    /// What this session may do right now; the person here can change it.
+    pub perms: Arc<Mutex<tether_proto::msg::Permissions>>,
+    /// What the session could do at most (set when it started).
+    pub allowed: tether_proto::msg::Permissions,
+    pub started: std::time::Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +65,18 @@ impl Incoming {
 
 impl Core {
     /// Answer an accept prompt.
+    /// Change what an incoming session may do, and tell the other side.
+    pub fn set_perms(&self, session: &str, p: tether_proto::msg::Permissions) {
+        let st = self.state.lock().unwrap();
+        if let Some(i) = st.incoming.iter().find(|i| i.session == session) {
+            let p = p.intersect(i.allowed);
+            *i.perms.lock().unwrap() = p;
+            let _ = i.to_peer.send(tether_proto::msg::Msg::Perms(p));
+        }
+        drop(st);
+        self.changed();
+    }
+
     pub fn answer(&self, session: &str, yes: bool) {
         let mut st = self.state.lock().unwrap();
         if let Some(pos) = st.asks.iter().position(|a| a.session == session) {

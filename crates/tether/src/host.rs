@@ -15,6 +15,13 @@ use tracing::{info, warn};
 const MAX_FAILURES_PER_MINUTE: usize = 5;
 /// How long an accept prompt waits for an answer.
 const ASK_SECONDS: u64 = 60;
+const MAX_TRIES: u32 = 3;
+
+fn locked_out(core: &CoreRef) -> bool {
+    let mut st = core.state.lock().unwrap();
+    st.failures.retain(|t| t.elapsed() < Duration::from_secs(60));
+    st.failures.len() >= MAX_FAILURES_PER_MINUTE
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -28,12 +35,7 @@ pub async fn run(
     controller_pubkey: Option<Vec<u8>>,
 ) {
     let who = controller.id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| controller.ip.clone());
-    let locked = {
-        let mut st = core.state.lock().unwrap();
-        st.failures.retain(|t| t.elapsed() < Duration::from_secs(60));
-        st.failures.len() >= MAX_FAILURES_PER_MINUTE
-    };
-    if locked {
+    if locked_out(&core) {
         let _ = to_server.send(ToServer::Rejected { session, reason: "too many wrong passwords, try again in a minute".into() });
         return;
     }
@@ -80,52 +82,90 @@ async fn serve(
     let pw_allowed = cfg.accept != Accept::Click;
     let ask_allowed = cfg.accept != Accept::Password && core.ui.load(Ordering::Relaxed);
     e.tx.send(&Msg::Challenge { salt: cfg.salt.clone(), password: pw_allowed, approval: ask_allowed, preauthorized: false }).await?;
-    let Some(Msg::Auth { proof, ask_approval }) = recv_timeout(&mut e.rx, 120).await? else {
-        bail!("expected auth");
-    };
     let refuse = |reason: &str| Msg::AuthResult { ok: false, reason: Some(reason.into()), perms: Permissions::NONE, displays: vec![], info: None };
-    if let Some(p) = proof.filter(|_| pw_allowed) {
+    let hash = e.handshake_hash;
+    let check = |p: &[u8]| {
         let otp = core.state.lock().unwrap().otp.clone();
         let otp_ok = !otp.is_empty()
-            && crypto::ct_eq(&p, &crypto::password_proof(&crypto::password_verifier(&cfg.salt, &otp), &e.handshake_hash));
+            && crypto::ct_eq(p, &crypto::password_proof(&crypto::password_verifier(&cfg.salt, &otp), &hash));
         let perm_ok = cfg.permanent.as_deref().is_some_and(|v| {
-            <[u8; 32]>::try_from(v).is_ok_and(|v| crypto::ct_eq(&p, &crypto::password_proof(&v, &e.handshake_hash)))
+            <[u8; 32]>::try_from(v).is_ok_and(|v| crypto::ct_eq(p, &crypto::password_proof(&v, &hash)))
         });
-        if !(otp_ok || perm_ok) {
-            core.state.lock().unwrap().failures.push(Instant::now());
-            let _ = to_server.send(ToServer::Audit(AuditEvent::Alarm {
-                kind: "wrong_password".into(),
-                detail: format!("from {} ({})", from_id.as_deref().unwrap_or("?"), controller.ip),
-            }));
-            e.tx.send(&refuse("wrong password")).await?;
-            return Ok(false);
-        }
-    } else if ask_approval && ask_allowed {
-        info!("{who} asks to connect ({kind:?})");
-        let (atx, arx) = tokio::sync::oneshot::channel();
-        core.state.lock().unwrap().asks.push(crate::core::Ask {
-            session: session.to_string(),
-            who: who.clone(),
-            kind,
-            answer: std::sync::Arc::new(std::sync::Mutex::new(Some(atx))),
-        });
-        core.changed();
-        let answer = tokio::select! {
-            a = arx => a.unwrap_or(false),
-            _ = tokio::time::sleep(Duration::from_secs(ASK_SECONDS)) => false,
-            // The other side gave up while waiting.
-            _ = e.rx.recv() => false,
-        };
+        otp_ok || perm_ok
+    };
+    // The person here may be asked to click Accept while the other side can
+    // also type a password; whichever comes first lets them in.
+    let mut asking: Option<tokio::sync::oneshot::Receiver<bool>> = None;
+    let mut tries = 0;
+    let ask_deadline = tokio::time::sleep(Duration::from_secs(ASK_SECONDS));
+    tokio::pin!(ask_deadline);
+    let end_ask = |core: &CoreRef| {
         core.state.lock().unwrap().asks.retain(|a| a.session != session);
         core.changed();
-        if !answer {
-            info!("{who} was not let in");
-            let _ = e.tx.send(&refuse("the other person didn't accept")).await;
-            return Ok(false);
+    };
+    let admitted = loop {
+        tokio::select! {
+            a = async { asking.as_mut().unwrap().await }, if asking.is_some() => {
+                asking = None;
+                end_ask(core);
+                if a.unwrap_or(false) {
+                    info!("{who} was accepted");
+                    break true;
+                }
+                info!("{who} was not let in");
+                let _ = e.tx.send(&refuse("the other person didn't accept")).await;
+                break false;
+            }
+            _ = &mut ask_deadline, if asking.is_some() => {
+                asking = None;
+                end_ask(core);
+                let _ = e.tx.send(&refuse("the other person didn't answer")).await;
+                break false;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(150)) => {
+                let _ = e.tx.send(&refuse("took too long")).await;
+                break false;
+            }
+            m = e.rx.recv() => {
+                let Ok(Some(Msg::Auth { proof, ask_approval })) = m else { break false };
+                if let Some(p) = proof.filter(|_| pw_allowed) {
+                    if check(&p) {
+                        break true;
+                    }
+                    tries += 1;
+                    core.state.lock().unwrap().failures.push(Instant::now());
+                    let _ = to_server.send(ToServer::Audit(AuditEvent::Alarm {
+                        kind: "wrong_password".into(),
+                        detail: format!("from {} ({})", from_id.as_deref().unwrap_or("?"), controller.ip),
+                    }));
+                    if tries >= MAX_TRIES || locked_out(core) {
+                        e.tx.send(&refuse("too many wrong passwords")).await?;
+                        break false;
+                    }
+                    e.tx.send(&refuse("wrong password")).await?;
+                } else if ask_approval && ask_allowed && asking.is_none() {
+                    info!("{who} asks to connect ({kind:?})");
+                    let (atx, arx) = tokio::sync::oneshot::channel();
+                    core.state.lock().unwrap().asks.push(crate::core::Ask {
+                        session: session.to_string(),
+                        who: who.clone(),
+                        kind,
+                        answer: std::sync::Arc::new(std::sync::Mutex::new(Some(atx))),
+                    });
+                    core.changed();
+                    asking = Some(arx);
+                    ask_deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(ASK_SECONDS));
+                } else if !pw_allowed || !ask_approval {
+                    e.tx.send(&refuse(if pw_allowed { "a password is needed" } else { "nobody is at that computer to accept" })).await?;
+                    break false;
+                }
+            }
         }
-        info!("{who} was accepted");
-    } else {
-        e.tx.send(&refuse(if pw_allowed { "a password is needed" } else { "nobody is at that computer to accept" })).await?;
+    };
+    if asking.is_some() {
+        end_ask(core);
+    }
+    if !admitted {
         return Ok(false);
     }
 
@@ -149,6 +189,7 @@ async fn serve(
     info!("{who} connected ({kind:?})");
     let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
     let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<Msg>();
+    let live = std::sync::Arc::new(std::sync::Mutex::new(perms));
     {
         let mut st = core.state.lock().unwrap();
         st.incoming.push(crate::core::Incoming {
@@ -158,6 +199,9 @@ async fn serve(
             cancel: cancel.clone(),
             to_peer: peer_tx,
             chat: Vec::new(),
+            perms: live.clone(),
+            allowed: perms,
+            started: std::time::Instant::now(),
         });
     }
     core.changed();
@@ -197,7 +241,7 @@ async fn serve(
                     tx.send(&m).await?
                 }
                 Some(t) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
-                    tx.send(&Msg::Clipboard(t)).await?
+                    if live.lock().unwrap().clipboard { tx.send(&Msg::Clipboard(t)).await? }
                 }
                 f = frame_rx.recv() => match f {
                     Some(f) => tx.send(&f).await?,
@@ -205,6 +249,7 @@ async fn serve(
                 },
                 m = rx.recv() => {
                     let Some(m) = m? else { break };
+                    let perms = *live.lock().unwrap();
                     match m {
                         Msg::FrameAck { .. } => ctl.ack(),
                         Msg::SelectDisplay(i) => {
@@ -217,7 +262,7 @@ async fn serve(
                         }
                         Msg::Refresh => ctl.force_full.store(true, Ordering::Release),
                         m @ (Msg::MouseMove { .. } | Msg::MouseButton { .. } | Msg::Scroll { .. } | Msg::Key { .. } | Msg::Text(_)) => {
-                            if let Some(inj) = &injector { inj.send(m) }
+                            if perms.input { if let Some(inj) = &injector { inj.send(m) } }
                         }
                         Msg::Action(a) => if perms.actions { if let Some(inj) = &injector { inj.send(Msg::Action(a)) } },
                         Msg::Clipboard(t) => if perms.clipboard { crate::clipboard::set(t) },

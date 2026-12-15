@@ -221,6 +221,8 @@ impl Session {
     fn apply(&mut self, ev: Event) {
         match ev {
             Event::Status(s) => self.status = s,
+            Event::NeedPassword { error, .. } => self.status = error.unwrap_or_else(|| "Enter the password".into()),
+            Event::Perms(p) => self.perms = p,
             Event::Connected { displays, perms, info, fingerprint, key_changed } => {
                 self.connected = true;
                 self.closed = None;

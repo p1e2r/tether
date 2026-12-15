@@ -35,6 +35,11 @@ pub enum Event {
     Fs(Msg),
     /// A transfer moved on or finished.
     Transfer { xfer: u32, file: String, bytes: u64, done: bool, error: Option<String> },
+    /// The other computer wants a password. `waiting` means the person there
+    /// was also asked to click Accept. `error` is set after a wrong try.
+    NeedPassword { waiting: bool, error: Option<String> },
+    /// The person at the other computer changed what this session may do.
+    Perms(Permissions),
     Closed(String),
 }
 
@@ -49,6 +54,8 @@ pub enum FileCmd {
 
 pub struct Handle {
     pub to_host: mpsc::UnboundedSender<Msg>,
+    /// Passwords typed after `Event::NeedPassword`.
+    pub password: mpsc::UnboundedSender<String>,
     pub files: mpsc::UnboundedSender<FileCmd>,
     pub events: std::sync::mpsc::Receiver<Event>,
 }
@@ -65,6 +72,7 @@ pub fn start(
 ) -> Handle {
     let (to_host, cmd_rx) = mpsc::unbounded_channel();
     let (files, file_rx) = mpsc::unbounded_channel();
+    let (password_tx, pw_rx) = mpsc::unbounded_channel();
     let (ev_tx, events) = std::sync::mpsc::channel();
     let rt = core.rt.clone();
     rt.spawn(async move {
@@ -72,13 +80,13 @@ pub fn start(
             let _ = ev_tx.send(e);
             repaint();
         };
-        let reason = match run(&core, &target, &password, kind, sync_clipboard, cmd_rx, file_rx, &emit).await {
+        let reason = match run(&core, &target, &password, kind, sync_clipboard, cmd_rx, file_rx, pw_rx, &emit).await {
             Ok(r) => r,
             Err(e) => format!("{e:#}"),
         };
         emit(Event::Closed(reason));
     });
-    Handle { to_host, files, events }
+    Handle { to_host, password: password_tx, files, events }
 }
 
 async fn run(
@@ -89,6 +97,7 @@ async fn run(
     sync_clipboard: bool,
     mut cmd_rx: mpsc::UnboundedReceiver<Msg>,
     mut file_rx: mpsc::UnboundedReceiver<FileCmd>,
+    mut pw_rx: mpsc::UnboundedReceiver<String>,
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<String> {
     let target = tether_proto::id::normalize(target).ok_or_else(|| anyhow!("that doesn't look like an ID"))?;
@@ -127,24 +136,46 @@ async fn run(
     let Some(Msg::Challenge { salt, password: pw_ok, approval, .. }) = recv(&mut e.rx, 20).await? else {
         bail!("the other side hung up")
     };
+    let hash = e.handshake_hash;
+    let proof = |pw: &str| Msg::Auth { proof: Some(crypto::password_proof(&crypto::password_verifier(&salt, pw.trim()), &hash).to_vec()), ask_approval: false };
     let pw = password.trim();
     if !pw.is_empty() && pw_ok {
-        let proof = crypto::password_proof(&crypto::password_verifier(&salt, pw), &e.handshake_hash);
-        e.tx.send(&Msg::Auth { proof: Some(proof.to_vec()), ask_approval: false }).await?;
-    } else if approval {
-        emit(Event::Status("Waiting for the other person to accept…".into()));
-        e.tx.send(&Msg::Auth { proof: None, ask_approval: true }).await?;
-    } else if pw_ok {
-        bail!("enter the other computer's password");
+        e.tx.send(&proof(pw)).await?;
     } else {
-        bail!("that computer only lets people in when someone there clicks Accept, and nobody is there");
+        if approval {
+            e.tx.send(&Msg::Auth { proof: None, ask_approval: true }).await?;
+            emit(Event::Status("Waiting for the other person to accept…".into()));
+        } else if !pw_ok {
+            bail!("that computer only lets people in when someone there clicks Accept, and nobody is there");
+        }
+        if pw_ok {
+            emit(Event::NeedPassword { waiting: approval, error: None });
+        }
     }
-    let Some(Msg::AuthResult { ok, reason, perms, displays, info: host_info }) = recv(&mut e.rx, 130).await? else {
-        bail!("the other side hung up")
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(130);
+    let (perms, displays, host_info) = loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => bail!("the other computer did not answer"),
+            Some(p) = pw_rx.recv(), if pw_ok => {
+                e.tx.send(&proof(&p)).await?;
+                deadline = tokio::time::Instant::now() + Duration::from_secs(130);
+            }
+            m = e.rx.recv() => match m? {
+                Some(Msg::AuthResult { ok: true, perms, displays, info, .. }) => break (perms, displays, info),
+                Some(Msg::AuthResult { ok: false, reason, .. }) => {
+                    let reason = reason.unwrap_or_else(|| "access denied".into());
+                    // The host keeps the door open for another try.
+                    if reason == "wrong password" && pw_ok {
+                        emit(Event::NeedPassword { waiting: approval, error: Some("Wrong password".into()) });
+                    } else {
+                        bail!("{reason}");
+                    }
+                }
+                Some(_) => {}
+                None => bail!("the other side hung up"),
+            },
+        }
     };
-    if !ok {
-        bail!("{}", reason.unwrap_or_else(|| "access denied".into()));
-    }
     info!("connected to {target}");
     emit(Event::Connected { displays, perms, info: host_info, fingerprint: fp, key_changed });
 
@@ -225,6 +256,7 @@ async fn run(
                         emit(Event::Clipboard(t));
                     }
                     Msg::Chat(t) => emit(Event::Chat(t)),
+                    Msg::Perms(p) => emit(Event::Perms(p)),
                     m @ (Msg::RootsList { .. } | Msg::DirEntries { .. } | Msg::FsOk { .. } | Msg::FsError { .. }) => emit(Event::Fs(m)),
                     Msg::FileError { xfer, msg } => {
                         // The other side can't take the rest of an upload.
