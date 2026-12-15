@@ -2,7 +2,8 @@
 
 use crate::core::CoreRef;
 use anyhow::{anyhow, bail, Result};
-use std::time::Duration;
+use crate::files::{self, Progress, Received};
+use std::{collections::HashMap, path::PathBuf, sync::{atomic::Ordering, Arc}, time::Duration};
 use tether_proto::{
     crypto,
     msg::{DisplayInfo, HostInfo, Msg, Permissions, SessionKind},
@@ -30,11 +31,25 @@ pub enum Event {
     /// The other computer's clipboard changed (already applied locally when syncing).
     Clipboard(String),
     Chat(String),
+    /// File manager answer: RootsList, DirEntries, FsOk or FsError.
+    Fs(Msg),
+    /// A transfer moved on or finished.
+    Transfer { xfer: u32, file: String, bytes: u64, done: bool, error: Option<String> },
     Closed(String),
+}
+
+/// File transfer commands from the UI.
+pub enum FileCmd {
+    /// Copy `remote` (file or folder on the other computer) into `local_dir`.
+    Download { xfer: u32, remote: String, local_dir: PathBuf },
+    /// Copy `local` (file or folder here) into `remote_dir` on the other computer.
+    Upload { xfer: u32, local: PathBuf, remote_dir: String },
+    Cancel(u32),
 }
 
 pub struct Handle {
     pub to_host: mpsc::UnboundedSender<Msg>,
+    pub files: mpsc::UnboundedSender<FileCmd>,
     pub events: std::sync::mpsc::Receiver<Event>,
 }
 
@@ -49,6 +64,7 @@ pub fn start(
     repaint: impl Fn() + Send + Sync + 'static,
 ) -> Handle {
     let (to_host, cmd_rx) = mpsc::unbounded_channel();
+    let (files, file_rx) = mpsc::unbounded_channel();
     let (ev_tx, events) = std::sync::mpsc::channel();
     let rt = core.rt.clone();
     rt.spawn(async move {
@@ -56,13 +72,13 @@ pub fn start(
             let _ = ev_tx.send(e);
             repaint();
         };
-        let reason = match run(&core, &target, &password, kind, sync_clipboard, cmd_rx, &emit).await {
+        let reason = match run(&core, &target, &password, kind, sync_clipboard, cmd_rx, file_rx, &emit).await {
             Ok(r) => r,
             Err(e) => format!("{e:#}"),
         };
         emit(Event::Closed(reason));
     });
-    Handle { to_host, events }
+    Handle { to_host, files, events }
 }
 
 async fn run(
@@ -72,6 +88,7 @@ async fn run(
     kind: SessionKind,
     sync_clipboard: bool,
     mut cmd_rx: mpsc::UnboundedReceiver<Msg>,
+    mut file_rx: mpsc::UnboundedReceiver<FileCmd>,
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<String> {
     let target = tether_proto::id::normalize(target).ok_or_else(|| anyhow!("that doesn't look like an ID"))?;
@@ -129,8 +146,54 @@ async fn run(
             tx.send(&Msg::Clipboard(t)).await?;
         }
     }
+    let mut downloads = files::Receiver::default();
+    // Transfers in flight, for progress and cancel.
+    let mut active: HashMap<u32, Arc<Progress>> = HashMap::new();
+    let mut uploads: HashMap<u32, Arc<Progress>> = HashMap::new();
+    let (up_tx, mut up_rx) = mpsc::channel::<Msg>(16);
+    let mut tick = tokio::time::interval(Duration::from_millis(300));
+    let report = |xfer: u32, p: &Progress, done: bool, error: Option<String>| Event::Transfer {
+        xfer,
+        file: p.file.lock().unwrap().clone(),
+        bytes: p.bytes.load(Ordering::Relaxed),
+        done,
+        error,
+    };
     loop {
         tokio::select! {
+            _ = tick.tick(), if !active.is_empty() => {
+                for (x, p) in &active {
+                    emit(report(*x, p, false, None));
+                }
+            }
+            Some(m) = up_rx.recv() => tx.send(&m).await?,
+            Some(c) = file_rx.recv() => match c {
+                FileCmd::Download { xfer, remote, local_dir } => {
+                    let p = Arc::new(Progress::default());
+                    downloads.expect(xfer, local_dir, Some(p.clone()));
+                    active.insert(xfer, p);
+                    tx.send(&Msg::Download { xfer, path: remote }).await?;
+                }
+                FileCmd::Upload { xfer, local, remote_dir } => {
+                    let p = Arc::new(Progress::default());
+                    active.insert(xfer, p.clone());
+                    uploads.insert(xfer, p.clone());
+                    tx.send(&Msg::Upload { xfer, dir: remote_dir }).await?;
+                    let up_tx = up_tx.clone();
+                    tokio::task::spawn_blocking(move || files::send_tree(xfer, &local, &up_tx, &p));
+                }
+                FileCmd::Cancel(xfer) => {
+                    if let Some(p) = uploads.get(&xfer) {
+                        p.cancel.store(true, Ordering::Relaxed);
+                    } else if downloads.is_expected(xfer) {
+                        tx.send(&Msg::FileCancel { xfer }).await?;
+                        downloads.cancel(xfer);
+                        if let Some(p) = active.remove(&xfer) {
+                            emit(report(xfer, &p, true, Some("cancelled".into())));
+                        }
+                    }
+                }
+            },
             Some(t) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
                 tx.send(&Msg::Clipboard(t)).await?
             }
@@ -150,6 +213,29 @@ async fn run(
                         emit(Event::Clipboard(t));
                     }
                     Msg::Chat(t) => emit(Event::Chat(t)),
+                    m @ (Msg::RootsList { .. } | Msg::DirEntries { .. } | Msg::FsOk { .. } | Msg::FsError { .. }) => emit(Event::Fs(m)),
+                    Msg::FileError { xfer, msg } => {
+                        // The other side can't take the rest of an upload.
+                        if let Some(p) = uploads.get(&xfer) {
+                            p.cancel.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(p) = active.get(&xfer) {
+                            emit(report(xfer, p, false, Some(msg)));
+                        }
+                    }
+                    Msg::TransferDone { xfer, error } if uploads.contains_key(&xfer) => {
+                        uploads.remove(&xfer);
+                        if let Some(p) = active.remove(&xfer) {
+                            emit(report(xfer, &p, true, error));
+                        }
+                    }
+                    m @ (Msg::FileStart { .. } | Msg::FileChunk { .. } | Msg::FileEnd { .. } | Msg::TransferDone { .. }) => {
+                        if let Some((xfer, Received::Done { error, .. })) = downloads.handle(m) {
+                            if let Some(p) = active.remove(&xfer) {
+                                emit(report(xfer, &p, true, error));
+                            }
+                        }
+                    }
                     Msg::Bye(r) => return Ok(r),
                     Msg::Ping(n) => tx.send(&Msg::Pong(n)).await?,
                     _ => {}

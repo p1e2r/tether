@@ -146,6 +146,11 @@ async fn serve(
     let capture_thread = perms.view.then(|| capture::spawn(ctl.clone(), frame_tx));
     let injector = perms.input.then(|| Injector::spawn(ctl.clone()));
     let mut clip = perms.clipboard.then(crate::clipboard::subscribe);
+    // File manager replies and outgoing file data, produced on blocking threads.
+    let (fs_tx, mut fs_rx) = mpsc::channel::<Msg>(16);
+    let mut downloads: std::collections::HashMap<u32, std::sync::Arc<crate::files::Progress>> = Default::default();
+    let mut uploads = crate::files::Receiver::default();
+    let mut upload_failed = std::collections::HashSet::<u32>::new();
 
     let mut tx = e.tx;
     let mut rx = e.rx;
@@ -154,6 +159,13 @@ async fn serve(
             tokio::select! {
                 _ = cancel.notified() => break,
                 Some(m) = peer_rx.recv() => tx.send(&m).await?,
+                Some(m) = fs_rx.recv() => {
+                    if let Msg::TransferDone { xfer, error } = &m {
+                        downloads.remove(xfer);
+                        if let Some(e) = error { info!("download {xfer} by {who} failed: {e}") }
+                    }
+                    tx.send(&m).await?
+                }
                 Some(t) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
                     tx.send(&Msg::Clipboard(t)).await?
                 }
@@ -188,6 +200,57 @@ async fn serve(
                             drop(st);
                             core.changed();
                         },
+                        m @ (Msg::Roots { .. } | Msg::ListDir { .. } | Msg::Mkdir { .. } | Msg::Remove { .. } | Msg::Rename { .. })
+                            if perms.file_transfer =>
+                        {
+                            if matches!(m, Msg::Remove { .. } | Msg::Rename { .. } | Msg::Mkdir { .. }) {
+                                info!("{who}: {m:?}");
+                            }
+                            let fs_tx = fs_tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                if let Some(r) = crate::files::handle_request(&m) {
+                                    let _ = fs_tx.blocking_send(r);
+                                }
+                            });
+                        }
+                        Msg::Download { xfer, path } if perms.file_transfer => {
+                            info!("{who} downloads {path}");
+                            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                            let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path: path.clone(), size, upload: false }));
+                            let progress = std::sync::Arc::new(crate::files::Progress::default());
+                            downloads.insert(xfer, progress.clone());
+                            let fs_tx = fs_tx.clone();
+                            tokio::task::spawn_blocking(move || crate::files::send_tree(xfer, std::path::Path::new(&path), &fs_tx, &progress));
+                        }
+                        Msg::FileCancel { xfer } => {
+                            if let Some(p) = downloads.get(&xfer) { p.cancel.store(true, Ordering::Relaxed) }
+                            uploads.cancel(xfer);
+                        }
+                        Msg::Upload { xfer, dir } if perms.file_transfer => {
+                            info!("{who} uploads into {dir}");
+                            uploads.expect(xfer, std::path::PathBuf::from(dir), None);
+                        }
+                        m @ (Msg::FileStart { .. } | Msg::FileChunk { .. } | Msg::FileEnd { .. } | Msg::TransferDone { .. }) => {
+                            let start = match &m { Msg::FileStart { path, size, .. } => Some((path.clone(), *size)), _ => None };
+                            if let Some((xfer, r)) = uploads.handle(m) {
+                                if let Some((path, size)) = start {
+                                    let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path, size, upload: true }));
+                                }
+                                match r {
+                                    crate::files::Received::Done { error, .. } => {
+                                        upload_failed.remove(&xfer);
+                                        tx.send(&Msg::TransferDone { xfer, error }).await?;
+                                    }
+                                    crate::files::Received::Progress => {
+                                        if let Some(e) = uploads.error(xfer) {
+                                            if upload_failed.insert(xfer) {
+                                                tx.send(&Msg::FileError { xfer, msg: e.to_string() }).await?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Msg::Ping(n) => tx.send(&Msg::Pong(n)).await?,
                         Msg::Bye(_) => break,
                         _ => {}

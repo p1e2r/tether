@@ -18,7 +18,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tether_proto::msg::{DisplayInfo, HostInfo, Key, MouseButton as RButton, Msg, Permissions, RemoteAction, SessionKind};
+use tether_proto::msg::{DisplayInfo, FileEntry, HostInfo, Key, MouseButton as RButton, Msg, Permissions, RemoteAction, SessionKind};
 
 const BG: u32 = 0x121214;
 const CARD: u32 = 0x1b1b1f;
@@ -191,6 +191,7 @@ struct Session {
     chat: Vec<ChatLine>,
     unread: usize,
     chat_input: Entity<TextField>,
+    files: Option<FilesView>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -263,6 +264,22 @@ impl Session {
             }
             Event::Cursor { .. } => {}
             Event::Clipboard(_) => {}
+            Event::Fs(m) => {
+                if let Some(f) = self.files.as_mut() {
+                    if f.on_fs(m) {
+                        let path = f.remote.path.clone();
+                        let path = if path.is_empty() { f.remote.roots.first().cloned().unwrap_or_default() } else { path };
+                        f.list_remote(&self.handle, path);
+                    }
+                }
+            }
+            Event::Transfer { xfer, file, bytes, done, error } => {
+                if let Some(f) = self.files.as_mut() {
+                    if let Some(side) = f.on_transfer(xfer, file, bytes, done, error) {
+                        f.refresh(&self.handle, side);
+                    }
+                }
+            }
             Event::Chat(t) => {
                 self.chat.push(ChatLine { mine: false, text: t });
                 if self.panel != Panel::Chat {
@@ -546,6 +563,7 @@ impl Shell {
             chat: Vec::new(),
             unread: 0,
             chat_input,
+            files: None,
         };
         let focus = s.focus.clone();
         let idx = match at {
@@ -842,6 +860,42 @@ impl Shell {
                     }
                 })));
             }
+            if t.perms.file_transfer {
+                bar = bar.child(tab_chip("files", "Files", t.panel == Panel::Files).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    let Some(t) = this.tabs.get_mut(idx) else { return };
+                    if t.panel == Panel::Files {
+                        t.panel = Panel::None;
+                        window.focus(&t.focus, cx);
+                    } else {
+                        t.panel = Panel::Files;
+                        if t.files.is_none() {
+                            let sid = t.sid;
+                            let input = cx.new(|cx| TextField::new("Folder name", false, false, cx));
+                            cx.subscribe_in(&input, window, move |this, field, _: &Submit, _, cx| {
+                                let name = field.update(cx, |f, cx| {
+                                    let t = std::mem::take(&mut f.text);
+                                    cx.notify();
+                                    t
+                                });
+                                if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                                    if let Some(f) = t.files.as_mut() {
+                                        if let Some(side) = f.naming {
+                                            f.mkdir(&t.handle, side, &name);
+                                        }
+                                    }
+                                    cx.notify();
+                                }
+                            })
+                            .detach();
+                            let mut f = FilesView::new(t.info.as_ref().map(|i| i.os.as_str()), input);
+                            let req = f.req();
+                            t.send(Msg::Roots { req });
+                            t.files = Some(f);
+                        }
+                    }
+                    cx.notify();
+                })));
+            }
         }
         if t.connected {
             bar = bar
@@ -975,7 +1029,10 @@ impl Shell {
         }
 
         let side = (t.panel == Panel::Chat).then(|| chat_panel(&t.chat, t.chat_input.clone(), ("chat-log", idx)));
-        let area = div().flex_1().min_h_0().flex().flex_row().child(area).when_some(side, |d, p| d.child(p));
+        let area = match (&t.files, t.panel) {
+            (Some(f), Panel::Files) if t.connected => self.files_view(idx, f, cx),
+            _ => div().flex_1().min_h_0().flex().flex_row().child(area).when_some(side, |d, p| d.child(p)),
+        };
         div()
             .size_full()
             .flex()
@@ -993,6 +1050,192 @@ impl Shell {
             })
             .child(area)
             .into_any_element()
+    }
+
+    fn files_view(&self, idx: usize, f: &FilesView, cx: &mut Context<Self>) -> Div {
+        let mut transfers = div().flex().flex_col().gap_1();
+        for t in f.transfers.iter().rev().take(5) {
+            let (color, state) = match (&t.error, t.done) {
+                (Some(e), _) => (RED, e.clone()),
+                (None, true) => (GREEN, format!("done, {}", fmt_size(t.bytes))),
+                (None, false) => (MUTED, format!("{}  {}", t.file, fmt_size(t.bytes))),
+            };
+            let xfer = t.xfer;
+            transfers = transfers.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().w(px(220.)).overflow_hidden().child(t.label.clone()))
+                    .child(div().flex_1().overflow_hidden().text_color(rgb(color)).child(state))
+                    .when(!t.done, |d| {
+                        d.child(button(("cancel", xfer as usize), "Cancel", Style::Ghost).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
+                            if let Some(t) = this.tabs.get(idx) {
+                                let _ = t.handle.files.send(controller::FileCmd::Cancel(xfer));
+                            }
+                        })))
+                    }),
+            );
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .gap_3()
+                    .child(self.pane_view(idx, f, Side::Local, cx))
+                    .child(self.pane_view(idx, f, Side::Remote, cx)),
+            )
+            .when(!f.transfers.is_empty(), |d| d.child(card().p_3().text_xs().child(transfers)))
+    }
+
+    fn pane_view(&self, idx: usize, f: &FilesView, side: Side, cx: &mut Context<Self>) -> Div {
+        let pane = match side {
+            Side::Local => &f.local,
+            Side::Remote => &f.remote,
+        };
+        let k = side as usize;
+        let act = move |cx: &mut Context<Self>, name: &'static str, label: &'static str, style: Style, go: fn(&mut FilesView, &controller::Handle, Side)| {
+            button((name, k), label, style).on_click(cx.listener(move |this: &mut Shell, _: &ClickEvent, window, cx| {
+                if let Some(t) = this.tabs.get_mut(idx) {
+                    if let Some(f) = t.files.as_mut() {
+                        go(f, &t.handle, side);
+                        if f.naming == Some(side) {
+                            window.focus(&f.name_input.read(cx).focus.clone(), cx);
+                        }
+                    }
+                    cx.notify();
+                }
+            }))
+        };
+        let has_sel = pane.selected.is_some();
+        let confirm = f.confirm_delete == Some(side);
+        let mut tools = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(act(cx, "up", "Up", Style::Ghost, |f, h, s| {
+                let p = f.pane(s).path.clone();
+                if let Some(parent) = f.parent(s, &p) {
+                    f.open(h, s, parent);
+                }
+            }))
+            .child(act(cx, "refresh", "Refresh", Style::Ghost, |f, h, s| f.refresh(h, s)))
+            .child(act(cx, "mkdir", "New folder", Style::Ghost, |f, _, s| {
+                f.naming = if f.naming == Some(s) { None } else { Some(s) };
+            }));
+        if has_sel {
+            tools = tools.child(if confirm {
+                act(cx, "del", "Delete?", Style::Danger, |f, h, s| f.delete(h, s))
+            } else {
+                act(cx, "del", "Delete", Style::Ghost, |f, _, s| f.confirm_delete = Some(s))
+            });
+        }
+        tools = tools.child(div().flex_1());
+        if has_sel {
+            tools = tools.child(match side {
+                Side::Local => act(cx, "send", "Send →", Style::Primary, |f, h, _| f.transfer(h, Side::Local)),
+                Side::Remote => act(cx, "get", "← Get", Style::Primary, |f, h, _| f.transfer(h, Side::Remote)),
+            });
+        }
+
+        let mut roots = div().flex().flex_wrap().gap_1();
+        for (n, r) in pane.roots.iter().enumerate() {
+            let r2 = r.clone();
+            roots = roots.child(
+                tab_chip(("root", k * 100 + n), r.clone(), pane.path == *r).text_xs().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(t) = this.tabs.get_mut(idx) {
+                        if let Some(f) = t.files.as_mut() {
+                            f.open(&t.handle, side, r2.clone());
+                        }
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+
+        let mut list = div().id(("list", k)).flex_1().min_h_0().overflow_y_scroll().flex().flex_col();
+        if pane.path.is_empty() {
+            list = list.child(div().p_3().text_color(rgb(MUTED)).child("Loading…"));
+        } else if pane.entries.is_empty() {
+            list = list.child(div().p_3().text_color(rgb(MUTED)).child("Empty folder"));
+        }
+        const MAX_ROWS: usize = 2000;
+        for (i, e) in pane.entries.iter().enumerate().take(MAX_ROWS) {
+            let sel = pane.selected == Some(i);
+            let is_dir = e.is_dir;
+            let name = e.name.clone();
+            list = list.child(
+                div()
+                    .id(("row", k * 1_000_000 + i))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .when(sel, |d| d.bg(rgb(0x3a2318)))
+                    .when(!sel, |d| d.hover(|s| s.bg(rgb(HOVER))))
+                    .child(div().w(px(16.)).text_color(rgb(if is_dir { ACCENT } else { MUTED })).child(if is_dir { "▸" } else { " " }))
+                    .child(div().flex_1().overflow_hidden().child(e.name.clone()))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(if is_dir { String::new() } else { fmt_size(e.size) }))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        let Some(t) = this.tabs.get_mut(idx) else { return };
+                        let Some(f) = t.files.as_mut() else { return };
+                        f.confirm_delete = None;
+                        if ev.click_count() >= 2 && is_dir {
+                            let dir = f.pane(side).path.clone();
+                            let path = f.join(side, &dir, &name);
+                            f.open(&t.handle, side, path);
+                        } else {
+                            f.pane(side).selected = Some(i);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        if pane.entries.len() > MAX_ROWS {
+            list = list.child(div().p_2().text_xs().text_color(rgb(MUTED)).child(format!("…and {} more", pane.entries.len() - MAX_ROWS)));
+        }
+
+        card()
+            .p_3()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_color(rgb(MUTED)).child(match side {
+                Side::Local => "This computer",
+                Side::Remote => "Other computer",
+            }))
+            .child(div().font_family(MONO).text_xs().overflow_hidden().child(if pane.path.is_empty() { "…".to_string() } else { pane.path.clone() }))
+            .when(pane.roots.len() > 1, |d| d.child(roots))
+            .child(tools)
+            .when(f.naming == Some(side), |d| {
+                d.child(div().flex().gap_2().child(div().flex_1().child(f.name_input.clone())).child(button(("mk", k), "Create", Style::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let Some(t) = this.tabs.get_mut(idx) else { return };
+                    let Some(f) = t.files.as_mut() else { return };
+                    let name = f.name_input.update(cx, |i, cx| {
+                        let n = std::mem::take(&mut i.text);
+                        cx.notify();
+                        n
+                    });
+                    f.mkdir(&t.handle, side, &name);
+                    cx.notify();
+                }))))
+            })
+            .when_some(pane.error.clone(), |d, e| d.child(div().text_xs().text_color(rgb(RED)).child(e)))
+            .child(list)
     }
 
     fn settings_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1170,4 +1413,250 @@ fn tab_chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bo
         .when(active, |d| d.bg(rgb(0x26262c)))
         .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
         .child(label.into())
+}
+
+// ---------------------------------------------------------------------------
+// File manager (inside a session): this computer on the left, the other one on
+// the right.
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Local,
+    Remote,
+}
+
+#[derive(Default)]
+struct Pane {
+    path: String,
+    entries: Vec<FileEntry>,
+    selected: Option<usize>,
+    error: Option<String>,
+    roots: Vec<String>,
+}
+
+struct TransferRow {
+    xfer: u32,
+    label: String,
+    file: String,
+    bytes: u64,
+    done: bool,
+    error: Option<String>,
+}
+
+struct FilesView {
+    local: Pane,
+    remote: Pane,
+    /// Path separator on the other computer.
+    sep: &'static str,
+    transfers: Vec<TransferRow>,
+    next_xfer: u32,
+    next_req: u32,
+    /// Request whose listing we're waiting for.
+    list_req: u32,
+    naming: Option<Side>,
+    confirm_delete: Option<Side>,
+    name_input: Entity<TextField>,
+}
+
+impl FilesView {
+    fn new(host_os: Option<&str>, name_input: Entity<TextField>) -> Self {
+        let mut v = FilesView {
+            local: Pane::default(),
+            remote: Pane::default(),
+            sep: if host_os == Some("windows") { "\\" } else { "/" },
+            transfers: Vec::new(),
+            next_xfer: 0,
+            next_req: 0,
+            list_req: 0,
+            naming: None,
+            confirm_delete: None,
+            name_input,
+        };
+        v.local.roots = crate::files::roots();
+        let home = v.local.roots.first().cloned().unwrap_or_else(|| "/".into());
+        v.list_local(&home);
+        v
+    }
+
+    fn pane(&mut self, s: Side) -> &mut Pane {
+        match s {
+            Side::Local => &mut self.local,
+            Side::Remote => &mut self.remote,
+        }
+    }
+
+    fn list_local(&mut self, path: &str) {
+        match crate::files::list(path) {
+            Ok((p, e)) => {
+                self.local.path = p;
+                self.local.entries = e;
+                self.local.selected = None;
+                self.local.error = None;
+            }
+            Err(e) => self.local.error = Some(format!("{path}: {e}")),
+        }
+    }
+
+    fn req(&mut self) -> u32 {
+        self.next_req += 1;
+        self.next_req
+    }
+
+    fn list_remote(&mut self, s: &controller::Handle, path: String) {
+        let req = self.req();
+        self.list_req = req;
+        let _ = s.to_host.send(Msg::ListDir { req, path });
+    }
+
+    fn join(&self, side: Side, dir: &str, name: &str) -> String {
+        match side {
+            Side::Local => std::path::Path::new(dir).join(name).to_string_lossy().into_owned(),
+            Side::Remote if dir.ends_with(self.sep) => format!("{dir}{name}"),
+            Side::Remote => format!("{dir}{}{name}", self.sep),
+        }
+    }
+
+    fn parent(&self, side: Side, path: &str) -> Option<String> {
+        match side {
+            Side::Local => std::path::Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()),
+            Side::Remote => {
+                let t = path.trim_end_matches(self.sep);
+                let i = t.rfind(self.sep)?;
+                let p = &t[..i];
+                // "/" on Unix, "C:\" on Windows.
+                Some(if p.is_empty() || p.ends_with(':') { format!("{p}{}", self.sep) } else { p.to_string() })
+            }
+        }
+    }
+
+    fn open(&mut self, s: &controller::Handle, side: Side, path: String) {
+        self.confirm_delete = None;
+        match side {
+            Side::Local => self.list_local(&path),
+            Side::Remote => self.list_remote(s, path),
+        }
+    }
+
+    fn refresh(&mut self, s: &controller::Handle, side: Side) {
+        let p = self.pane(side).path.clone();
+        if !p.is_empty() {
+            self.open(s, side, p);
+        }
+    }
+
+    fn selected_path(&mut self, side: Side) -> Option<(String, bool)> {
+        let pane = self.pane(side);
+        let e = pane.entries.get(pane.selected?)?.clone();
+        let dir = pane.path.clone();
+        Some((self.join(side, &dir, &e.name), e.is_dir))
+    }
+
+    fn transfer(&mut self, s: &controller::Handle, from: Side) {
+        let Some((path, _)) = self.selected_path(from) else { return };
+        self.next_xfer += 1;
+        let xfer = self.next_xfer;
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
+        let (cmd, label) = match from {
+            Side::Local => {
+                let remote_dir = self.remote.path.clone();
+                (controller::FileCmd::Upload { xfer, local: path.into(), remote_dir }, format!("↑ {name}"))
+            }
+            Side::Remote => {
+                let local_dir = std::path::PathBuf::from(&self.local.path);
+                (controller::FileCmd::Download { xfer, remote: path, local_dir }, format!("↓ {name}"))
+            }
+        };
+        if from == Side::Local && self.remote.path.is_empty() {
+            return;
+        }
+        let _ = s.files.send(cmd);
+        self.transfers.push(TransferRow { xfer, label, file: String::new(), bytes: 0, done: false, error: None });
+    }
+
+    fn delete(&mut self, s: &controller::Handle, side: Side) {
+        self.confirm_delete = None;
+        let Some((path, _)) = self.selected_path(side) else { return };
+        match side {
+            Side::Local => {
+                if let Err(e) = crate::files::remove(&path) {
+                    self.local.error = Some(e.to_string());
+                }
+                self.refresh(s, Side::Local);
+            }
+            Side::Remote => {
+                let req = self.req();
+                let _ = s.to_host.send(Msg::Remove { req, path });
+            }
+        }
+    }
+
+    fn mkdir(&mut self, s: &controller::Handle, side: Side, name: &str) {
+        self.naming = None;
+        let name = name.trim();
+        if name.is_empty() || name.contains(['/', '\\']) {
+            return;
+        }
+        let dir = self.pane(side).path.clone();
+        let path = self.join(side, &dir, name);
+        match side {
+            Side::Local => {
+                if let Err(e) = std::fs::create_dir_all(&path) {
+                    self.local.error = Some(e.to_string());
+                }
+                self.refresh(s, Side::Local);
+            }
+            Side::Remote => {
+                let req = self.req();
+                let _ = s.to_host.send(Msg::Mkdir { req, path });
+            }
+        }
+    }
+
+    /// Answers from the other computer. Returns true when the remote listing
+    /// should be refreshed.
+    fn on_fs(&mut self, m: Msg) -> bool {
+        match m {
+            Msg::RootsList { roots, .. } => {
+                let first = self.remote.path.is_empty();
+                self.remote.roots = roots;
+                return first;
+            }
+            Msg::DirEntries { req, path, entries } if req == self.list_req => {
+                self.remote.path = path;
+                self.remote.entries = entries;
+                self.remote.selected = None;
+                self.remote.error = None;
+            }
+            Msg::FsOk { .. } => return true,
+            Msg::FsError { req, msg } => {
+                self.remote.error = Some(msg);
+                let _ = req;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn on_transfer(&mut self, xfer: u32, file: String, bytes: u64, done: bool, error: Option<String>) -> Option<Side> {
+        let row = self.transfers.iter_mut().find(|t| t.xfer == xfer)?;
+        if !file.is_empty() {
+            row.file = file;
+        }
+        row.bytes = bytes;
+        row.error = error.or(row.error.take());
+        row.done = done;
+        // Show the new files once a transfer finishes.
+        (done).then(|| if row.label.starts_with('↓') { Side::Local } else { Side::Remote })
+    }
+}
+
+fn fmt_size(b: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
 }

@@ -6,6 +6,7 @@
 //! tether set-server <url>        e.g. wss://remote.example.com or ws://192.168.1.10:21800
 //! tether set-password <pw>       permanent password for unattended access ("" clears it)
 //! tether connect <id> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
+//!                [--clip text] [--chat text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                                connect without a window (scripting and tests)
 //! ```
 
@@ -15,6 +16,7 @@ mod capture;
 mod clipboard;
 mod config;
 mod controller;
+mod files;
 mod core;
 mod host;
 mod input;
@@ -108,17 +110,22 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
     let text = flag(args, "--type").map(str::to_string);
     let clip = flag(args, "--clip").map(str::to_string);
     let chat = flag(args, "--chat").map(str::to_string);
+    let ls = flag(args, "--ls").map(str::to_string);
+    let get = flag(args, "--get").map(str::to_string);
+    let put = flag(args, "--put").map(std::path::PathBuf::from);
+    let into = flag(args, "--into").map(str::to_string);
+    let mut pending = 0usize;
     let mut canvas: Option<image::RgbaImage> = None;
     let mut frames = 0;
     let mut finish_at: Option<tokio::time::Instant> = None;
     let wait: u64 = flag(args, "--wait").and_then(|s| s.parse().ok()).unwrap_or(0);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30 + wait);
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(30 + wait);
     let events = h.events;
     loop {
         if tokio::time::Instant::now() > deadline {
             bail!("timed out");
         }
-        if finish_at.is_some_and(|t| tokio::time::Instant::now() > t) {
+        if pending == 0 && finish_at.is_some_and(|t| tokio::time::Instant::now() > t) {
             if let (Some(path), Some(c)) = (&snapshot, &canvas) {
                 c.save(path)?;
                 println!("saved {path}");
@@ -153,6 +160,20 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 if let Some(t) = &chat {
                     h.to_host.send(Msg::Chat(t.clone()))?;
                 }
+                if let Some(p) = &ls {
+                    h.to_host.send(Msg::ListDir { req: 1, path: p.clone() })?;
+                    pending += 1;
+                }
+                if let Some(r) = &get {
+                    let local_dir = std::path::PathBuf::from(into.clone().unwrap_or_else(|| ".".into()));
+                    h.files.send(controller::FileCmd::Download { xfer: 1, remote: r.clone(), local_dir })?;
+                    pending += 1;
+                }
+                if let Some(l) = &put {
+                    let remote_dir = into.clone().context("--put needs --into <folder on the other computer>")?;
+                    h.files.send(controller::FileCmd::Upload { xfer: 2, local: l.clone(), remote_dir })?;
+                    pending += 1;
+                }
             }
             controller::Event::Frame { size, patches, full, .. } => {
                 frames += 1;
@@ -172,6 +193,31 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
             controller::Event::Cursor { .. } => {}
             controller::Event::Clipboard(t) => println!("remote clipboard: {t}"),
             controller::Event::Chat(t) => println!("chat: {t}"),
+            controller::Event::Fs(m) => {
+                pending = pending.saturating_sub(1);
+                match m {
+                    Msg::DirEntries { path, entries, .. } => {
+                        println!("{path}:");
+                        for e in entries {
+                            println!("  {}{}  {}", e.name, if e.is_dir { "/" } else { "" }, e.size);
+                        }
+                    }
+                    other => println!("{other:?}"),
+                }
+            }
+            controller::Event::Transfer { xfer, file, bytes, done, error } => {
+                if done {
+                    pending = pending.saturating_sub(1);
+                    match error {
+                        Some(e) => println!("transfer {xfer} failed: {e}"),
+                        None => println!("transfer {xfer} done: {bytes} bytes"),
+                    }
+                } else {
+                    println!("transfer {xfer}: {file} {bytes} bytes");
+                }
+                finish_at = Some(tokio::time::Instant::now() + Duration::from_millis(500));
+                deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            }
             controller::Event::Closed(r) => bail!("closed: {r}"),
         }
     }

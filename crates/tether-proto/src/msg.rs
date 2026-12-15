@@ -266,6 +266,16 @@ pub enum Msg {
     /// Host updated permissions mid-session (e.g. the host user toggled one).
     Perms(Permissions),
     Bye(String),
+
+    // ---- files, continued ----
+    /// Controller -> host: the files of transfer `xfer` that follow go into
+    /// folder `dir` on the host.
+    Upload { xfer: u32, dir: String },
+    /// End of transfer `xfer` (download or upload). In a transfer, FileStart
+    /// paths are relative to the destination folder, with `/` separators; a
+    /// path ending in `/` is an empty folder. The receiver answers an upload
+    /// with its own TransferDone once everything is written.
+    TransferDone { xfer: u32, error: Option<String> },
 }
 
 /// File chunk size used by both sides.
