@@ -1,0 +1,13 @@
+services:
+  tetherd:
+    image: ghcr.io/p1e2r/tetherd:latest
+    build: .
+    restart: unless-stopped
+    ports:
+      - "21800:21800"
+    environment:
+      # Set this when the server sits behind HTTPS, e.g. wss://remote.example.com
+      TETHER_PUBLIC_URL: ""
+      RUST_LOG: info
+    volumes:
+      - ./data:/data

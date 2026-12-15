@@ -1,0 +1,90 @@
+# Tether plan
+
+Tether is a self-hosted remote desktop, written from scratch in Rust and released
+under the MIT license. It aims to match RustDesk feature for feature, including
+everything RustDesk sells in its Server Pro plans, with no license keys and no
+user or device limits. No RustDesk code is used.
+
+It is built in rounds. Each round ends with a working, tested build.
+
+## Architecture
+
+- **tether-proto**: shared protocol. Noise_XX (X25519, ChaCha20-Poly1305, BLAKE2s)
+  end-to-end encryption between the two computers, postcard-encoded messages,
+  WebSocket and TCP transports.
+- **tetherd**: the server. One HTTP port (default 21800) serves the rendezvous
+  service, the relay and (later) the web console and API, so it works behind a
+  reverse proxy or a Cloudflare tunnel. SQLite storage. Docker image.
+- **tether**: the desktop app for macOS, Windows and Linux, with a small egui UI.
+  The same app shares its own screen (host) and controls other computers.
+
+The relay only ever sees ciphertext. The controller pins the host's public key,
+which it gets from the server, and shows its fingerprint.
+
+## Features
+
+### Core (RustDesk free features)
+
+- [ ] Connect by 9-digit ID through the server
+- [ ] One-time password, refreshed after each session
+- [ ] Permanent password for unattended access
+- [ ] End-to-end encryption with key pinning
+- [ ] Screen sharing (changed-tile JPEG streaming, adaptive flow control)
+- [ ] Mouse and keyboard control
+- [ ] Multiple monitors
+- [ ] View-only sessions
+- [ ] Quality and frame rate settings
+- [ ] Relay fallback that works through NAT and firewalls
+- [ ] Direct LAN connections
+- [ ] LAN discovery
+- [ ] Wake-on-LAN
+- [ ] File transfer (browse, upload, download, rename, delete)
+- [ ] Clipboard sync
+- [ ] Chat
+- [ ] TCP tunnels (port forwarding)
+- [ ] Accept / deny prompt on the host
+- [ ] Recent sessions and local address book
+- [ ] Session recording
+- [ ] Ctrl+Alt+Del, lock screen, restart
+- [ ] Privacy mode (blank host screen)
+- [ ] Audio
+- [ ] Headless host mode and system service install (systemd, launchd, Windows service)
+
+### Pro features (RustDesk paid plans, free here)
+
+- [ ] Web console
+- [ ] Login users (no limit) with 2FA (TOTP)
+- [ ] Managed devices (no limit)
+- [ ] Unlimited concurrent connections
+- [ ] Shared address books synced to clients
+- [ ] Audit log: connections, file transfers, alarms, console actions
+- [ ] Change ID
+- [ ] Access control: users, user groups, device groups, cross-group access
+- [ ] Control roles (what a technician can do in a session)
+- [ ] Centralized settings (strategies pushed to devices)
+- [ ] Distributed relay servers
+- [ ] OIDC single sign-on
+- [ ] GitHub sign-in
+- [ ] LDAP / Active Directory
+- [ ] Email login verification (SMTP)
+- [ ] API tokens and REST API
+- [ ] Custom client generator (branded, pre-configured clients)
+- [ ] Web client (control a computer from a browser tab)
+- [ ] WebSocket transport (built in from day one)
+
+## Rounds
+
+- [ ] **Round 1, core**: server in Docker (rendezvous + relay), desktop app with
+      connect by ID, one-time and permanent passwords, screen sharing, mouse and
+      keyboard, end-to-end encryption.
+- [ ] **Round 2, everyday tools**: file transfer, clipboard, chat, multi-monitor,
+      view-only, quality, direct LAN, accept prompt, address book, LAN discovery,
+      Wake-on-LAN, TCP tunnels.
+- [ ] **Round 3, accounts**: web console, users, 2FA, managed devices, audit log,
+      change ID, API tokens.
+- [ ] **Round 4, control**: user and device groups, access control, cross-group
+      access, control roles, strategies, shared address books.
+- [ ] **Round 5, identity**: OIDC, GitHub sign-in, LDAP, email verification.
+- [ ] **Round 6, scale and distribution**: distributed relays, custom client
+      generator, web client, recording, audio, privacy mode, service install,
+      release builds for macOS, Windows and Linux.
