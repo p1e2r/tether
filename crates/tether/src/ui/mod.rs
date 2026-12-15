@@ -1,0 +1,130 @@
+//! Desktop UI, built on GPUI (Zed's native, GPU-rendered Rust UI framework).
+//!
+//! The windows follow RustDesk's desktop layout: a main window (home and
+//! settings), a window of remote sessions, a window of file transfers, and a
+//! small connection window on the computer being controlled.
+
+mod cm;
+mod files;
+mod home;
+mod icons;
+mod remote;
+mod theme;
+mod widgets;
+
+use crate::core::CoreRef;
+use futures::{StreamExt, channel::mpsc};
+use gpui::{App, AppContext, AssetSource, Bounds, Global, SharedString, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, px, size};
+use std::borrow::Cow;
+use tether_proto::msg::SessionKind;
+
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        Ok(icons::ICONS.iter().find(|(p, _)| *p == path).map(|(_, b)| Cow::Borrowed(*b)))
+    }
+    fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
+        Ok(icons::ICONS.iter().filter(|(p, _)| p.starts_with(path)).map(|(p, _)| SharedString::from(*p)).collect())
+    }
+}
+
+/// Open windows, so a new session joins the existing one.
+pub struct Windows {
+    pub core: CoreRef,
+    pub remote: Option<WindowHandle<remote::RemoteWindow>>,
+    pub files: Option<WindowHandle<remote::RemoteWindow>>,
+    pub cm: Option<WindowHandle<cm::CmWindow>>,
+    /// The connection window is being opened.
+    pub cm_opening: bool,
+}
+impl Global for Windows {}
+
+pub fn run(core: CoreRef) -> anyhow::Result<()> {
+    core.ui.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (wake_tx, wake_rx) = mpsc::unbounded::<()>();
+    {
+        let tx = wake_tx.clone();
+        *core.notify.lock().unwrap() = Some(Box::new(move || {
+            let _ = tx.unbounded_send(());
+        }));
+    }
+    gpui_platform::application().with_assets(Assets).run(move |cx: &mut App| {
+        cx.set_global(theme::Pref(core.cfg().theme));
+        cx.set_global(Windows { core: core.clone(), remote: None, files: None, cm: None, cm_opening: false });
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let bounds = Bounds::centered(None, size(px(900.), px(620.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions { title: Some("Tether".into()), ..Default::default() }),
+                window_min_size: Some(size(px(720.), px(480.))),
+                ..Default::default()
+            },
+            move |window, cx| cx.new(|cx| home::MainWindow::new(core, wake_rx, window, cx)),
+        )
+        .detach();
+        cx.activate(true);
+    });
+    Ok(())
+}
+
+/// Keeps the UI in step with the core: one wake per change.
+fn spawn_wake<V: 'static>(mut rx: mpsc::UnboundedReceiver<()>, cx: &mut gpui::Context<V>, on: fn(&mut V, &mut gpui::Context<V>)) {
+    cx.spawn(async move |this, cx| {
+        while rx.next().await.is_some() {
+            // Coalesce bursts (frames arrive fast).
+            while rx.try_recv().is_ok() {}
+            if this.update(cx, |this, cx| on(this, cx)).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+/// Open a session to `target` in the remote window (or the file transfer
+/// window), making the window if it isn't open.
+pub fn open_session(cx: &mut App, target: String, password: String, kind: SessionKind) {
+    let files = kind == SessionKind::FileTransfer;
+    let w = cx.global::<Windows>();
+    let core = w.core.clone();
+    let existing = if files { w.files } else { w.remote };
+    if let Some(h) = existing {
+        let (t, p) = (target.clone(), password.clone());
+        let ok = h.update(cx, move |view, window, cx| {
+            view.add(t, p, kind, window, cx);
+            window.activate_window();
+        });
+        if ok.is_ok() {
+            return;
+        }
+    }
+    let bounds = Bounds::centered(None, size(px(if files { 1000. } else { 1200. }), px(if files { 640. } else { 760. })), cx);
+    let task = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some(if files { "File Transfer" } else { "Remote Desktop" }.into()), ..Default::default() }),
+            window_min_size: Some(size(px(640.), px(420.))),
+            ..Default::default()
+        },
+        move |window, cx| {
+            cx.new(|cx| {
+                let mut v = remote::RemoteWindow::new(core, files, window, cx);
+                v.add(target, password, kind, window, cx);
+                v
+            })
+        },
+    );
+    cx.spawn(async move |cx| {
+        if let Ok(h) = task.await {
+            let _ = cx.update_global::<Windows, _>(|w, _| if files { w.files = Some(h) } else { w.remote = Some(h) });
+        }
+    })
+    .detach();
+}
