@@ -3,7 +3,8 @@
 A self-hosted remote desktop, written from scratch in Rust. MIT licensed, no
 license keys, no user or device limits. It aims to match RustDesk feature for
 feature, including the features RustDesk sells in its Pro plans. No RustDesk
-code is used. See [PLAN.md](PLAN.md) for the feature list and the rounds.
+code is used. See [PLAN.md](PLAN.md) for the feature list and the rounds, and
+[UNFINISHED.md](UNFINISHED.md) for what is not done or tested yet.
 
 Status: **round 1 (core)** works. Connect by ID, one-time and permanent
 passwords, end-to-end encryption, screen sharing, mouse and keyboard, view-only
