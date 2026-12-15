@@ -1,0 +1,26 @@
+[package]
+name = "tether"
+description = "Tether desktop app: share this screen or control another computer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tether-proto.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+rand.workspace = true
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["x11", "wayland"] }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+xcap = "0.10"
+enigo = "0.6"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+jpeg-encoder = "0.7"
+dirs = "6"
+whoami = "1"

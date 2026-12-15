@@ -1,0 +1,190 @@
+//! Host side of a session: someone is connecting to this computer.
+
+use crate::{capture, core::CoreRef, input::Injector};
+use anyhow::{anyhow, bail, Result};
+use std::{sync::atomic::Ordering, time::{Duration, Instant}};
+use tether_proto::{
+    crypto,
+    msg::{HostInfo, Msg, Permissions, SessionKind},
+    rendezvous::{AuditEvent, Controller, RelayInfo, ToServer},
+    transport,
+};
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+const MAX_FAILURES_PER_MINUTE: usize = 5;
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run(
+    core: CoreRef,
+    to_server: mpsc::UnboundedSender<ToServer>,
+    session: String,
+    relay: RelayInfo,
+    controller: Controller,
+    kind: SessionKind,
+    server_perms: Permissions,
+    controller_pubkey: Option<Vec<u8>>,
+) {
+    let who = controller.id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| controller.ip.clone());
+    let locked = {
+        let mut st = core.state.lock().unwrap();
+        st.failures.retain(|t| t.elapsed() < Duration::from_secs(60));
+        st.failures.len() >= MAX_FAILURES_PER_MINUTE
+    };
+    if locked {
+        let _ = to_server.send(ToServer::Rejected { session, reason: "too many wrong passwords, try again in a minute".into() });
+        return;
+    }
+    let _ = to_server.send(ToServer::Accepted { session: session.clone() });
+    let started = Instant::now();
+    match serve(&core, &to_server, &session, &relay, &controller, kind, server_perms, controller_pubkey.as_deref()).await {
+        Ok(true) => {
+            let _ = to_server.send(ToServer::Audit(AuditEvent::SessionEnd { session: session.clone(), seconds: started.elapsed().as_secs() }));
+            // A one-time password is only good for one session.
+            core.new_otp();
+            info!("session from {who} ended");
+        }
+        Ok(false) => {}
+        Err(e) => warn!("incoming session from {who}: {e:#}"),
+    }
+    core.state.lock().unwrap().incoming.retain(|i| i.session != session);
+    core.changed();
+}
+
+/// Returns Ok(true) when the session was authenticated.
+#[allow(clippy::too_many_arguments)]
+async fn serve(
+    core: &CoreRef,
+    to_server: &mpsc::UnboundedSender<ToServer>,
+    session: &str,
+    relay: &RelayInfo,
+    controller: &Controller,
+    kind: SessionKind,
+    server_perms: Permissions,
+    controller_pubkey: Option<&[u8]>,
+) -> Result<bool> {
+    let cfg = core.cfg();
+    let url = format!("{}?t={}", relay.url, relay.token);
+    let (sink, stream) = transport::ws_connect(&url).await?;
+    let mut e = transport::handshake(sink, stream, &cfg.keypair, false, controller_pubkey).await?;
+
+    let Some(Msg::Hello { kind: hello_kind, name, from_id, .. }) = recv_timeout(&mut e.rx, 15).await? else {
+        bail!("expected hello");
+    };
+    if hello_kind != kind {
+        bail!("session kind mismatch");
+    }
+    e.tx.send(&Msg::Challenge { salt: cfg.salt.clone(), password: true, approval: false, preauthorized: false }).await?;
+    let Some(Msg::Auth { proof, .. }) = recv_timeout(&mut e.rx, 120).await? else {
+        bail!("expected auth");
+    };
+    let otp = core.state.lock().unwrap().otp.clone();
+    let ok = proof.as_deref().is_some_and(|p| {
+        let otp_ok = !otp.is_empty()
+            && crypto::ct_eq(p, &crypto::password_proof(&crypto::password_verifier(&cfg.salt, &otp), &e.handshake_hash));
+        let perm_ok = cfg.permanent.as_deref().is_some_and(|v| {
+            <[u8; 32]>::try_from(v).is_ok_and(|v| crypto::ct_eq(p, &crypto::password_proof(&v, &e.handshake_hash)))
+        });
+        otp_ok || perm_ok
+    });
+    if !ok {
+        core.state.lock().unwrap().failures.push(Instant::now());
+        let _ = to_server.send(ToServer::Audit(AuditEvent::Alarm {
+            kind: "wrong_password".into(),
+            detail: format!("from {} ({})", from_id.as_deref().unwrap_or("?"), controller.ip),
+        }));
+        e.tx.send(&Msg::AuthResult { ok: false, reason: Some("wrong password".into()), perms: Permissions::NONE, displays: vec![], info: None })
+            .await?;
+        return Ok(false);
+    }
+
+    let perms = Permissions::ALL.intersect(server_perms).for_kind(kind);
+    let displays = capture::displays();
+    let cfg_id = core.state.lock().unwrap().id.clone().unwrap_or_default();
+    e.tx.send(&Msg::AuthResult {
+        ok: true,
+        reason: None,
+        perms,
+        displays,
+        info: Some(HostInfo {
+            id: cfg_id,
+            hostname: whoami::fallible::hostname().unwrap_or_default(),
+            os: std::env::consts::OS.into(),
+            username: whoami::username(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        }),
+    })
+    .await?;
+    let who = format!("{name}{}", from_id.as_deref().map(|i| format!(" ({})", tether_proto::id::pretty(i))).unwrap_or_default());
+    info!("{who} connected ({kind:?})");
+    let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+    {
+        let mut st = core.state.lock().unwrap();
+        st.incoming.push(crate::core::Incoming { session: session.to_string(), who: who.clone(), kind, cancel: cancel.clone() });
+    }
+    core.changed();
+    let _ = to_server.send(ToServer::Audit(AuditEvent::SessionStart {
+        session: session.to_string(),
+        peer_id: from_id.clone(),
+        peer_name: name.clone(),
+        peer_user: controller.user.clone(),
+        kind,
+        direct: false,
+    }));
+
+    // Media + input.
+    let ctl = capture::Control::new();
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Msg>(2);
+    let capture_thread = perms.view.then(|| capture::spawn(ctl.clone(), frame_tx));
+    let injector = perms.input.then(|| Injector::spawn(ctl.clone()));
+
+    let mut tx = e.tx;
+    let mut rx = e.rx;
+    let result: Result<()> = async {
+        loop {
+            tokio::select! {
+                _ = cancel.notified() => break,
+                f = frame_rx.recv() => match f {
+                    Some(f) => tx.send(&f).await?,
+                    None => if perms.view { bail!("capture stopped") },
+                },
+                m = rx.recv() => {
+                    let Some(m) = m? else { break };
+                    match m {
+                        Msg::FrameAck { .. } => ctl.ack(),
+                        Msg::SelectDisplay(i) => {
+                            ctl.display.store(i as u32, Ordering::Relaxed);
+                            ctl.force_full.store(true, Ordering::Release);
+                        }
+                        Msg::SetQuality { quality, fps } => {
+                            ctl.quality.store(quality as u32, Ordering::Relaxed);
+                            ctl.fps.store(fps as u32, Ordering::Relaxed);
+                        }
+                        Msg::Refresh => ctl.force_full.store(true, Ordering::Release),
+                        m @ (Msg::MouseMove { .. } | Msg::MouseButton { .. } | Msg::Scroll { .. } | Msg::Key { .. } | Msg::Text(_)) => {
+                            if let Some(inj) = &injector { inj.send(m) }
+                        }
+                        Msg::Action(a) => if perms.actions { if let Some(inj) = &injector { inj.send(Msg::Action(a)) } },
+                        Msg::Ping(n) => tx.send(&Msg::Pong(n)).await?,
+                        Msg::Bye(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    ctl.stop.store(true, Ordering::Release);
+    drop(frame_rx);
+    let _ = tx.send(&Msg::Bye("session ended".into())).await;
+    tx.close().await;
+    if let Some(t) = capture_thread {
+        let _ = tokio::task::spawn_blocking(move || t.join()).await;
+    }
+    result.map(|_| true).or_else(|e| if e.to_string().contains("closed") { Ok(true) } else { Err(e) })
+}
+
+async fn recv_timeout(rx: &mut transport::SecureStream, secs: u64) -> Result<Option<Msg>> {
+    tokio::time::timeout(Duration::from_secs(secs), rx.recv()).await.map_err(|_| anyhow!("peer timed out"))?
+}

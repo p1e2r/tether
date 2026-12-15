@@ -1,0 +1,166 @@
+//! Tether desktop app.
+//!
+//! ```text
+//! tether                         open the app
+//! tether host                    share this computer without a window (unattended)
+//! tether set-server <url>        e.g. wss://remote.example.com or ws://192.168.1.10:21800
+//! tether set-password <pw>       permanent password for unattended access ("" clears it)
+//! tether connect <id> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
+//!                                connect without a window (scripting and tests)
+//! ```
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod capture;
+mod config;
+mod controller;
+mod core;
+mod host;
+mod input;
+mod ui;
+
+use anyhow::{bail, Context, Result};
+use std::time::Duration;
+use tether_proto::msg::{MouseButton, Msg, SessionKind};
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu=warn,wgpu_core=warn,wgpu_hal=warn,naga=warn".into()))
+        .init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build()?;
+    match args.first().map(String::as_str) {
+        None => {
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            ui::run(core)
+        }
+        Some("host") => {
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            rt.block_on(headless_host(core))
+        }
+        Some("set-server") => {
+            let mut c = config::Config::load()?;
+            c.server = args.get(1).context("usage: tether set-server <url>")?.clone();
+            c.save()?;
+            println!("server set to {}", c.server_base());
+            Ok(())
+        }
+        Some("set-password") => {
+            let mut c = config::Config::load()?;
+            let pw = args.get(1).context("usage: tether set-password <password>")?;
+            c.set_permanent(Some(pw.as_str()).filter(|p| !p.is_empty()));
+            c.save()?;
+            println!("{}", if c.permanent.is_some() { "permanent password set" } else { "permanent password removed" });
+            Ok(())
+        }
+        Some("connect") => {
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            rt.block_on(headless_connect(core, &args[1..]))
+        }
+        Some("-h" | "--help" | "help") => {
+            println!("{}", include_str!("main.rs").lines().skip(3).take(7).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
+            Ok(())
+        }
+        Some(other) => bail!("unknown command {other:?}; try `tether help`"),
+    }
+}
+
+async fn headless_host(core: core::CoreRef) -> Result<()> {
+    let mut shown = (None, String::new());
+    loop {
+        let (id, otp, link) = {
+            let st = core.state.lock().unwrap();
+            (st.id.clone(), st.otp.clone(), st.link.clone())
+        };
+        if (id.clone(), otp.clone()) != shown {
+            if let Some(id) = &id {
+                println!("ID: {}   one-time password: {}", tether_proto::id::pretty(id), otp);
+            }
+            shown = (id, otp);
+        }
+        if let core::Link::Offline(e) = link {
+            eprintln!("offline: {e}");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
+}
+
+/// Connect, optionally save one full frame, inject test input, disconnect.
+async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
+    let target = args.first().context("usage: tether connect <id> --password <pw>")?.clone();
+    let password = flag(args, "--password").unwrap_or_default().to_string();
+    // Wait until we're registered so the host sees who we are.
+    for _ in 0..100 {
+        if core.state.lock().unwrap().link == core::Link::Online {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let kind = if args.iter().any(|a| a == "--view-only") { SessionKind::View } else { SessionKind::Control };
+    let h = controller::start(core.clone(), target, password, kind, || {});
+    let snapshot = flag(args, "--snapshot").map(str::to_string);
+    let mv = flag(args, "--move").and_then(|s| s.split_once(',')).and_then(|(x, y)| Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?)));
+    let text = flag(args, "--type").map(str::to_string);
+    let mut canvas: Option<image::RgbaImage> = None;
+    let mut frames = 0;
+    let mut finish_at: Option<tokio::time::Instant> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let events = h.events;
+    loop {
+        if tokio::time::Instant::now() > deadline {
+            bail!("timed out");
+        }
+        if finish_at.is_some_and(|t| tokio::time::Instant::now() > t) {
+            if let (Some(path), Some(c)) = (&snapshot, &canvas) {
+                c.save(path)?;
+                println!("saved {path}");
+            }
+            h.to_host.send(Msg::Bye("done".into()))?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            return Ok(());
+        }
+        let ev = match events.try_recv() {
+            Ok(e) => e,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+            Err(_) => bail!("session ended"),
+        };
+        match ev {
+            controller::Event::Status(s) => println!("{s}"),
+            controller::Event::Connected { displays, fingerprint, info, .. } => {
+                println!("connected; host key {fingerprint}; {} display(s); {:?}", displays.len(), info.map(|i| i.hostname));
+                if let Some((x, y)) = mv {
+                    h.to_host.send(Msg::MouseMove { x, y })?;
+                    h.to_host.send(Msg::MouseButton { button: MouseButton::Left, down: true })?;
+                    h.to_host.send(Msg::MouseButton { button: MouseButton::Left, down: false })?;
+                }
+                if let Some(t) = &text {
+                    h.to_host.send(Msg::Text(t.clone()))?;
+                }
+            }
+            controller::Event::Frame { size, patches, full, .. } => {
+                frames += 1;
+                let c = canvas.get_or_insert_with(|| image::RgbaImage::new(size.0 as u32, size.1 as u32));
+                if c.dimensions() != (size.0 as u32, size.1 as u32) {
+                    *c = image::RgbaImage::new(size.0 as u32, size.1 as u32);
+                }
+                let bytes: usize = patches.iter().map(|p| p.rgba.len()).sum();
+                for p in &patches {
+                    let img = image::RgbaImage::from_raw(p.w as u32, p.h as u32, p.rgba.clone()).context("patch")?;
+                    image::imageops::replace(c, &img, p.x as i64, p.y as i64);
+                }
+                println!("frame {frames}: {}x{} full={full} patches={} ({} KiB raw)", size.0, size.1, patches.len(), bytes / 1024);
+                // Wait a little for follow-up frames (e.g. the effect of test input).
+                finish_at = Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+            }
+            controller::Event::Cursor { .. } => {}
+            controller::Event::Closed(r) => bail!("closed: {r}"),
+        }
+    }
+}

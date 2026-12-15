@@ -1,0 +1,242 @@
+//! Screen capture and changed-tile JPEG encoding (host side).
+
+use std::sync::{
+    atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant};
+use tether_proto::msg::{DisplayInfo, Msg, Tile};
+use tokio::sync::mpsc;
+use tracing::warn;
+
+const TILE: u32 = 64;
+/// Frames sent but not yet acknowledged before the encoder waits.
+const MAX_IN_FLIGHT: i32 = 2;
+
+/// Geometry of the display being shared, for mapping input coordinates.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Geometry {
+    pub x: i32,
+    pub y: i32,
+    /// Captured image size in pixels.
+    pub img_w: u32,
+    pub img_h: u32,
+    /// Monitor size in the coordinate space the input injector uses.
+    pub mon_w: u32,
+    pub mon_h: u32,
+}
+
+pub struct Control {
+    pub display: AtomicU32,
+    pub quality: AtomicU32,
+    pub fps: AtomicU32,
+    pub force_full: AtomicBool,
+    pub in_flight: AtomicI32,
+    pub stop: AtomicBool,
+    pub geometry: Mutex<Geometry>,
+}
+
+impl Control {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Control {
+            display: AtomicU32::new(primary_index()),
+            quality: AtomicU32::new(70),
+            fps: AtomicU32::new(30),
+            force_full: AtomicBool::new(true),
+            in_flight: AtomicI32::new(0),
+            stop: AtomicBool::new(false),
+            geometry: Mutex::new(Geometry::default()),
+        })
+    }
+    pub fn ack(&self) {
+        let v = self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if v <= 0 {
+            self.in_flight.store(0, Ordering::Release);
+        }
+    }
+}
+
+fn primary_index() -> u32 {
+    xcap::Monitor::all()
+        .ok()
+        .and_then(|ms| ms.iter().position(|m| m.is_primary().unwrap_or(false)))
+        .unwrap_or(0) as u32
+}
+
+pub fn displays() -> Vec<DisplayInfo> {
+    match xcap::Monitor::all() {
+        Ok(ms) => ms
+            .iter()
+            .enumerate()
+            .map(|(i, m)| DisplayInfo {
+                index: i as u8,
+                name: m.name().unwrap_or_else(|_| format!("Display {}", i + 1)),
+                width: m.width().unwrap_or(0),
+                height: m.height().unwrap_or(0),
+                primary: m.is_primary().unwrap_or(false),
+            })
+            .collect(),
+        Err(e) => {
+            warn!("listing displays: {e}");
+            vec![]
+        }
+    }
+}
+
+/// Run the capture loop on a dedicated thread until `ctl.stop`.
+pub fn spawn(ctl: Arc<Control>, out: mpsc::Sender<Msg>) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("tether-capture".into())
+        .spawn(move || capture_loop(ctl, out))
+        .expect("spawn capture")
+}
+
+fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
+    let mut prev: Option<(u32, image::RgbaImage)> = None;
+    let mut seq = 0u32;
+    let mut monitors = xcap::Monitor::all().unwrap_or_default();
+    let mut last_list = Instant::now();
+    let mut ack_wait_since: Option<Instant> = None;
+    while !ctl.stop.load(Ordering::Acquire) {
+        let started = Instant::now();
+        let fps = ctl.fps.load(Ordering::Relaxed).clamp(1, 60);
+        let interval = Duration::from_millis(1000 / fps as u64);
+
+        // Flow control: don't flood a slow link.
+        if ctl.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
+            let since = *ack_wait_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(4));
+                continue;
+            }
+            ctl.in_flight.store(0, Ordering::Release);
+        }
+        ack_wait_since = None;
+
+        if last_list.elapsed() > Duration::from_secs(5) || monitors.is_empty() {
+            monitors = xcap::Monitor::all().unwrap_or_default();
+            last_list = Instant::now();
+        }
+        let idx = (ctl.display.load(Ordering::Relaxed) as usize).min(monitors.len().saturating_sub(1));
+        let Some(mon) = monitors.get(idx) else {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        };
+        let img = match mon.capture_image() {
+            Ok(i) => i,
+            Err(e) => {
+                warn!("capture: {e}");
+                monitors.clear();
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+        };
+        let (w, h) = img.dimensions();
+        *ctl.geometry.lock().unwrap() = Geometry {
+            x: mon.x().unwrap_or(0),
+            y: mon.y().unwrap_or(0),
+            img_w: w,
+            img_h: h,
+            mon_w: mon.width().unwrap_or(w),
+            mon_h: mon.height().unwrap_or(h),
+        };
+        let quality = ctl.quality.load(Ordering::Relaxed).clamp(10, 95) as u8;
+        let full = ctl.force_full.swap(false, Ordering::AcqRel)
+            || !matches!(&prev, Some((pi, p)) if *pi == idx as u32 && p.dimensions() == (w, h));
+        let rects = if full { vec![(0, 0, w, h)] } else { changed_rects(&prev.as_ref().unwrap().1, &img) };
+        if !rects.is_empty() {
+            let tiles: Vec<Tile> = rects
+                .into_iter()
+                .filter_map(|(x, y, rw, rh)| {
+                    encode_rect(&img, x, y, rw, rh, quality).map(|jpeg| Tile { x: x as u16, y: y as u16, w: rw as u16, h: rh as u16, jpeg })
+                })
+                .collect();
+            seq = seq.wrapping_add(1);
+            ctl.in_flight.fetch_add(1, Ordering::AcqRel);
+            let msg = Msg::Frame { seq, display: idx as u8, width: w, height: h, full, tiles };
+            if out.blocking_send(msg).is_err() {
+                break;
+            }
+        }
+        prev = Some((idx as u32, img));
+        if let Some(rest) = interval.checked_sub(started.elapsed()) {
+            std::thread::sleep(rest);
+        }
+    }
+}
+
+/// Changed tiles, merged into horizontal runs per tile row.
+fn changed_rects(a: &image::RgbaImage, b: &image::RgbaImage) -> Vec<(u32, u32, u32, u32)> {
+    let (w, h) = b.dimensions();
+    let stride = (w * 4) as usize;
+    let (ar, br) = (a.as_raw(), b.as_raw());
+    let mut out = Vec::new();
+    let mut ty = 0;
+    while ty < h {
+        let th = TILE.min(h - ty);
+        let mut run: Option<(u32, u32)> = None;
+        let mut tx = 0;
+        while tx < w {
+            let tw = TILE.min(w - tx);
+            let dirty = (ty..ty + th).any(|y| {
+                let s = y as usize * stride + tx as usize * 4;
+                let e = s + tw as usize * 4;
+                ar[s..e] != br[s..e]
+            });
+            match (dirty, run) {
+                (true, None) => run = Some((tx, tw)),
+                (true, Some((sx, sw))) => run = Some((sx, sw + tw)),
+                (false, Some((sx, sw))) => {
+                    out.push((sx, ty, sw, th));
+                    run = None;
+                }
+                (false, None) => {}
+            }
+            tx += tw;
+        }
+        if let Some((sx, sw)) = run {
+            out.push((sx, ty, sw, th));
+        }
+        ty += th;
+    }
+    out
+}
+
+fn encode_rect(img: &image::RgbaImage, x: u32, y: u32, w: u32, h: u32, quality: u8) -> Option<Vec<u8>> {
+    let iw = img.width() as usize;
+    let raw = img.as_raw();
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for row in y..y + h {
+        let s = (row as usize * iw + x as usize) * 4;
+        for px in raw[s..s + w as usize * 4].chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+    }
+    let mut buf = Vec::with_capacity(rgb.len() / 8);
+    let enc = jpeg_encoder::Encoder::new(&mut buf, quality);
+    match enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb) {
+        Ok(()) => Some(buf),
+        Err(e) => {
+            warn!("jpeg encode: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn diff_runs() {
+        let a = image::RgbaImage::new(200, 130);
+        let mut b = a.clone();
+        b.put_pixel(10, 10, image::Rgba([255, 0, 0, 255]));
+        b.put_pixel(70, 10, image::Rgba([255, 0, 0, 255]));
+        b.put_pixel(199, 129, image::Rgba([0, 255, 0, 255]));
+        let r = changed_rects(&a, &b);
+        assert_eq!(r, vec![(0, 0, 128, 64), (192, 128, 8, 2)]);
+        let j = encode_rect(&b, 0, 0, 128, 64, 70).unwrap();
+        let d = image::load_from_memory_with_format(&j, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((d.width(), d.height()), (128, 64));
+    }
+}

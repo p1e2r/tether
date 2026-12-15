@@ -1,13 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/tether-proto", "crates/tetherd"]
+members = ["crates/tether-proto", "crates/tetherd", "crates/tether"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/p1e2r/tether"
-rust-version = "1.85"
 
 [workspace.dependencies]
 tether-proto = { path = "crates/tether-proto" }
