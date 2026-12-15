@@ -1,0 +1,30 @@
+[package]
+name = "tether-proto"
+description = "Wire protocol, crypto and transport shared by the Tether client and server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["net"]
+# Async transports (WebSocket + TCP). Off for the wasm web client.
+net = ["dep:tokio", "dep:tokio-util", "dep:tokio-tungstenite", "dep:futures-util", "dep:bytes"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+postcard.workspace = true
+snow.workspace = true
+rand.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+base64.workspace = true
+hex.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }

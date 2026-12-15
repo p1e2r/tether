@@ -1,0 +1,272 @@
+//! Messages exchanged between controller and host inside the encrypted channel.
+
+use serde::{Deserialize, Serialize};
+
+/// What the controller wants to do in this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionKind {
+    /// Screen + input.
+    Control,
+    /// Screen only.
+    View,
+    /// File manager only.
+    FileTransfer,
+    /// TCP port forwarding only.
+    Tunnel,
+}
+
+/// What the controller may do. The host intersects its own settings, the
+/// server-assigned control role and the device strategy to produce this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Permissions {
+    pub view: bool,
+    pub input: bool,
+    pub clipboard: bool,
+    pub file_transfer: bool,
+    pub tunnel: bool,
+    pub chat: bool,
+    pub audio: bool,
+    pub actions: bool,
+    pub recording: bool,
+}
+
+impl Permissions {
+    pub const ALL: Permissions = Permissions {
+        view: true,
+        input: true,
+        clipboard: true,
+        file_transfer: true,
+        tunnel: true,
+        chat: true,
+        audio: true,
+        actions: true,
+        recording: true,
+    };
+    pub const NONE: Permissions = Permissions {
+        view: false,
+        input: false,
+        clipboard: false,
+        file_transfer: false,
+        tunnel: false,
+        chat: false,
+        audio: false,
+        actions: false,
+        recording: false,
+    };
+    pub fn intersect(self, o: Permissions) -> Permissions {
+        Permissions {
+            view: self.view && o.view,
+            input: self.input && o.input,
+            clipboard: self.clipboard && o.clipboard,
+            file_transfer: self.file_transfer && o.file_transfer,
+            tunnel: self.tunnel && o.tunnel,
+            chat: self.chat && o.chat,
+            audio: self.audio && o.audio,
+            actions: self.actions && o.actions,
+            recording: self.recording && o.recording,
+        }
+    }
+    /// Restrict to what a session kind needs.
+    pub fn for_kind(self, kind: SessionKind) -> Permissions {
+        match kind {
+            SessionKind::Control => self,
+            SessionKind::View => Permissions { input: false, clipboard: false, tunnel: false, actions: false, ..self },
+            SessionKind::FileTransfer => Permissions { file_transfer: self.file_transfer, chat: self.chat, ..Permissions::NONE },
+            SessionKind::Tunnel => Permissions { tunnel: self.tunnel, ..Permissions::NONE },
+        }
+    }
+}
+
+impl Default for Permissions {
+    fn default() -> Self {
+        Permissions::ALL
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub index: u8,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Tile {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    /// Baseline JPEG data for this rectangle.
+    pub jpeg: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+/// Platform-neutral keys. Printable characters travel as `Char`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Key {
+    Char(char),
+    Enter,
+    Escape,
+    Backspace,
+    Tab,
+    Space,
+    Delete,
+    Insert,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Left,
+    Right,
+    Up,
+    Down,
+    Shift,
+    Control,
+    Alt,
+    Meta,
+    CapsLock,
+    F(u8),
+    PrintScreen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteAction {
+    CtrlAltDel,
+    LockScreen,
+    Restart,
+    LogOut,
+    /// Blank the host's physical screen while connected (privacy mode).
+    PrivacyOn,
+    PrivacyOff,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    /// Unix seconds.
+    pub modified: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub id: String,
+    pub hostname: String,
+    pub os: String,
+    pub username: String,
+    pub version: String,
+}
+
+/// Every message in a session. Unknown variants make the peer drop the session,
+/// so new variants must only be added at the end.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Msg {
+    // ---- handshake (after the Noise handshake) ----
+    /// Controller -> host, first message.
+    Hello {
+        kind: SessionKind,
+        /// Controller device name and ID, for the host's prompt and logs.
+        name: String,
+        from_id: Option<String>,
+        /// Server account of the controller, if logged in.
+        user: Option<String>,
+        version: String,
+    },
+    /// Host -> controller: how to authenticate.
+    Challenge {
+        salt: Vec<u8>,
+        /// A password is accepted.
+        password: bool,
+        /// The host user can click Accept.
+        approval: bool,
+        /// The server already authorised this controller (access control) and
+        /// the host strategy allows it without password.
+        preauthorized: bool,
+    },
+    /// Controller -> host.
+    Auth {
+        /// `password_proof(password_verifier(salt, password), handshake_hash)`.
+        proof: Option<Vec<u8>>,
+        /// Ask the person at the host to accept.
+        ask_approval: bool,
+    },
+    /// Host -> controller.
+    AuthResult {
+        ok: bool,
+        reason: Option<String>,
+        perms: Permissions,
+        displays: Vec<DisplayInfo>,
+        info: Option<HostInfo>,
+    },
+
+    // ---- screen ----
+    /// One video frame as changed tiles. `full` means tiles cover the display.
+    Frame { seq: u32, display: u8, width: u32, height: u32, full: bool, tiles: Vec<Tile> },
+    /// Controller acknowledges frame `seq` (flow control).
+    FrameAck { seq: u32 },
+    Cursor { x: i32, y: i32, visible: bool },
+    SelectDisplay(u8),
+    /// quality 10..=95 (JPEG), fps 1..=60.
+    SetQuality { quality: u8, fps: u8 },
+    /// Ask for a full refresh.
+    Refresh,
+
+    // ---- input ----
+    MouseMove { x: i32, y: i32 },
+    MouseButton { button: MouseButton, down: bool },
+    Scroll { dx: i32, dy: i32 },
+    Key { key: Key, down: bool },
+    Text(String),
+    Action(RemoteAction),
+
+    // ---- clipboard / chat ----
+    Clipboard(String),
+    Chat(String),
+
+    // ---- files ----
+    ListDir { req: u32, path: String },
+    DirEntries { req: u32, path: String, entries: Vec<FileEntry> },
+    /// Host home directory / drive roots.
+    Roots { req: u32 },
+    RootsList { req: u32, roots: Vec<String> },
+    Mkdir { req: u32, path: String },
+    Remove { req: u32, path: String },
+    Rename { req: u32, from: String, to: String },
+    FsOk { req: u32 },
+    FsError { req: u32, msg: String },
+    /// Controller wants file `path` from the host.
+    Download { xfer: u32, path: String },
+    /// Start of a file in either direction.
+    FileStart { xfer: u32, path: String, size: u64 },
+    FileChunk { xfer: u32, data: Vec<u8> },
+    FileEnd { xfer: u32 },
+    FileError { xfer: u32, msg: String },
+    FileCancel { xfer: u32 },
+
+    // ---- TCP tunnel (port forwarding) ----
+    TunnelOpen { id: u32, host: String, port: u16 },
+    TunnelOpened { id: u32 },
+    TunnelData { id: u32, data: Vec<u8> },
+    TunnelClose { id: u32 },
+
+    // ---- misc ----
+    Ping(u64),
+    Pong(u64),
+    /// Host updated permissions mid-session (e.g. the host user toggled one).
+    Perms(Permissions),
+    Bye(String),
+}
+
+/// File chunk size used by both sides.
+pub const FILE_CHUNK: usize = 48 * 1024;

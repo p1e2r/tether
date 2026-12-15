@@ -1,0 +1,159 @@
+//! Device <-> server messages on `/ws/rendezvous` (binary WebSocket frames,
+//! postcard encoded). TLS (wss) protects these on the wire; the server reads
+//! them. Session content never goes through here.
+
+use crate::msg::{Permissions, SessionKind};
+use serde::{Deserialize, Serialize};
+
+/// Settings an admin pushes to devices ("strategies" / centralized settings).
+/// Every field is optional: `None` means "leave the local setting alone".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Strategy {
+    pub name: Option<String>,
+    /// Allow incoming sessions at all.
+    pub allow_incoming: Option<bool>,
+    /// Accept: "password", "approve", "both".
+    pub accept_mode: Option<String>,
+    /// Permissions granted to controllers (intersected with the control role).
+    pub perms: Option<Permissions>,
+    /// Force a permanent password (verifier is set on the device, never sent back).
+    pub permanent_password: Option<String>,
+    /// One-time password length (0 disables one-time passwords).
+    pub otp_length: Option<u8>,
+    /// Only controllers that are logged in to this server may connect.
+    pub require_login: Option<bool>,
+    /// Allow direct LAN/IP connections (else relay only).
+    pub allow_direct: Option<bool>,
+    /// Show the connection prompt even with a valid password.
+    pub always_notify: Option<bool>,
+    /// Hide the settings page for end users.
+    pub lock_settings: Option<bool>,
+    /// Record incoming sessions on the host side.
+    pub record_incoming: Option<bool>,
+    /// Max JPEG quality / fps.
+    pub max_quality: Option<u8>,
+    pub max_fps: Option<u8>,
+}
+
+impl Strategy {
+    /// Layer `top` over `self` (top wins where set).
+    pub fn merge(&self, top: &Strategy) -> Strategy {
+        macro_rules! m { ($($f:ident),*) => { Strategy { $($f: top.$f.clone().or_else(|| self.$f.clone()),)* } } }
+        m!(name, allow_incoming, accept_mode, perms, permanent_password, otp_length, require_login,
+           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayInfo {
+    pub url: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AuditEvent {
+    /// Session established (host side reports).
+    SessionStart { session: String, peer_id: Option<String>, peer_name: String, peer_user: Option<String>, kind: SessionKind, direct: bool },
+    SessionEnd { session: String, seconds: u64 },
+    /// File transfer on the host (`upload` = controller -> host).
+    File { session: String, path: String, size: u64, upload: bool },
+    /// Failed password attempts, lockouts, etc.
+    Alarm { kind: String, detail: String },
+}
+
+/// Device -> server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ToServer {
+    /// First message. `uuid` + `secret` identify the device; the server
+    /// assigns or returns its ID. A controller-only client (web client)
+    /// sends `Hello` instead.
+    Register {
+        uuid: String,
+        secret: String,
+        pubkey: Vec<u8>,
+        hostname: String,
+        os: String,
+        username: String,
+        version: String,
+        /// LAN addresses where the direct listener is reachable.
+        direct_addrs: Vec<String>,
+        /// API token of the logged-in account, if any.
+        account_token: Option<String>,
+    },
+    /// Controller-only connection.
+    Hello { account_token: Option<String>, name: String },
+    Ping(u64),
+    /// Controller asks to reach `target`.
+    Connect { req: u32, target: String, kind: SessionKind },
+    /// Host accepts the server's `Incoming` and is joining the relay.
+    Accepted { session: String },
+    /// Host declines.
+    Rejected { session: String, reason: String },
+    Audit(AuditEvent),
+    /// The "change ID" feature (needs an account or admin strategy permitting it).
+    ChangeId { new_id: String },
+    /// Update account token after login/logout on the device.
+    SetAccount { account_token: Option<String> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ConnectResult {
+    Ok {
+        session: String,
+        relay: RelayInfo,
+        /// Expected Noise static key of the host (pinning).
+        pubkey: Vec<u8>,
+        /// Host LAN/public addresses to try for a direct TCP connection first.
+        direct_addrs: Vec<String>,
+        /// Public IP of the host as seen by the server.
+        host_public_ip: Option<String>,
+    },
+    Offline,
+    NotFound,
+    Denied(String),
+}
+
+/// Info about the controller, sent to the host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Controller {
+    pub id: Option<String>,
+    pub name: String,
+    pub user: Option<String>,
+    pub ip: String,
+}
+
+/// Server -> device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FromServer {
+    Registered {
+        id: String,
+        /// Effective strategy for this device.
+        strategy: Strategy,
+        /// Account name the device is bound to, if any.
+        account: Option<String>,
+        server_version: String,
+    },
+    HelloOk { account: Option<String> },
+    Pong(u64),
+    ConnectResult { req: u32, result: ConnectResult },
+    /// Someone wants to connect to this host.
+    Incoming {
+        session: String,
+        relay: RelayInfo,
+        controller: Controller,
+        kind: SessionKind,
+        /// Control-role permissions from the server; host intersects.
+        perms: Permissions,
+        /// Controller already passed server-side access control and the
+        /// device is managed, so the host may skip the password when its
+        /// strategy says so.
+        preauthorized: bool,
+        /// Controller's public key so the host can check it in the Noise handshake.
+        controller_pubkey: Option<Vec<u8>>,
+    },
+    StrategyUpdate(Strategy),
+    /// Admin closed a session from the console.
+    Kill { session: String },
+    IdChanged { id: String },
+    Error(String),
+}
