@@ -39,9 +39,9 @@ which it gets from the server, and shows its fingerprint.
 - [ ] Direct LAN connections
 - [ ] LAN discovery
 - [ ] Wake-on-LAN
-- [ ] File transfer (browse, upload, download, rename, delete)
-- [ ] Clipboard sync
-- [ ] Chat
+- [x] File transfer (browse, upload, download, rename, delete)
+- [x] Clipboard sync
+- [x] Chat
 - [ ] TCP tunnels (port forwarding)
 - [ ] Accept / deny prompt on the host
 - [ ] Recent sessions and local address book
@@ -83,7 +83,7 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
 - [x] **Round 1, core**: server in Docker (rendezvous + relay), desktop app with
       connect by ID, one-time and permanent passwords, screen sharing, mouse and
       keyboard, end-to-end encryption.
-- [ ] **Round 2, everyday tools**: file transfer, clipboard, chat, multi-monitor
+- [ ] **Round 2, everyday tools**: file transfer, clipboard and chat (done), then multi-monitor
       (built, needs a test on real hardware), quality presets (built, needs tuning), direct LAN, accept prompt, address book, LAN discovery,
       Wake-on-LAN, TCP tunnels.
 - [ ] **Round 3, accounts**: web console, users, 2FA, managed devices, audit log,

@@ -18,9 +18,10 @@ full feature list and rounds.
 
 ## Round 2, in progress
 
-- [ ] Clipboard sync (text)
-- [ ] Chat
-- [ ] File transfer (browse, upload, download, new folder, delete)
+- [x] Clipboard sync (text), both ways
+- [x] Chat (the person at the other computer replies from Home)
+- [x] File transfer: browse both computers, send and get files and folders,
+      new folder, delete, cancel
 - [ ] Direct LAN connections, LAN discovery, Wake-on-LAN
 - [ ] Accept / deny prompt on the host
 - [ ] Address book
@@ -43,5 +44,10 @@ full feature list and rounds.
 - The Docker image isn't published to a registry yet; `docker compose up
   --build` builds it locally.
 - The host can't run as a system service yet (no login-screen access).
+- File manager: no rename button yet (the protocol supports it), no "show
+  hidden files" switch (dot files are hidden), no drag and drop, no resume of
+  a broken transfer, and it doesn't ask before overwriting (it keeps both by
+  naming the new copy "name (1)").
+- A headless host (`tether host`) logs chat messages but can't reply.
 - Image clipboard and file clipboard (copy a file, paste on the other side)
   aren't planned for round 2; text only.
