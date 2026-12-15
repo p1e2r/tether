@@ -177,6 +177,7 @@ async fn run(
         }
     };
     info!("connected to {target}");
+    core.update_cfg(|c| c.remember_peer(&target, host_info.as_ref()));
     emit(Event::Connected { displays, perms, info: host_info, fingerprint: fp, key_changed });
 
     let mut tx = e.tx;

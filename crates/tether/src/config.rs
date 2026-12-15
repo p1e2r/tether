@@ -30,6 +30,71 @@ pub struct Config {
     /// How incoming sessions get in.
     #[serde(default)]
     pub accept: Accept,
+    /// Light, dark, or follow the system.
+    #[serde(default)]
+    pub theme: ThemePref,
+    /// What we know about computers we connected to, by ID.
+    #[serde(default)]
+    pub peers: BTreeMap<String, Peer>,
+    /// Image quality new sessions start with.
+    #[serde(default)]
+    pub quality: Quality,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    /// Lower quality, quicker to react.
+    Fast,
+    #[default]
+    Balanced,
+    Best,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 3] = [Quality::Best, Quality::Balanced, Quality::Fast];
+    /// JPEG quality and frames per second.
+    pub fn preset(self) -> (u8, u8) {
+        match self {
+            Quality::Fast => (35, 20),
+            Quality::Balanced => (70, 30),
+            Quality::Best => (90, 30),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::Best => "Good image quality",
+            Quality::Balanced => "Balanced",
+            Quality::Fast => "Optimize reaction time",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePref {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// A computer shown on the home screen.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Peer {
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub favorite: bool,
+    /// Unix seconds of the last connection.
+    #[serde(default)]
+    pub last: u64,
 }
 
 /// How an incoming session is let in.
@@ -92,6 +157,9 @@ impl Config {
                 permanent: None,
                 known_hosts: BTreeMap::new(),
                 recent: Vec::new(),
+                theme: ThemePref::default(),
+                peers: BTreeMap::new(),
+                quality: Quality::default(),
                 last_id: None,
                 provision: ProvisionConfig::default(),
                 accept: Accept::default(),
@@ -129,6 +197,16 @@ impl Config {
 
     pub fn set_permanent(&mut self, pw: Option<&str>) {
         self.permanent = pw.filter(|p| !p.is_empty()).map(|p| crypto::password_verifier(&self.salt, p).to_vec());
+    }
+
+    pub fn remember_peer(&mut self, id: &str, info: Option<&tether_proto::msg::HostInfo>) {
+        let p = self.peers.entry(id.to_string()).or_default();
+        if let Some(i) = info {
+            p.hostname = i.hostname.clone();
+            p.username = i.username.clone();
+            p.os = i.os.clone();
+        }
+        p.last = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     }
 
     pub fn add_recent(&mut self, id: &str) {
