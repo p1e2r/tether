@@ -23,7 +23,11 @@ full feature list and rounds.
 - [x] File transfer: browse both computers, send and get files and folders,
       new folder, delete, cancel
 - [ ] Direct LAN connections, LAN discovery, Wake-on-LAN
-- [x] Accept / deny prompt on the host
+- [x] Accept / deny prompt on the host, and the password asked inside the
+      session (3 tries)
+- [x] Window rebuilt to match RustDesk's layout and colors, light and dark
+- [x] Connection window on the host: accept, live permissions, chat,
+      disconnect
 - [ ] Address book
 - [ ] TCP tunnels (port forwarding)
 
@@ -52,3 +56,12 @@ full feature list and rounds.
 - A headless host (`tether host`) has no window, so it only takes passwords, never "click to accept".
 - Image clipboard and file clipboard (copy a file, paste on the other side)
   aren't planned for round 2; text only.
+- The logo is a placeholder (the word "tether") until there's a real one.
+- Peer cards: no online/offline dot yet, and the OS icon only shows after a
+  first connection.
+- The Discovered and Address book tabs stay empty until those pieces land in
+  this round.
+- Settings → Account is a placeholder until round 3 (accounts).
+- "Remember password" for a computer isn't there yet; you type it each time
+  unless the other side clicks Accept.
+- The audio and recording permissions exist in the protocol but do nothing yet.
