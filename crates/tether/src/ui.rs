@@ -56,7 +56,7 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(920.), px(600.)), cx);
+        let bounds = Bounds::centered(None, size(px(1040.), px(660.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -899,7 +899,7 @@ impl Shell {
         }
         if t.connected {
             bar = bar
-                .child(div().text_xs().text_color(rgb(MUTED)).font_family(MONO).child(format!("{:.0} fps  ·  key {}", t.fps.2, t.fingerprint)))
+                .child(div().text_xs().text_color(rgb(MUTED)).font_family(MONO).child(format!("{:.0} fps  ·  key {}", t.fps.2, t.fingerprint.split('-').take(2).collect::<Vec<_>>().join("-"))))
                 .child(button("bye", "Disconnect", Style::Danger).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
                     if let Some(t) = this.tabs.get(idx) {
                         t.send(Msg::Bye("disconnected".into()));
@@ -1489,7 +1489,7 @@ impl FilesView {
         match crate::files::list(path) {
             Ok((p, e)) => {
                 self.local.path = p;
-                self.local.entries = e;
+                self.local.entries = visible(e);
                 self.local.selected = None;
                 self.local.error = None;
             }
@@ -1623,7 +1623,7 @@ impl FilesView {
             }
             Msg::DirEntries { req, path, entries } if req == self.list_req => {
                 self.remote.path = path;
-                self.remote.entries = entries;
+                self.remote.entries = visible(entries);
                 self.remote.selected = None;
                 self.remote.error = None;
             }
@@ -1648,6 +1648,12 @@ impl FilesView {
         // Show the new files once a transfer finishes.
         (done).then(|| if row.label.starts_with('↓') { Side::Local } else { Side::Remote })
     }
+}
+
+/// Hide dot files, like most file managers do by default.
+fn visible(mut e: Vec<FileEntry>) -> Vec<FileEntry> {
+    e.retain(|e| !e.name.starts_with('.'));
+    e
 }
 
 fn fmt_size(b: u64) -> String {
