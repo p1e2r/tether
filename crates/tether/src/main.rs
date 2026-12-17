@@ -8,6 +8,11 @@
 //! tether direct-access on|off    let the local network connect by IP address (port 21801)
 //! tether discover                list tether computers on the local network
 //! tether wake <id or MAC>        send a Wake-on-LAN signal
+//! tether login <user> [--code n] log this computer in to an account on the server
+//!                                (password from TETHER_PASSWORD or a prompt)
+//! tether logout                  log out of the account
+//! tether whoami                  show the server, this computer's ID and the account
+//! tether change-id <new id>      pick a new ID (6 to 16 letters, digits, - or _)
 //! tether book [add <id or IP> [--name n] [--tag t]... | remove <id> | tag <id> <t,t>]
 //!                                list or change the address book
 //! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
@@ -171,12 +176,74 @@ fn main() -> Result<()> {
             println!("address book saved ({} computers)", c.book.len());
             Ok(())
         }
+        Some("login") => {
+            let usage = "usage: tether login <user> [--code 123456]";
+            let user = args.get(1).filter(|a| !a.starts_with("--")).context(usage)?.clone();
+            let code = flag(&args, "--code").map(str::to_string);
+            let password = match std::env::var("TETHER_PASSWORD") {
+                Ok(p) if !p.is_empty() => p,
+                _ => rpassword::prompt_password(format!("Password for {user}: "))?,
+            };
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            rt.block_on(async {
+                wait_online(&core).await?;
+                use tether_proto::rendezvous::LoginResult;
+                let mut r = core.login(&user, &password, code.as_deref()).await?;
+                if matches!(r, LoginResult::NeedCode) && code.is_none() {
+                    let c = prompt("Two-step verification code: ")?;
+                    r = core.login(&user, &password, Some(&c)).await?;
+                }
+                match r {
+                    LoginResult::Ok { account, .. } => {
+                        println!("logged in as {account}");
+                        Ok(())
+                    }
+                    LoginResult::NeedCode => bail!("a two-step verification code is needed (--code)"),
+                    LoginResult::Failed(e) => bail!("{e}"),
+                }
+            })
+        }
+        Some("logout") => {
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            if core.cfg().account_token.is_none() {
+                println!("not logged in");
+                return Ok(());
+            }
+            rt.block_on(async {
+                let _ = wait_online(&core).await;
+                core.logout().await
+            })?;
+            println!("logged out");
+            Ok(())
+        }
+        Some("whoami") => {
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            let online = rt.block_on(wait_online(&core)).is_ok();
+            let (id, account, server) = {
+                let st = core.state.lock().unwrap();
+                (st.id.clone(), st.account.clone(), st.cfg.server_base())
+            };
+            println!("server:  {server}{}", if online { "" } else { " (not reachable; showing what was saved)" });
+            println!("ID:      {}", id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| "-".into()));
+            println!("account: {}", account.as_deref().unwrap_or("not logged in"));
+            Ok(())
+        }
+        Some("change-id") => {
+            let new_id = args.get(1).context("usage: tether change-id <new id>")?.clone();
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            let id = rt.block_on(async {
+                wait_online(&core).await?;
+                core.change_id(&new_id).await
+            })?;
+            println!("this computer's ID is now {}", tether_proto::id::pretty(&id));
+            Ok(())
+        }
         Some("connect") => {
             let core = core::Core::start(config::Config::load()?, rt.handle().clone());
             rt.block_on(headless_connect(core, &args[1..]))
         }
         Some("-h" | "--help" | "help") => {
-            println!("{}", include_str!("main.rs").lines().skip(3).take(13).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
+            println!("{}", include_str!("main.rs").lines().skip(3).take(18).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
             Ok(())
         }
         Some(other) => bail!("unknown command {other:?}; try `tether help`"),
@@ -201,6 +268,30 @@ async fn headless_host(core: core::CoreRef) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// Wait (up to 10 seconds) until the server has registered this computer.
+async fn wait_online(core: &core::CoreRef) -> Result<()> {
+    for _ in 0..100 {
+        if core.state.lock().unwrap().link == core::Link::Online {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    match core.state.lock().unwrap().link.clone() {
+        core::Link::Offline(e) => bail!("can't reach the server: {e}"),
+        _ => bail!("can't reach the server"),
+    }
+}
+
+/// Read one line from the terminal.
+fn prompt(q: &str) -> Result<String> {
+    use std::io::Write;
+    print!("{q}");
+    std::io::stdout().flush()?;
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s)?;
+    Ok(s.trim().to_string())
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {

@@ -26,6 +26,8 @@ pub struct CmWindow {
 struct Item {
     session: String,
     who: String,
+    /// The controller's account on the server, if its app is logged in.
+    user: Option<String>,
     kind: SessionKind,
     ask: bool,
     perms: Permissions,
@@ -67,6 +69,7 @@ impl CmWindow {
             .map(|a| Item {
                 session: a.session.clone(),
                 who: a.who.clone(),
+                user: a.user.clone(),
                 kind: a.kind,
                 ask: true,
                 perms: Permissions::NONE,
@@ -78,6 +81,7 @@ impl CmWindow {
         v.extend(st.incoming.iter().map(|i| Item {
             session: i.session.clone(),
             who: i.who.clone(),
+            user: i.user.clone(),
             kind: i.kind,
             ask: false,
             perms: *i.perms.lock().unwrap(),
@@ -130,6 +134,19 @@ impl CmWindow {
                     .flex_col()
                     .gap(px(2.))
                     .child(div().text_size(px(font::TITLE_MEDIUM)).font_weight(FontWeight::MEDIUM).overflow_hidden().text_ellipsis().child(it.who.clone()))
+                    // The server vouches for this name: the controller's app is
+                    // logged in to that account.
+                    .when_some(it.user.clone(), |d, u| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(font::BODY_SMALL))
+                                .child(icon("shield-check", 14., t.on_accent_box))
+                                .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("Signed in as {u}"))),
+                        )
+                    })
                     .child(div().text_size(px(font::BODY_SMALL)).child(what)),
             )
     }

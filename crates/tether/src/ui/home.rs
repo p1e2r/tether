@@ -85,6 +85,10 @@ enum Dialog {
     RemoveTag(String),
     /// Take a computer out of the address book.
     Unbook(String),
+    /// Log in to an account on the server.
+    Login,
+    /// Pick a new ID for this computer.
+    ChangeId,
 }
 
 pub struct MainWindow {
@@ -115,6 +119,16 @@ pub struct MainWindow {
     tag_filter: Vec<String>,
     /// Tags ticked in the add and edit dialogs.
     pick_tags: Vec<String>,
+    login_user: Entity<TextField>,
+    login_pw: Entity<TextField>,
+    login_code: Entity<TextField>,
+    new_id: Entity<TextField>,
+    /// A login or change of ID is on its way to the server.
+    busy: bool,
+    /// Why the last login or change of ID failed, shown in its dialog.
+    dialog_error: Option<String>,
+    /// The server asked for a two-step verification code.
+    need_code: bool,
 }
 
 impl HasMenu for MainWindow {
@@ -138,6 +152,14 @@ impl MainWindow {
         cx.subscribe_in(&book_id, window, |this, _, _: &Submit, _, cx| this.finish_add(cx)).detach();
         cx.subscribe_in(&book_alias, window, |this, _, _: &Submit, _, cx| this.finish_add(cx)).detach();
         cx.subscribe_in(&tag_name, window, |this, _, _: &Submit, _, cx| this.finish_tag(cx)).detach();
+        let login_user = cx.new(|cx| TextField::new("Username", false, cx));
+        let login_pw = cx.new(|cx| TextField::new("Password", true, cx));
+        let login_code = cx.new(|cx| TextField::new("Verification code", false, cx));
+        let new_id = cx.new(|cx| TextField::new("New ID", false, cx).mono());
+        for f in [&login_user, &login_pw, &login_code] {
+            cx.subscribe_in(f, window, |this, _, _: &Submit, _, cx| this.finish_login(cx)).detach();
+        }
+        cx.subscribe_in(&new_id, window, |this, _, _: &Submit, _, cx| this.finish_change_id(cx)).detach();
         server.update(cx, |f, cx| f.set(core.cfg().server, cx));
         cx.subscribe_in(&connect_id, window, |this, _, _: &Submit, _, cx| this.connect(SessionKind::Control, cx)).detach();
         cx.subscribe_in(&rename, window, |this, _, _: &Submit, _, cx| this.finish_rename(cx)).detach();
@@ -170,7 +192,128 @@ impl MainWindow {
             tag_name,
             tag_filter: Vec::new(),
             pick_tags: Vec::new(),
+            login_user,
+            login_pw,
+            login_code,
+            new_id,
+            busy: false,
+            dialog_error: None,
+            need_code: false,
         }
+    }
+
+    // --- account and ID ------------------------------------------------------
+
+    fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.login_pw.update(cx, |f, cx| f.set("", cx));
+        self.login_code.update(cx, |f, cx| f.set("", cx));
+        self.dialog_error = None;
+        self.need_code = false;
+        self.busy = false;
+        window.focus(&self.login_user.read(cx).focus.clone(), cx);
+        self.dialog = Some(Dialog::Login);
+        cx.notify();
+    }
+
+    fn finish_login(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.dialog, Some(Dialog::Login)) || self.busy {
+            return;
+        }
+        let user = self.login_user.read(cx).text.trim().to_string();
+        let pw = self.login_pw.read(cx).text.clone();
+        let code = self.login_code.read(cx).text.trim().to_string();
+        if user.is_empty() || pw.is_empty() {
+            self.dialog_error = Some("Enter your username and password".into());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.dialog_error = None;
+        let core = self.core.clone();
+        let job = self.core.rt.spawn(async move { core.login(&user, &pw, Some(&code)).await });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                use tether_proto::rendezvous::LoginResult;
+                match r {
+                    Ok(Ok(LoginResult::Ok { account, .. })) => {
+                        this.dialog = None;
+                        this.login_pw.update(cx, |f, cx| f.set("", cx));
+                        this.login_code.update(cx, |f, cx| f.set("", cx));
+                        this.toast(format!("Logged in as {account}"), cx);
+                    }
+                    Ok(Ok(LoginResult::NeedCode)) => {
+                        this.need_code = true;
+                        this.dialog_error = Some("Enter the code from your authenticator app".into());
+                    }
+                    Ok(Ok(LoginResult::Failed(e))) => this.dialog_error = Some(e),
+                    Ok(Err(e)) => this.dialog_error = Some(format!("{e:#}")),
+                    Err(_) => this.dialog_error = Some("something went wrong".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn logout(&mut self, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        let job = self.core.rt.spawn(async move { core.logout().await });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| match r {
+                Ok(Ok(())) => this.toast("Logged out", cx),
+                Ok(Err(e)) => this.toast(format!("{e:#}"), cx),
+                Err(_) => this.toast("Logged out", cx),
+            });
+        })
+        .detach();
+    }
+
+    fn open_change_id(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.core.state.lock().unwrap().id.clone().unwrap_or_default();
+        self.new_id.update(cx, |f, cx| f.set(id, cx));
+        self.dialog_error = None;
+        self.busy = false;
+        window.focus(&self.new_id.read(cx).focus.clone(), cx);
+        self.dialog = Some(Dialog::ChangeId);
+        cx.notify();
+    }
+
+    fn finish_change_id(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.dialog, Some(Dialog::ChangeId)) || self.busy {
+            return;
+        }
+        let new_id = self.new_id.read(cx).text.trim().to_string();
+        let current = self.core.state.lock().unwrap().id.clone();
+        if tether_proto::id::normalize(&new_id).is_some_and(|n| Some(&n) == current.as_ref()) {
+            self.dialog = None;
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.dialog_error = None;
+        let core = self.core.clone();
+        let job = self.core.rt.spawn(async move { core.change_id(&new_id).await });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match r {
+                    Ok(Ok(id)) => {
+                        this.dialog = None;
+                        this.toast(format!("Your ID is now {}", tether_proto::id::pretty(&id)), cx);
+                    }
+                    Ok(Err(e)) => this.dialog_error = Some(format!("{e:#}")),
+                    Err(_) => this.dialog_error = Some("something went wrong".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
@@ -421,9 +564,9 @@ impl MainWindow {
     // --- home --------------------------------------------------------------
 
     fn left_pane(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
-        let (id, otp) = {
+        let (id, otp, account) = {
             let st = self.core.state.lock().unwrap();
-            (st.id.clone(), st.otp.clone())
+            (st.id.clone(), st.otp.clone(), st.account.clone())
         };
         let cfg = self.core.cfg();
         let id_text = id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| "...".into());
@@ -459,6 +602,7 @@ impl MainWindow {
                                             cx.write_to_clipboard(ClipboardItem::new_string(id));
                                             this.toast("Copied", cx);
                                         }),
+                                        MenuItem::new("Change ID", |this: &mut Self, window, cx| this.open_change_id(window, cx)),
                                         MenuItem::new("Settings", |this: &mut Self, _, cx| this.open_settings(Section::General, cx)),
                                     ],
                                 });
@@ -557,6 +701,35 @@ impl MainWindow {
                         .child(div().flex_1().min_w_0().child("A permanent password is set")),
                 )
             })
+            .child(div().flex_1())
+            // Who this computer is logged in as on the server (or a way to log in).
+            .child(
+                div()
+                    .id("account-chip")
+                    .mx(px(12.))
+                    .mb(px(12.))
+                    .px(px(8.))
+                    .h(px(40.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(t.hover))
+                    .child(icon("user-round", 22., if account.is_some() { t.accent } else { t.muted }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(font::LABEL_LARGE))
+                            .text_color(c(if account.is_some() { t.text } else { t.muted }))
+                            .child(account.clone().unwrap_or_else(|| "Not logged in".into())),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_settings(Section::Account, cx))),
+            )
     }
 
     fn connect_box(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
@@ -1285,11 +1458,52 @@ impl MainWindow {
                 body = body.child(card);
             }
             Section::Account => {
-                body = body.child(
-                    Self::card(t, "Account")
-                        .child(muted("Signing in to your tether server (including with GitHub) comes with the web console.".into()))
-                        .child(div().flex().child(button(t, "login", "Login", Btn::Primary).disabled(true))),
-                );
+                let (account, id, online) = {
+                    let st = self.core.state.lock().unwrap();
+                    (st.account.clone(), st.id.clone(), st.link == Link::Online)
+                };
+                let card = match account {
+                    Some(name) => Self::card(t, "Account")
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(icon("user-round", 40., t.accent))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child("Logged in as"))
+                                        .child(div().text_size(px(font::TITLE_MEDIUM)).font_weight(FontWeight::MEDIUM).child(name)),
+                                ),
+                        )
+                        .child(muted(
+                            "This computer is managed by your account on the server. Your name is shown to the people you connect to.".into(),
+                        ))
+                        .child(div().flex().justify_end().child(button(t, "logout", "Log out", Btn::Outline).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| this.logout(cx),
+                        )))),
+                    None => Self::card(t, "Account")
+                        .child(muted(
+                            "Log in with your account on the tether server. The computer then shows up under your devices in the web console, and your name is shown to the people you connect to.".into(),
+                        ))
+                        .child(div().flex().justify_end().child(button(t, "login", "Log in", Btn::Primary).disabled(!online).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| this.open_login(window, cx),
+                        )))),
+                };
+                let id_card = Self::card(t, "ID")
+                    .child(
+                        div()
+                            .text_size(px(font::TITLE_LARGE))
+                            .font_family(MONO)
+                            .child(id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| "...".into())),
+                    )
+                    .child(muted("Pick an easier ID to remember: 6 to 16 letters, digits, - or _.".into()))
+                    .child(div().flex().justify_end().child(button(t, "change-id", "Change ID", Btn::Outline).disabled(!online).on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.open_change_id(window, cx)),
+                    )));
+                body = body.child(card).child(id_card);
             }
             Section::About => {
                 let fp = tether_proto::crypto::fingerprint(&cfg.keypair.public);
@@ -1432,6 +1646,56 @@ impl MainWindow {
                     ))),
                 ))
             }
+            Dialog::Login => {
+                let err = self.dialog_error.clone();
+                let busy = self.busy;
+                let need_code = self.need_code;
+                Some(dialog(
+                    t,
+                    "Log in",
+                    Some("user-round"),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(self.login_user.clone())
+                        .child(self.login_pw.clone())
+                        .child(self.login_code.clone())
+                        .child(
+                            div()
+                                .text_size(px(font::BODY_SMALL))
+                                .text_color(c(t.muted))
+                                .child(if need_code { "Two-step verification is on for this account." } else { "Only if two-step verification is on. A recovery code works too." }),
+                        )
+                        .when_some(err, |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e))),
+                    div().flex().child(Self::cancel_btn(t, "login-cancel", cx)).child(
+                        button(t, "login-ok", if busy { "Logging in…" } else { "Log in" }, Btn::Primary)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.finish_login(cx))),
+                    ),
+                ))
+            }
+            Dialog::ChangeId => {
+                let err = self.dialog_error.clone();
+                let busy = self.busy;
+                Some(dialog(
+                    t,
+                    "Change ID",
+                    Some("id-card"),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(muted_text(t, "6 to 16 characters: letters, digits, - and _. People who have your old ID will need the new one."))
+                        .child(self.new_id.clone())
+                        .when_some(err, |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e))),
+                    div().flex().child(Self::cancel_btn(t, "id-cancel", cx)).child(
+                        button(t, "id-ok", if busy { "Changing…" } else { "OK" }, Btn::Primary)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.finish_change_id(cx))),
+                    ),
+                ))
+            }
             Dialog::Rename(id) => Some(dialog(
                 t,
                 "Rename",
@@ -1471,6 +1735,11 @@ impl MainWindow {
             }
         }
     }
+}
+
+/// A line of small secondary text.
+fn muted_text(t: Theme, s: &'static str) -> Div {
+    div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child(s)
 }
 
 impl Render for MainWindow {
