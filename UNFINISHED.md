@@ -197,9 +197,170 @@ Gaps:
 - Setting a strategy over the API replaces all of its settings (leave
   `permanent_password` out to keep the password).
 
+## Round 5, identity
+
+Built:
+
+- [x] OpenID Connect sign-in, any number of providers (Settings › Single
+      sign-on): name, ID (in the URLs), button text, issuer URL, client ID,
+      client secret (kept on the server, never shown or sent back), scopes,
+      allowed email domains, make users at the first sign-in on/off, link to
+      the user with the same confirmed email on/off, user group for new
+      users. Discovery, authorization code flow with PKCE (S256), `state`
+      and `nonce`, `client_secret_basic` or `_post` as the provider says,
+      ID token signature against the provider's JWKS (RS256/384/512,
+      PS256/384/512, ES256, ES384, EdDSA; `none` and HMAC refused), then issuer, audience
+      (and `azp`), expiry, not-before, issued-at and nonce. The email comes
+      from the ID token, or from userinfo when the token has none. People
+      are found by the stored (provider, subject) first, then, only if the
+      admin allowed it, by an email the provider says is verified; an
+      unverified email never links and can't pass a domain restriction.
+      The callback is `/auth/oidc/<id>/callback`, shown with a Copy button.
+- [x] GitHub sign-in (OAuth app): client ID and secret, optional
+      organizations (asks for `read:org` and checks membership),
+      GitHub Enterprise addresses. People are found by GitHub's numeric user
+      ID; the primary verified email is used for linking only when allowed.
+- [x] The state is single-use, expires in 10 minutes, stored hashed, and
+      bound to the browser that started the sign-in (a cookie only that
+      browser has), so a callback link can't be replayed or handed to
+      someone else.
+- [x] LDAP / Active Directory: `ldap://` (with StartTLS) or `ldaps://`,
+      optional extra CA certificate, bind DN and password (a secret, never
+      shown back), search base, filter with `{username}` (RFC 4515 escaped),
+      name and email attributes, group search base, an admins group, and
+      "directory group = Tether user group" mapping lines. Tether searches
+      as the bind account, then binds as the user's DN to check the
+      password. Empty passwords are refused before the directory is asked.
+      LDAP users log in with the normal form (console, app, CLI,
+      `/api/login`), and Tether's two-step verification still applies.
+      Their name, email (counted as confirmed), role (admins group) and
+      user group are refreshed at every login. A Test button checks the
+      connection, the bind and a lookup.
+- [x] Email (Settings › Email): SMTP server, port, STARTTLS / TLS / none,
+      username, password (a secret), From, and a test email button. Sent
+      with lettre over rustls.
+      - Emailed login codes: each user can turn them on under My account
+        (once their address is confirmed), or the admin requires them for
+        everyone. 6 digits, 10 minutes, single use, 5 wrong tries, at most 5
+        codes a user per 10 minutes (30 an address per hour), stored salted
+        and hashed. An authenticator app, when set up, is asked instead.
+        Console, app, CLI and `/api/login` all handle it.
+      - Users set their address (with their current password) and confirm
+        it with an emailed code; admins can set an address, which counts as
+        confirmed.
+      - Forgotten password: "Forgot password?" on the login page, by
+        username or confirmed email. A single-use link, valid 30 minutes,
+        stored hashed; a newer link replaces an older one. The page says the
+        same thing whether the account exists or not. Not offered to LDAP or
+        single sign-on users. Setting a new password signs out the user's
+        console sessions.
+- [x] Login page buttons for every provider; Settings pages (General,
+      Single sign-on, LDAP, Email) with an overview of the ways to sign in;
+      the Users list shows how each user signs in; a user's page shows and
+      sets their email, emailed codes, linked accounts (unlink) and whether
+      their password is checked by Tether or LDAP; My account lists the
+      sign-in methods, links new ones (through the provider) and unlinks
+      (only while another way in remains).
+- [x] Disabled users can't sign in by any method; the same lockout,
+      forced-password-change and audit paths are used. Single sign-on users
+      with an authenticator are asked for its code after the provider.
+- [x] App and CLI single sign-on: the login dialog has a "Sign in with ..."
+      button per provider; `tether login --sso <provider>` (no provider:
+      list them; `--no-browser` prints the link). The app asks the server
+      over the rendezvous connection, opens the browser on a one-time page
+      bound to this device that expires in 5 minutes, and both sides show
+      the same 8-letter code. The browser page names the device and asks to
+      check the code before going on to the provider. The app polls over
+      the rendezvous connection; the server checks the device and the
+      account (disabled?) again before handing out the login.
+- [x] Audit: provider, LDAP, SMTP and policy changes (secrets only as "set"),
+      single sign-on and LDAP logins (with the provider's name or "LDAP")
+      and failures (`sso_failed`, `ldap_error` alarms when the directory
+      can't be reached), links and unlinks, app sign-ins started and
+      approved, emailed codes sent, failed emails, email changes and
+      confirmations, password reset links sent or refused, resets done.
+
+Tested (Linux, local server, all against local stand-ins, no real provider):
+
+- A Python stand-in for an OpenID Connect provider (discovery, JWKS with an
+  RSA and an EC key, token endpoint checking the client secret, redirect URI
+  and PKCE) and for GitHub (OAuth, `/user`, `/user/emails`, `/user/orgs`):
+  good sign-in, auto-create into a user group, same subject maps to the same
+  user, ES256, and refusals for a bad signature, another audience, expired,
+  wrong nonce, another issuer, `alg: none`, `access_denied`, a replayed
+  state, a callback opened in another browser, a forged state, emails outside
+  the allowed domains, an unverified email with a domain restriction,
+  auto-create off, linking off, linking on an unverified email, a disabled
+  user; TOTP after single sign-on; GitHub org restriction (`read:org` asked,
+  case-insensitive), mapping by numeric ID after a rename, unverified GitHub
+  email not linked; linking from My account; unlinking (refused for the only
+  way in). 75 checks.
+- OpenLDAP (slapd) on ldap:// with StartTLS and ldaps:// with a private CA:
+  good and wrong passwords, empty password, injection attempts in the
+  username (`*`, `*)(uid=*`, ...), auto-create, group mapping, admins group,
+  a group change picked up at the next login, a local user with the same
+  name, an admin switching a user to LDAP, a disabled LDAP user, a missing
+  CA, a wrong bind password, `/api/login`, the Test button. 34 checks.
+- An SMTP catcher (aiosmtpd) on STARTTLS with a login and on plain: test
+  email (wrong password, self-signed certificate refused unless told),
+  confirmation codes (wrong, right, reused), login codes (wrong, right,
+  reused, resent, expired), `/api/login` with an emailed code, the 5-codes
+  limit, TOTP taking precedence, forgotten password (link, same answer for
+  unknown and LDAP users, single use, a newer link replacing an older one,
+  old password refused, console sessions signed out), the "required for
+  everyone" policy (refused until the admin has a second factor; LDAP user
+  gets a code; user without email refused; SMTP down answers 503). 57
+  checks.
+- App and CLI: `tether login --sso` against the stand-in (success, cancel in
+  the browser, provider failure reaching the CLI, single-use device link,
+  device page form from another browser refused, TOTP in the browser, expired
+  sign-in, disabled user), and the app's dialog under Xvfb with the browser
+  replaced by a script that records the URL: Sign in with Keycloak, the code
+  shown in the app and on the page, logged in after the browser finished;
+  password login with an emailed code in the app and the CLI.
+
+Not tested:
+
+- No real provider was tried: not Google, Microsoft Entra ID, Okta, Keycloak,
+  Authentik or GitHub. Only the local stand-ins above. Provider quirks may
+  turn up.
+- Not tried against Active Directory, only OpenLDAP.
+- Not tried against a real mail provider, only the local catcher.
+- The app on macOS and Windows (opening the browser uses `open` and
+  `rundll32` there).
+
+Gaps:
+
+- If SMTP breaks while emailed codes are required for everyone, users without
+  an authenticator app can't log in with a password (the page and the API
+  say the email couldn't be sent). Admins should keep an authenticator app.
+- Resetting a password by email signs out console sessions but doesn't revoke
+  API tokens or logged-in apps (`tthd_`); an admin does that on the user's
+  page.
+- A local user wins over an LDAP user of the same name; an admin switches
+  such a user to LDAP on their page.
+- Microsoft Entra ID doesn't send `email_verified`, so with Entra, linking by
+  email never happens and a domain restriction refuses everyone; use Entra's
+  own "assignment required" instead. Use the tenant's issuer
+  (`https://login.microsoftonline.com/<tenant-id>/v2.0`), not `common`.
+- Nested AD groups aren't followed: only direct `member`, `uniqueMember`,
+  `memberUid` or the user's `memberOf`.
+- Single sign-on users are checked by their provider: the "required for
+  everyone" emailed codes don't apply to them (Tether TOTP does, if set).
+- The forgotten-password page needs a public web address (Settings ›
+  General or `TETHER_PUBLIC_URL`) and working SMTP; without them the link
+  isn't shown.
+- Cancel in the app stops waiting, but the browser page stays usable until it
+  expires (5 minutes); the login it would make is thrown away because nobody
+  polls for it.
+- Sign-ins in progress, emailed codes and reset links are kept in the
+  database; the limits on how many emails may be sent are in memory and
+  start over when the server restarts.
+- The protocol gained messages (`SsoProviders`, `SsoStart`, `SsoPoll`,
+  `NeedEmailCode`): older apps can't use single sign-on or emailed codes.
+
 ## Later rounds (not started)
 
-- Round 5, identity: OIDC, GitHub sign-in, LDAP, email verification.
 - Round 6, scale and distribution: distributed relays, custom client
   generator, web client, session recording, audio, privacy mode, system
   service install.

@@ -64,10 +64,10 @@ which it gets from the server, and shows its fingerprint.
 - [x] Control roles (what a technician can do in a session)
 - [x] Centralized settings (strategies pushed to devices)
 - [ ] Distributed relay servers
-- [ ] OIDC single sign-on
-- [ ] GitHub sign-in
-- [ ] LDAP / Active Directory
-- [ ] Email login verification (SMTP)
+- [x] OIDC single sign-on
+- [x] GitHub sign-in
+- [x] LDAP / Active Directory
+- [x] Email login verification (SMTP)
 - [x] API tokens and REST API
 - [ ] Custom client generator (branded, pre-configured clients)
 - [ ] Web client (control a computer from a browser tab)
@@ -98,6 +98,8 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
 - [x] **Round 4, control**: user and device groups, access control, cross-group
       access, control roles, strategies, shared address books. The server
       checks every connection; the app applies the strategy it is sent.
-- [ ] **Round 5, identity**: OIDC, GitHub sign-in, LDAP, email verification.
+- [x] **Round 5, identity**: OpenID Connect and GitHub sign-in (console, app
+      and CLI through the browser), LDAP / Active Directory passwords, SMTP:
+      emailed login codes, confirmed email addresses, password reset by email.
 - [ ] **Round 6, scale and distribution**: distributed relays, custom client
       generator, web client, recording, audio, privacy mode, service install.
