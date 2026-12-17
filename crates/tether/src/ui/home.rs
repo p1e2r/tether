@@ -4,7 +4,7 @@
 use super::{
     Windows,
     theme::{ACCENT, ERR, OK, Pref, Theme, WARN, c, ca, peer_color, theme},
-    widgets::{Btn, HasMenu, MONO, Menu, MenuItem, Submit, TextField, button, dialog, icon, icon_button, menu_layer, radio, tab, toast},
+    widgets::{checkbox, Btn, HasMenu, MONO, Menu, MenuItem, Submit, TextField, button, dialog, icon, icon_button, menu_layer, radio, tab, toast},
 };
 use crate::{
     config::{Accept, Peer, Quality, ThemePref},
@@ -89,6 +89,9 @@ pub struct MainWindow {
     menu: Option<Menu<Self>>,
     dialog: Option<Dialog>,
     toast: Option<(SharedString, Instant)>,
+    /// Computers found on the local network, by what to type to reach them.
+    discovered: Vec<(String, Peer)>,
+    scanning: bool,
 }
 
 impl HasMenu for MainWindow {
@@ -131,6 +134,8 @@ impl MainWindow {
             menu: None,
             dialog: None,
             toast: None,
+            discovered: Vec::new(),
+            scanning: false,
         }
     }
 
@@ -466,13 +471,76 @@ impl MainWindow {
             )
     }
 
+    /// Ask the local network who's there and fill the Discovered tab.
+    fn scan(&mut self, cx: &mut Context<Self>) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        let core = self.core.clone();
+        let job = self.core.rt.spawn(async move { crate::lan::discover(&core, Duration::from_millis(1500)).await });
+        cx.spawn(async move |this, cx| {
+            let found = job.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                this.scanning = false;
+                // Remember MAC addresses of computers we know by ID, for Wake up later.
+                this.core.update_cfg(|c| {
+                    for f in &found {
+                        if let Some(p) = f.id.as_ref().and_then(|id| c.peers.get_mut(id)) {
+                            if !f.macs.is_empty() {
+                                p.macs = f.macs.clone();
+                            }
+                            p.lan_ip = f.ip.to_string();
+                        }
+                    }
+                });
+                let cfg = this.core.cfg();
+                this.discovered = found
+                    .into_iter()
+                    .filter_map(|f| {
+                        let target = f.target()?;
+                        let saved = f.id.as_ref().and_then(|id| cfg.peers.get(id)).cloned().unwrap_or_default();
+                        Some((
+                            target,
+                            Peer {
+                                alias: if saved.alias.is_empty() { f.hostname.clone() } else { saved.alias },
+                                hostname: f.hostname,
+                                username: f.username,
+                                os: f.os,
+                                favorite: saved.favorite,
+                                last: saved.last,
+                                macs: f.macs,
+                                lan_ip: f.ip.to_string(),
+                            },
+                        ))
+                    })
+                    .collect();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Send Wake-on-LAN packets to a computer we've seen before.
+    fn wake(&mut self, name: String, macs: Vec<String>, ip: String, cx: &mut Context<Self>) {
+        let job = self.core.rt.spawn(async move { crate::lan::wake(&macs, ip.parse().ok()).await });
+        cx.spawn(async move |this, cx| {
+            let ok = matches!(job.await, Ok(Ok(n)) if n > 0);
+            let _ = this.update(cx, |this, cx| {
+                this.toast(if ok { format!("Sent a wake-up signal to {name}") } else { format!("Couldn't send a wake-up signal to {name}") }, cx)
+            });
+        })
+        .detach();
+    }
+
     fn peers(&self, cx: &App) -> Vec<(String, Peer)> {
         let cfg = self.core.cfg();
         let q = self.search.read(cx).text.trim().to_lowercase().replace(' ', "");
         let mut list: Vec<(String, Peer)> = match self.peer_tab {
             PeerTab::Recent => cfg.recent.iter().map(|id| (id.clone(), cfg.peers.get(id).cloned().unwrap_or_default())).collect(),
             PeerTab::Favorites => cfg.peers.iter().filter(|(_, p)| p.favorite).map(|(i, p)| (i.clone(), p.clone())).collect(),
-            PeerTab::Discovered | PeerTab::AddressBook => vec![],
+            PeerTab::Discovered => self.discovered.clone(),
+            PeerTab::AddressBook => vec![],
         };
         if self.searching && !q.is_empty() {
             list.retain(|(id, p)| {
@@ -489,7 +557,9 @@ impl MainWindow {
     }
 
     fn peer_menu(&mut self, id: String, at: gpui::Point<gpui::Pixels>) {
-        let fav = self.core.cfg().peers.get(&id).is_some_and(|p| p.favorite);
+        let cfg = self.core.cfg();
+        let known = cfg.peers.get(&id).cloned().or_else(|| self.discovered.iter().find(|d| d.0 == id).map(|d| d.1.clone())).unwrap_or_default();
+        let fav = known.favorite;
         let (a, b, c2, d, e, f) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
         self.menu = Some(Menu {
             at,
@@ -513,6 +583,14 @@ impl MainWindow {
                 MenuItem::new("Remove", move |this: &mut Self, _, _| this.dialog = Some(Dialog::Remove(f.clone()))).danger(),
             ],
         });
+        if !known.macs.is_empty() {
+            let name = Self::peer_label(&id, &known);
+            let items = &mut self.menu.as_mut().unwrap().items;
+            items.insert(
+                3,
+                MenuItem::new("Wake up", move |this: &mut Self, _, cx| this.wake(name.clone(), known.macs.clone(), known.lan_ip.clone(), cx)),
+            );
+        }
     }
 
     fn peer_section(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
@@ -532,6 +610,9 @@ impl MainWindow {
                     .child(icon(ic, 18., if sel { ACCENT } else { t.muted }))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.peer_tab = pt;
+                        if pt == PeerTab::Discovered {
+                            this.scan(cx);
+                        }
                         cx.notify();
                     })),
             );
@@ -541,7 +622,12 @@ impl MainWindow {
             .flex()
             .items_center()
             .gap_1()
-            .child(icon_button(t, "peers-refresh", "rotate-cw", 16.).on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.notify())))
+            .child(icon_button(t, "peers-refresh", "rotate-cw", 16.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if this.peer_tab == PeerTab::Discovered {
+                    this.scan(cx);
+                }
+                cx.notify();
+            })))
             .child(icon_button(t, "peers-search", "search", 16.).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.searching = !this.searching;
                 if this.searching {
@@ -578,7 +664,8 @@ impl MainWindow {
             let msg = match self.peer_tab {
                 PeerTab::Recent => "Computers you connect to will show up here.",
                 PeerTab::Favorites => "Add computers to your favorites from their menu.",
-                PeerTab::Discovered => "No computers on this network have been found yet.",
+                PeerTab::Discovered if self.scanning => "Looking for computers on this network…",
+                PeerTab::Discovered => "No tether computers answered on this network.",
                 PeerTab::AddressBook => "Your address book is empty.",
             };
             body = body.child(
@@ -681,7 +768,7 @@ impl MainWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().size(px(8.)).rounded_full().bg(c(t.hint)))
+                    .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { OK } else { t.hint })))
                     .child(div().flex_1().overflow_hidden().text_size(px(14.)).text_color(c(t.text)).child(Self::peer_label(&id, &p)))
                     .when(p.favorite, |d| d.child(icon("star", 12., WARN)))
                     .child(icon_button(t, ("peer-menu", n), "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
@@ -714,7 +801,7 @@ impl MainWindow {
                 }
             }))
             .child(div().w(px(46.)).h_full().bg(peer_color(&id, &p.os).opacity(0.5)).flex().items_center().justify_center().child(icon(Self::os_icon(&p.os), 22., 0xffffff)))
-            .child(div().size(px(8.)).rounded_full().bg(c(t.hint)))
+            .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { OK } else { t.hint })))
             .child(div().w(px(160.)).text_size(px(14.)).text_color(c(t.text)).child(Self::peer_label(&id, &p)))
             .child(div().flex_1().text_size(px(12.)).text_color(c(t.muted)).child(who))
             .when(p.favorite, |d| d.child(icon("star", 12., WARN)))
@@ -907,7 +994,25 @@ impl MainWindow {
                             this.toast("Server saved", cx);
                         },
                     ))));
-                body = body.child(card);
+                let lan = Self::card(t, "Local network")
+                    .child(checkbox(t, "direct-access", "Enable direct IP access", cfg.direct_access).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.core.update_cfg(|c| c.direct_access = !c.direct_access);
+                            cx.notify();
+                        },
+                    )))
+                    .child(muted(format!(
+                        "Computers on your network can connect by typing this computer's IP address, without the server. They still need the password or your Accept. Port {}.",
+                        cfg.direct_port
+                    )))
+                    .child(checkbox(t, "lan-discovery", "Let other computers on this network find this one", cfg.lan_discovery).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.core.update_cfg(|c| c.lan_discovery = !c.lan_discovery);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(muted("Shows this computer in other people's Discovered tab, and lets them wake it up later.".into()));
+                body = body.child(card).child(lan);
             }
             Section::Display => {
                 let mut card = Self::card(t, "Default image quality");

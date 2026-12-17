@@ -22,7 +22,8 @@ full feature list and rounds.
 - [x] Chat (the person at the other computer replies from Home)
 - [x] File transfer: browse both computers, send and get files and folders,
       new folder, delete, cancel
-- [ ] Direct LAN connections, LAN discovery, Wake-on-LAN
+- [x] Direct LAN connections (by IP, port 21801, off by default), LAN
+      discovery (Discovered tab), Wake-on-LAN
 - [x] Accept / deny prompt on the host, and the password asked inside the
       session (3 tries)
 - [x] Window rebuilt to match RustDesk's layout and colors, light and dark
@@ -63,8 +64,13 @@ full feature list and rounds.
 - The logo is a placeholder (the word "tether") until there's a real one.
 - Peer cards: no online/offline dot yet, and the OS icon only shows after a
   first connection.
-- The Discovered and Address book tabs stay empty until those pieces land in
-  this round.
+- The Address book tab stays empty until that piece lands in this round.
+- `tether direct-access on|off` changes the saved setting, but a `tether host`
+  that is already running keeps its old setting until it restarts. The
+  toggle in Settings → Network takes effect at once.
+- Wake-on-LAN only knows a computer's network card after it has been seen on
+  the Discovered tab once, and it only reaches the same network (no relay
+  through the server yet).
 - Settings → Account is a placeholder until round 3 (accounts).
 - "Remember password" for a computer isn't there yet; you type it each time
   unless the other side clicks Accept.

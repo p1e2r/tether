@@ -5,7 +5,10 @@
 //! tether host                    share this computer without a window (unattended)
 //! tether set-server <url>        e.g. wss://remote.example.com or ws://192.168.1.10:21800
 //! tether set-password <pw>       permanent password for unattended access ("" clears it)
-//! tether connect <id> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
+//! tether direct-access on|off    let the local network connect by IP address (port 21801)
+//! tether discover                list tether computers on the local network
+//! tether wake <id or MAC>        send a Wake-on-LAN signal
+//! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                                connect without a window (scripting and tests)
 //! ```
@@ -57,12 +60,59 @@ fn main() -> Result<()> {
             println!("{}", if c.permanent.is_some() { "permanent password set" } else { "permanent password removed" });
             Ok(())
         }
+        Some("direct-access") => {
+            let mut c = config::Config::load()?;
+            c.direct_access = match args.get(1).map(String::as_str) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => bail!("usage: tether direct-access on|off"),
+            };
+            c.save()?;
+            println!("direct access {} (port {})", if c.direct_access { "on" } else { "off" }, c.direct_port);
+            Ok(())
+        }
+        Some("discover") => {
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            let found = rt.block_on(lan::discover(&core, Duration::from_secs(2)));
+            if found.is_empty() {
+                println!("no tether computers answered on this network");
+            }
+            for f in found {
+                println!(
+                    "{:<16} {:<14} {}@{} ({}){}",
+                    f.ip,
+                    f.id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| "-".into()),
+                    f.username,
+                    f.hostname,
+                    f.os,
+                    if f.direct_port.is_some() { "  direct access on" } else { "" }
+                );
+            }
+            Ok(())
+        }
+        Some("wake") => {
+            let c = config::Config::load()?;
+            let who = args.get(1).context("usage: tether wake <id or MAC address>")?;
+            let (macs, ip) = if tether_proto::lan::parse_mac(who).is_some() {
+                (vec![who.clone()], None)
+            } else {
+                let id = tether_proto::id::normalize(who).unwrap_or_else(|| who.clone());
+                let p = c.peers.get(&id).context("no saved MAC address for that computer; find it with `tether discover` first")?;
+                (p.macs.clone(), p.lan_ip.parse().ok())
+            };
+            if macs.is_empty() {
+                bail!("no saved MAC address for that computer; find it with `tether discover` first");
+            }
+            let n = rt.block_on(lan::wake(&macs, ip))?;
+            println!("sent {n} wake-up packets for {}", macs.join(", "));
+            Ok(())
+        }
         Some("connect") => {
             let core = core::Core::start(config::Config::load()?, rt.handle().clone());
             rt.block_on(headless_connect(core, &args[1..]))
         }
         Some("-h" | "--help" | "help") => {
-            println!("{}", include_str!("main.rs").lines().skip(3).take(7).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
+            println!("{}", include_str!("main.rs").lines().skip(3).take(10).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
             Ok(())
         }
         Some(other) => bail!("unknown command {other:?}; try `tether help`"),

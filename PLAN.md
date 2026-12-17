@@ -36,9 +36,9 @@ which it gets from the server, and shows its fingerprint.
 - [x] View-only sessions
 - [ ] Quality and frame rate settings
 - [x] Relay fallback that works through NAT and firewalls
-- [ ] Direct LAN connections
-- [ ] LAN discovery
-- [ ] Wake-on-LAN
+- [x] Direct LAN connections
+- [x] LAN discovery
+- [x] Wake-on-LAN
 - [x] File transfer (browse, upload, download, rename, delete)
 - [x] Clipboard sync
 - [x] Chat

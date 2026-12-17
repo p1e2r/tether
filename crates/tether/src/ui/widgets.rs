@@ -215,7 +215,6 @@ pub fn radio(t: Theme, id: impl Into<ElementId>, label: impl Into<SharedString>,
         .child(div().text_size(px(14.)).text_color(c(t.text)).child(label.into()))
 }
 
-#[allow(dead_code)]
 pub fn checkbox(t: Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
