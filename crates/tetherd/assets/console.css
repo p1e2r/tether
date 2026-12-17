@@ -244,6 +244,24 @@ input.code { font-family: var(--mono); font-size: 22px; letter-spacing: 6px; tex
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
 @media (max-width: 720px) { .form-grid { grid-template-columns: 1fr; } }
 
+input[type=checkbox] { width: 18px; height: 18px; margin: 0; accent-color: var(--primary); flex: none; cursor: pointer; }
+label.check { display: flex; align-items: center; gap: 12px; min-height: 40px; cursor: pointer; }
+label.check span.sub { display: block; font-size: 12px; line-height: 16px; color: var(--on-surface-variant); }
+.checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 0 16px; margin-bottom: 12px; }
+td.pick, th.pick { width: 1%; padding-right: 0; }
+.bulk {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  background: var(--surface-container); border-radius: 12px; padding: 8px 12px 8px 16px; margin-bottom: 12px;
+}
+.bulk .lbl { color: var(--on-surface-variant); font-size: 14px; }
+.bulk select { height: 40px; font-size: 14px; width: auto; min-width: 180px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.explain { margin: 0 0 16px; padding-left: 20px; color: var(--on-surface-variant); }
+.explain li { margin: 4px 0; }
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.settings-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 0 20px; }
+.card.span { grid-column: 1 / -1; }
+
 /* --- tabs ------------------------------------------------------------------------ */
 
 .tabs { display: flex; border-bottom: 1px solid var(--outline-variant); margin-bottom: 16px; overflow-x: auto; }

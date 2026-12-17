@@ -1,11 +1,13 @@
 //! The web console at `/`: log in (with two-step verification), devices,
-//! users, live sessions, the audit log and your own account.
+//! users, groups, access rules and control roles, strategies, address books,
+//! live sessions, the audit log and your own account.
 //!
 //! Server-rendered HTML, a session cookie (HttpOnly, SameSite=Strict, Secure
 //! over HTTPS) backed by a server-side session table, and a CSRF token in
 //! every form. The only script is `/static/console.js`, which asks before
 //! destructive actions; everything works without it.
 
+mod control;
 mod pages;
 pub mod view;
 
@@ -43,11 +45,28 @@ pub fn routes() -> Router<Shared> {
         .route("/login/2fa", get(pages::second_step_form).post(pages::second_step_submit))
         .route("/logout", post(pages::logout))
         .route("/devices", get(pages::devices))
+        .route("/devices/bulk", post(control::devices_bulk))
         .route("/devices/{id}", get(pages::device))
         .route("/devices/{id}/{action}", post(pages::device_action))
         .route("/users", get(pages::users).post(pages::user_create))
+        .route("/users/bulk", post(control::users_bulk))
         .route("/users/{id}", get(pages::user))
         .route("/users/{id}/{action}", post(pages::user_action))
+        .route("/groups", get(control::groups).post(control::group_create))
+        .route("/groups/{kind}/{id}", get(control::group))
+        .route("/groups/{kind}/{id}/{action}", post(control::group_action))
+        .route("/access", get(control::access))
+        .route("/access/rules", post(control::rule_create))
+        .route("/access/rules/{id}/delete", post(control::rule_delete))
+        .route("/access/roles", post(control::role_create))
+        .route("/access/roles/{id}/{action}", post(control::role_action))
+        .route("/strategies", get(control::strategies).post(control::strategy_create))
+        .route("/strategies/default", post(control::strategy_default))
+        .route("/strategies/{id}", get(control::strategy))
+        .route("/strategies/{id}/{action}", post(control::strategy_action))
+        .route("/books", get(control::books).post(control::book_create))
+        .route("/books/{id}", get(control::book))
+        .route("/books/{id}/{action}", post(control::book_action))
         .route("/sessions", get(pages::sessions))
         .route("/sessions/{session}/kill", post(pages::session_kill))
         .route("/audit", get(pages::audit))

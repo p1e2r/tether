@@ -494,7 +494,11 @@ pub fn edit_book(st: &AppState, a: &Actor, id: i64, ops: &[BookOp]) -> Res<(Book
     }
     let mut content = st.db.book_content(id).map_err(internal)?;
     for op in ops {
-        content.apply(op).map_err(|e| e.to_string())?;
+        content.apply(op).map_err(|e| {
+            let mut m = e.to_string();
+            m[..1].make_ascii_uppercase();
+            m
+        })?;
     }
     let rev = st.db.save_book(id, &content).map_err(internal)?;
     if !ops.is_empty() {

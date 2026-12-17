@@ -22,7 +22,7 @@ use std::{collections::HashMap, net::SocketAddr};
 type Q = Query<HashMap<String, String>>;
 
 /// Render a page in the frame, showing (and using up) the session's flash.
-fn page(st: &Shared, c: &Console, nav: Nav, title: &str, actions: Option<Markup>, body: Markup) -> Response {
+pub(super) fn page(st: &Shared, c: &Console, nav: Nav, title: &str, actions: Option<Markup>, body: Markup) -> Response {
     let flash = c.flash.as_deref().map(Flash::parse);
     if flash.is_some() {
         let _ = st.db.set_flash(&c.sess, None);
@@ -44,7 +44,7 @@ fn page_with(st: &Shared, c: &Console, nav: Nav, title: &str, flash: Flash, body
     Html(m.into_string()).into_response()
 }
 
-fn not_found(st: &Shared, c: &Console, nav: Nav, what: &str) -> Response {
+pub(super) fn not_found(st: &Shared, c: &Console, nav: Nav, what: &str) -> Response {
     let body = html! { div.card { p { (what) } a.btn.tonal href="/" { "Back" } } };
     let mut r = page(st, c, nav, "Not found", None, body);
     *r.status_mut() = StatusCode::NOT_FOUND;
@@ -216,7 +216,7 @@ pub async fn logout(State(st): State<Shared>, c: Console, axum::Form(f): Form) -
 
 // --- devices ------------------------------------------------------------------------
 
-fn device_name(d: &Device) -> String {
+pub(super) fn device_name(d: &Device) -> String {
     if !d.alias.is_empty() {
         d.alias.clone()
     } else if !d.hostname.is_empty() {
@@ -253,6 +253,9 @@ pub async fn devices(State(st): State<Shared>, c: Console, Query(q): Q) -> Respo
             _ => true,
         })
         .collect();
+    let dgs = st.db.device_groups().unwrap_or_default();
+    let default_dg = dgs.iter().find(|g| g.builtin).map(|g| g.id).unwrap_or(0);
+    let dg_names: HashMap<i64, String> = dgs.into_iter().map(|g| (g.id, g.name)).collect();
     let body = html! {
         div.stats {
             div.stat { span.muted { "Devices" } b { (all.len()) } }
@@ -275,6 +278,7 @@ pub async fn devices(State(st): State<Shared>, c: Console, Query(q): Q) -> Respo
             }
             button.btn.tonal type="submit" { (icon("search")) "Filter" }
         }
+        @if c.user.is_admin() && !list.is_empty() { (super::control::devices_bulk_bar(&st, &c.csrf)) }
         div.table-wrap {
             @if list.is_empty() {
                 div.empty {
@@ -289,12 +293,18 @@ pub async fn devices(State(st): State<Shared>, c: Console, Query(q): Q) -> Respo
             } @else {
                 table {
                     thead { tr {
-                        th { "ID" } th { "Name" } th { "OS" } th { "Owner" } th { "IP address" } th { "Last online" } th { "Version" } th {}
+                        @if c.user.is_admin() { th.pick { span.sr { "Tick" } } }
+                        th { "ID" } th { "Name" } th { "OS" } th { "Owner" } th { "Group" } th { "IP address" } th { "Last online" } th { "Version" } th {}
                     } }
                     tbody {
                         @for d in &list {
                             @let on = accounts.contains_key(&d.id);
                             tr {
+                                @if c.user.is_admin() {
+                                    td.pick {
+                                        input type="checkbox" name="sel" value=(d.id) form="bulk" aria-label={ "Tick " (d.id) };
+                                    }
+                                }
                                 td.mono {
                                     span class={ "dot" @if on { " on" } } title=(if on { "Online" } else { "Offline" }) {}
                                     a href={ "/devices/" (d.id) } { (pretty_id(&d.id)) }
@@ -307,6 +317,7 @@ pub async fn devices(State(st): State<Shared>, c: Console, Query(q): Q) -> Respo
                                 td {
                                     @match &d.owner_name { Some(o) => { span.chip.primary { (icon_small("person")) (o) } } None => { span.muted { "-" } } }
                                 }
+                                td { (dg_names.get(&d.group.unwrap_or(default_dg)).cloned().unwrap_or_default()) }
                                 td.mono { (d.last_ip) }
                                 td {
                                     @if d.disabled { span.chip.err { "Disabled" } }
@@ -370,6 +381,7 @@ pub async fn device(State(st): State<Shared>, c: Console, Path(id): Path<String>
                     div.row.end { button.btn type="submit" { "Save" } }
                 }
             }
+            (super::control::device_cards(&st, &c, &d))
             div.card {
                 h3 { "Change ID" }
                 p.muted { "6 to 16 letters, digits, - or _. The device gets its new ID at once if it's online; people need the new ID to connect." }
@@ -440,7 +452,7 @@ pub async fn device_action(State(st): State<Shared>, c: Console, Path((id, actio
 
 // --- users ----------------------------------------------------------------------------
 
-fn admin_only(st: &Shared, c: &Console) -> Option<Response> {
+pub(super) fn admin_only(st: &Shared, c: &Console) -> Option<Response> {
     (!c.user.is_admin()).then(|| not_found(st, c, Nav::Users, "Only admins can manage users."))
 }
 
@@ -450,6 +462,9 @@ pub async fn users(State(st): State<Shared>, c: Console) -> Response {
     }
     let list = st.db.users().unwrap_or_default();
     let devices = st.db.devices(&Scope::All).unwrap_or_default();
+    let ugs = st.db.user_groups().unwrap_or_default();
+    let default_ug = ugs.iter().find(|g| g.builtin).map(|g| g.id).unwrap_or(0);
+    let ug_names: HashMap<i64, String> = ugs.into_iter().map(|g| (g.id, g.name)).collect();
     let body = html! {
         div.card {
             h3 { "Add a user" }
@@ -465,12 +480,14 @@ pub async fn users(State(st): State<Shared>, c: Console) -> Response {
                 div.field { label { "\u{00a0}" } button.btn type="submit" { (icon("add")) "Add user" } }
             }
         }
+        (super::control::users_bulk_bar(&st, &c.csrf))
         div.table-wrap {
             table {
-                thead { tr { th { "User" } th { "Role" } th { "Two-step" } th { "Devices" } th { "Last login" } th { "Status" } th {} } }
+                thead { tr { th.pick { span.sr { "Tick" } } th { "User" } th { "Group" } th { "Role" } th { "Two-step" } th { "Devices" } th { "Last login" } th { "Status" } th {} } }
                 tbody {
                     @for u in &list {
                         tr {
+                            td.pick { input type="checkbox" name="sel" value=(u.id) form="bulk" aria-label={ "Tick " (u.name) }; }
                             td {
                                 div.row {
                                     span.avatar { (u.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()) }
@@ -478,6 +495,7 @@ pub async fn users(State(st): State<Shared>, c: Console) -> Response {
                                     @if u.id == c.user.id { span.small.muted { "(you)" } }
                                 }
                             }
+                            td { (ug_names.get(&u.group.unwrap_or(default_ug)).cloned().unwrap_or_default()) }
                             td { @if u.is_admin() { span.chip.primary { "Admin" } } @else { span.chip { "User" } } }
                             td { @if u.has_2fa() { span.chip.ok { (icon_small("shield")) "On" } } @else { span.muted { "Off" } } }
                             td { (devices.iter().filter(|d| d.owner == Some(u.id)).count()) }
@@ -555,6 +573,7 @@ pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                     div.row.end { button.btn.tonal type="submit" { "Save role" } }
                 }
             }
+            (super::control::user_group_card(&st, &c.csrf, u.id, u.group))
             div.card {
                 h3 { "Reset password" }
                 p.muted { "Signs them out everywhere; they choose a new password at the next login." }
