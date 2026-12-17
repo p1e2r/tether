@@ -675,10 +675,10 @@ impl Db {
         let Some(mut d) = d else { return Ok(None) };
         if d.expires <= crate::now() as i64 {
             c.execute("DELETE FROM device_logins WHERE hash=?1", [&d.hash])?;
-            if d.status == "pending" {
-                d.status = "failed".into();
-                d.error = "The sign-in took too long. Try again.".into();
-            }
+            // Expired is expired, even if the browser finished: the app
+            // should have picked it up by then.
+            d.status = "failed".into();
+            d.error = "The sign-in took too long. Try again.".into();
             return Ok(Some(d));
         }
         if d.status != "pending" {

@@ -353,3 +353,9 @@ table.compact td.actions { white-space: nowrap; }
   .rail nav { flex-direction: row; }
   .main { padding: 16px; }
 }
+.row.actions { margin: 4px 0 16px; }
+textarea.mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; font-size: 13px; line-height: 20px; }
+.row.bottom { align-items: flex-end; }
+.row.bottom > .field { margin-bottom: 0; }
+.row.bottom > .btn { margin-bottom: 8px; }
+form.gap { margin-top: 16px; }

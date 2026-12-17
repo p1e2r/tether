@@ -274,14 +274,14 @@ pub fn user_card(st: &Shared, c: &Console, u: &User) -> Markup {
                     }
                 } } } }
             }
-            form method="post" action={ (base) "/email" } {
+            form.gap method="post" action={ (base) "/email" } {
                 (view::csrf(&c.csrf))
                 div.field { label for="ue" { "Email address" } input #ue type="text" inputmode="email" spellcheck="false" name="email" value=(u.email) maxlength="254" placeholder="Empty: none"; span.help { "An address you set here counts as confirmed." } }
                 label.check { input type="checkbox" name="email_login" value="1" checked[u.email_login]; span { "Emailed code after the password" } }
                 div.row.end { button.btn.tonal type="submit" { "Save" } }
             }
             @if u.has_password() || u.is_ldap() || ldap_on {
-                form method="post" action={ (base) "/source" } {
+                form.gap method="post" action={ (base) "/source" } {
                     (view::csrf(&c.csrf))
                     div.field {
                         label for="us" { "Password checked by" }

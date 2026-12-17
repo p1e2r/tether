@@ -162,7 +162,7 @@ pub async fn sso(State(st): State<Shared>, c: Console, headers: HeaderMap) -> Re
     let body = html! {
         (tabs("/settings/sso"))
         p.muted { "Let people sign in with an OpenID Connect provider (Google, Microsoft Entra ID, Okta, Keycloak, Authentik...) or with GitHub. Each provider gets a button on the login page and in the apps." }
-        div.row {
+        div.row.actions {
             a.btn href="/settings/sso/new?kind=oidc" { (icon("add")) "Add OpenID Connect" }
             a.btn.tonal href="/settings/sso/new?kind=github" { (icon("add")) "Add GitHub" }
         }
@@ -462,7 +462,7 @@ pub async fn ldap(State(st): State<Shared>, c: Console) -> Response {
             label.check { input type="checkbox" name="insecure" value="1" checked[l.insecure]; span { "Don't check the server's certificate" span.sub { "Testing only." } } }
             div.field {
                 label for="lca" { "Extra CA certificate (PEM)" }
-                textarea #lca name="ca_pem" rows="3" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----" { (l.ca_pem) }
+                textarea.mono #lca name="ca_pem" rows="3" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----" { (l.ca_pem) }
                 span.help { "For a directory with its own certificate authority. Empty: the system's." }
             }
             h3.section { "Users" }
@@ -495,7 +495,7 @@ pub async fn ldap(State(st): State<Shared>, c: Console) -> Response {
             }
             div.field {
                 label for="lgm" { "Group mapping" }
-                textarea #lgm name="group_map" rows="3" spellcheck="false" placeholder="cn=support,ou=groups,dc=example,dc=com = Support" { (l.group_map) }
+                textarea.mono #lgm name="group_map" rows="3" spellcheck="false" placeholder="cn=support,ou=groups,dc=example,dc=com = Support" { (l.group_map) }
                 span.help { "One per line: directory group DN = Tether user group name. The first match sets the user group at every login." }
             }
             div.row.end { button.btn type="submit" { "Save" } }
@@ -504,7 +504,7 @@ pub async fn ldap(State(st): State<Shared>, c: Console) -> Response {
             (view::csrf(&c.csrf))
             h3 { "Test" }
             p.muted { "Connects with the saved settings, logs in as the bind account, and looks a user up (no password is checked)." }
-            div.row {
+            div.row.bottom {
                 div.field.grow1 { label for="ltu" { "Username (optional)" } input #ltu type="text" name="username" maxlength="128" autocapitalize="none" spellcheck="false"; }
                 button.btn.tonal type="submit" { "Test connection" }
             }
