@@ -216,6 +216,7 @@ dl.kv dd { margin: 0; word-break: break-word; }
 .icon-btn:hover { background: var(--state-hover); }
 .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .row.end { justify-content: flex-end; }
+.form-grid > .row.end { grid-column: 1 / -1; }
 .inline { display: inline; margin: 0; }
 
 /* --- forms ------------------------------------------------------------------- */

@@ -160,8 +160,11 @@ async fn run(
         version: env!("CARGO_PKG_VERSION").into(),
     })
     .await?;
-    let Some(Msg::Challenge { salt, password: pw_ok, approval, preauthorized }) = recv(&mut e.rx, 20).await? else {
-        bail!("the other side hung up")
+    let (salt, pw_ok, approval, preauthorized) = match recv(&mut e.rx, 20).await? {
+        Some(Msg::Challenge { salt, password, approval, preauthorized }) => (salt, password, approval, preauthorized),
+        // Refused before any password (its managed settings, say).
+        Some(Msg::AuthResult { ok: false, reason, .. }) => bail!("{}", reason.unwrap_or_else(|| "access denied".into())),
+        _ => bail!("the other side hung up"),
     };
     let hash = e.handshake_hash;
     let proof = |pw: &str| Msg::Auth { proof: Some(crypto::password_proof(&crypto::password_verifier(&salt, pw.trim()), &hash).to_vec()), ask_approval: false };

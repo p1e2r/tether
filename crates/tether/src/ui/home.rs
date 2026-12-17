@@ -404,9 +404,8 @@ impl MainWindow {
             this.book_chosen = true;
             this.tag_filter.clear();
         })
-        .checked(cur == Which::Local)
-        .divider()];
-        for b in list {
+        .checked(cur == Which::Local)];
+        for (n, b) in list.into_iter().enumerate() {
             let w = Which::Server(b.id);
             let label = match (b.personal || b.owner == me, b.writable) {
                 (true, _) => b.name.clone(),
@@ -421,6 +420,11 @@ impl MainWindow {
                 })
                 .checked(cur == w),
             );
+            if n == 0 {
+                // A line between this computer's book and the server's.
+                let i = items.pop().unwrap();
+                items.push(i.divider());
+            }
         }
         self.menu = Some(Menu { at, items });
     }
@@ -1064,9 +1068,10 @@ impl MainWindow {
                 items.push(MenuItem::new("Remove from address book", move |this: &mut Self, _, _| this.dialog = Some(Dialog::Unbook(h.clone()))).danger());
             } else {
                 // "Rename" names it in the book, which is read-only.
+                // (A divider goes above its item.)
                 items.remove(4);
-                let tunnel = items.remove(3);
-                items.insert(3, tunnel.divider());
+                let fav = items.remove(4);
+                items.insert(4, fav.divider());
             }
         } else if writable && book.entry(&id).is_none() {
             items.insert(5, MenuItem::new(book_label, move |this: &mut Self, window, cx| this.open_add(Some(g.clone()), window, cx)));
@@ -1308,7 +1313,7 @@ impl MainWindow {
                     .flex()
                     .items_center()
                     .child(div().flex_1().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child("Tags"))
-                    .child(icon_button(t, "tags-menu", "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    .when(writable || any, |d| d.child(icon_button(t, "tags-menu", "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         let mut items = Vec::new();
                         if writable {
                             items.push(MenuItem::new("Add tag", |this: &mut Self, window, cx| {
@@ -1324,7 +1329,7 @@ impl MainWindow {
                             this.menu = Some(Menu { at: ev.position(), items });
                         }
                         cx.notify();
-                    }))),
+                    })))),
             )
             .child(wrap)
             .when(all_tags.is_empty(), |d| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child("No tags yet")))
@@ -1605,7 +1610,7 @@ impl MainWindow {
                 card = card.child(row("Always ask before letting someone in", yes(v)));
             }
             if let Some(v) = m.preauthorized {
-                card = card.child(row("Let in people the server's rules allow", if v { "Without a password".into() } else { "No".into() }));
+                card = card.child(row("Access rules skip the password", yes(v)));
             }
             if m.max_quality.is_some() || m.max_fps.is_some() {
                 let (q, f) = cfg.quality_cap();
@@ -1899,9 +1904,11 @@ impl MainWindow {
         match self.dialog.as_ref()? {
             Dialog::AddToBook => {
                 let picker = self.tag_picker(t, cx);
+                let (w, _, _) = self.shown_book();
+                let title = if w == Which::Local { "Add to address book".to_string() } else { format!("Add to \"{}\"", self.book_name(w)) };
                 Some(dialog(
                     t,
-                    "Add to address book",
+                    title,
                     Some("book-user"),
                     div().flex().flex_col().gap_3().child(self.book_id.clone()).child(self.book_alias.clone()).child(picker),
                     div().flex().child(Self::cancel_btn(t, "add-cancel", cx)).child(

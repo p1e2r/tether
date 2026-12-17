@@ -858,7 +858,7 @@ pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>)
                         span.help { "Sent to the devices once; they keep only a verifier and never show it. Leave blank to keep." }
                     }
                     @if b.permanent_password.is_some() {
-                        label.check { input type="checkbox" name="clear_password" value="1"; span { "Remove the permanent password from this strategy" } }
+                        label.check style="margin-bottom: 12px" { input type="checkbox" name="clear_password" value="1"; span { "Remove the permanent password from this strategy" } }
                     }
                     (num("otp_length", "One-time password length", "4 to 16 characters; 0 turns one-time passwords off.", b.otp_length, 0, 16))
                     h3 { "Display" }
@@ -949,7 +949,7 @@ pub async fn strategy_action(State(st): State<Shared>, c: Console, Path((id, act
 
 fn right_chip(r: BookRight) -> Markup {
     match r {
-        BookRight::Manage => html! { span.chip.primary { "Owner" } },
+        BookRight::Manage => html! { span.chip.primary { "Can manage" } },
         BookRight::Write => html! { span.chip.ok { "Can edit" } },
         BookRight::Read => html! { span.chip { "Read-only" } },
     }
