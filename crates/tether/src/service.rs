@@ -227,7 +227,7 @@ pub fn systemd_unit(exe: &std::path::Path, config_dir: Option<&std::path::Path>,
         s.push_str(&format!("User={}\n", u.name));
         s.push_str(&format!("Environment={}\n", systemd_quote(&format!("HOME={}", u.home.display()))));
         s.push_str(&format!("Environment={}\n", systemd_quote(&format!("DISPLAY={}", u.display))));
-        s.push_str(&format!("Environment={}\n", systemd_quote(&format!("XAUTHORITY={}", u.home.join(".Xauthority").display()))));
+        s.push_str(&format!("Environment={}\n", systemd_quote(&format!("XAUTHORITY={}/.Xauthority", u.home.display().to_string().trim_end_matches('/')))));
         // The user's sound server (for sending sound); %U is that user's id.
         s.push_str("Environment=XDG_RUNTIME_DIR=/run/user/%U\n");
     }
