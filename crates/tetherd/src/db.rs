@@ -10,7 +10,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Mutex};
 
-pub struct Db(Mutex<Connection>);
+pub struct Db(pub(crate) Mutex<Connection>);
 
 #[derive(Debug, Clone)]
 pub struct Registered {
@@ -44,6 +44,10 @@ pub struct Device {
     pub owner: Option<i64>,
     pub owner_name: Option<String>,
     pub disabled: bool,
+    /// Device group (`None`: the default group).
+    pub group: Option<i64>,
+    /// Strategy assigned to this device itself.
+    pub strategy: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -87,6 +91,19 @@ pub struct User {
     pub totp_last_step: i64,
     pub created: i64,
     pub last_login: i64,
+    /// User group (`None`: the default group).
+    pub group: Option<i64>,
+    /// Email address ("" when none), and whether it was verified (a code
+    /// was sent to it, an admin set it, or the directory gave it).
+    pub email: String,
+    pub email_verified: bool,
+    /// The user asked for an emailed code at every password login.
+    pub email_login: bool,
+    /// Where the account came from: `local`, `ldap`, `oidc:<provider>` or
+    /// `github:<provider>`.
+    pub source: String,
+    /// Full name from the directory or the sign-in provider.
+    pub display_name: String,
 }
 
 impl User {
@@ -95,6 +112,14 @@ impl User {
     }
     pub fn has_2fa(&self) -> bool {
         self.totp_secret.is_some()
+    }
+    /// The account has a password kept by this server (not LDAP or SSO only).
+    pub fn has_password(&self) -> bool {
+        self.pw_hash.starts_with("$argon2")
+    }
+    /// The password is checked against LDAP / Active Directory.
+    pub fn is_ldap(&self) -> bool {
+        self.source == "ldap"
     }
 }
 
@@ -138,6 +163,9 @@ pub struct WebSession {
     /// "full", or "2fa" while the second step is still to do.
     pub stage: String,
     pub flash: Option<String>,
+    /// What to finish once the second step is done (`device:<hash>`: an
+    /// app's browser sign-in).
+    pub after: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -204,7 +232,7 @@ pub struct AuditFilter {
     pub offset: usize,
 }
 
-fn cut(s: &str, n: usize) -> String {
+pub(crate) fn cut(s: &str, n: usize) -> String {
     if s.len() <= n {
         return s.to_string();
     }
@@ -215,9 +243,9 @@ fn cut(s: &str, n: usize) -> String {
     s[..end].to_string()
 }
 
-const DEVICE_COLS: &str = "d.id, d.hostname, d.os, d.username, d.version, d.last_ip, d.created, d.last_seen, d.alias, d.note, d.owner, u.name, d.disabled";
+pub(crate) const DEVICE_COLS: &str = "d.id, d.hostname, d.os, d.username, d.version, d.last_ip, d.created, d.last_seen, d.alias, d.note, d.owner, u.name, d.disabled, d.group_id, d.strategy";
 
-fn device_row(r: &Row) -> rusqlite::Result<Device> {
+pub(crate) fn device_row(r: &Row) -> rusqlite::Result<Device> {
     Ok(Device {
         id: r.get(0)?,
         hostname: r.get(1)?,
@@ -232,12 +260,14 @@ fn device_row(r: &Row) -> rusqlite::Result<Device> {
         owner: r.get(10)?,
         owner_name: r.get(11)?,
         disabled: r.get::<_, i64>(12)? != 0,
+        group: r.get(13)?,
+        strategy: r.get(14)?,
     })
 }
 
-const USER_COLS: &str = "id, name, role, disabled, must_change, pw_hash, totp_secret, totp_last_step, created, last_login";
+pub(crate) const USER_COLS: &str = "id, name, role, disabled, must_change, pw_hash, totp_secret, totp_last_step, created, last_login, group_id, email, email_verified, email_login, source, display_name";
 
-fn user_row(r: &Row) -> rusqlite::Result<User> {
+pub(crate) fn user_row(r: &Row) -> rusqlite::Result<User> {
     Ok(User {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -249,6 +279,12 @@ fn user_row(r: &Row) -> rusqlite::Result<User> {
         totp_last_step: r.get(7)?,
         created: r.get(8)?,
         last_login: r.get(9)?,
+        group: r.get(10)?,
+        email: r.get(11)?,
+        email_verified: r.get::<_, i64>(12)? != 0,
+        email_login: r.get::<_, i64>(13)? != 0,
+        source: r.get(14)?,
+        display_name: r.get(15)?,
     })
 }
 
@@ -288,7 +324,7 @@ fn audit_row(r: &Row) -> rusqlite::Result<AuditRow> {
 }
 
 /// Add `col` to `table` unless it's there already.
-fn add_column(c: &Connection, table: &str, col: &str, def: &str) -> Result<()> {
+pub(crate) fn add_column(c: &Connection, table: &str, col: &str, def: &str) -> Result<()> {
     let mut stmt = c.prepare(&format!("PRAGMA table_info({table})"))?;
     let have = stmt.query_map([], |r| r.get::<_, String>(1))?.filter_map(|r| r.ok()).any(|n| n == col);
     if !have {
@@ -390,6 +426,10 @@ impl Db {
         add_column(c, "devices", "note", "TEXT NOT NULL DEFAULT ''")?;
         add_column(c, "devices", "owner", "INTEGER")?;
         add_column(c, "devices", "disabled", "INTEGER NOT NULL DEFAULT 0")?;
+        // Round 4: groups, roles, access rules, strategies, address books.
+        crate::store::migrate(c)?;
+        // Round 5: single sign-on, LDAP and email.
+        crate::idp::store::migrate(c)?;
         Ok(())
     }
 
@@ -593,6 +633,7 @@ impl Db {
         tx.execute("DELETE FROM web_sessions WHERE user_id=?1", [id])?;
         tx.execute("DELETE FROM recovery_codes WHERE user_id=?1", [id])?;
         tx.execute("UPDATE devices SET owner=NULL WHERE owner=?1", [id])?;
+        crate::store::forget_user(&tx, id)?;
         tx.execute("DELETE FROM users WHERE id=?1", [id])?;
         tx.commit()?;
         Ok(())
@@ -730,13 +771,14 @@ impl Db {
 
     // --- console sessions --------------------------------------------------------------
 
-    pub fn create_web_session(&self, hash: &str, user_id: i64, csrf: &str, stage: &str, ttl: i64, ip: &str) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_web_session(&self, hash: &str, user_id: i64, csrf: &str, stage: &str, ttl: i64, ip: &str, after: Option<&str>) -> Result<()> {
         let c = self.0.lock().unwrap();
         let now = crate::now() as i64;
         c.execute("DELETE FROM web_sessions WHERE expires<?1", [now])?;
         c.execute(
-            "INSERT INTO web_sessions (hash, user_id, csrf, stage, created, expires, ip) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![hash, user_id, csrf, stage, now, now + ttl, ip],
+            "INSERT INTO web_sessions (hash, user_id, csrf, stage, created, expires, ip, after) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![hash, user_id, csrf, stage, now, now + ttl, ip, after],
         )?;
         Ok(())
     }
@@ -746,12 +788,13 @@ impl Db {
     pub fn web_session(&self, hash: &str, ttl: i64, max_age: i64) -> Result<Option<WebSession>> {
         let c = self.0.lock().unwrap();
         let now = crate::now() as i64;
-        let row: Option<(i64, String, String, i64, i64, Option<String>)> = c
-            .query_row("SELECT user_id, csrf, stage, created, expires, flash FROM web_sessions WHERE hash=?1", [hash], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        type Row = (i64, String, String, i64, i64, Option<String>, Option<String>);
+        let row: Option<Row> = c
+            .query_row("SELECT user_id, csrf, stage, created, expires, flash, after FROM web_sessions WHERE hash=?1", [hash], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
             })
             .optional()?;
-        let Some((user_id, csrf, stage, created, expires, flash)) = row else { return Ok(None) };
+        let Some((user_id, csrf, stage, created, expires, flash, after)) = row else { return Ok(None) };
         if expires <= now || now - created > max_age {
             c.execute("DELETE FROM web_sessions WHERE hash=?1", [hash])?;
             return Ok(None);
@@ -759,7 +802,7 @@ impl Db {
         if expires - now < ttl - 60 {
             c.execute("UPDATE web_sessions SET expires=?2 WHERE hash=?1", params![hash, now + ttl])?;
         }
-        Ok(Some(WebSession { user_id, csrf, stage, flash }))
+        Ok(Some(WebSession { user_id, csrf, stage, flash, after }))
     }
 
     pub fn delete_web_session(&self, hash: &str) -> Result<()> {

@@ -95,15 +95,272 @@ Gaps:
   them.
 - A disabled device is refused when it registers, but it can still reach other
   computers over the LAN direct connection, which doesn't use the server.
-- Users, groups and per-device access rules (who may connect to what) come in
-  round 4; today any logged-in user can still connect to any device whose
-  password they have, as before.
+- (Done in round 4: groups and access rules now decide who may connect to
+  what.)
+
+## Round 4, control
+
+Built:
+
+- [x] User groups and device groups: create, rename, note, delete (console,
+      API). Every user is in one user group and every device in one device
+      group; new ones start in the built-in "Default" groups, which can't be
+      deleted. Move people and devices on their pages or ticked in bulk on
+      the Users and Devices lists.
+- [x] Access control, decided by the server when a controller asks to
+      connect (`ToServer::Connect`), before the device hears of it: admins
+      reach everything; owners their own devices; a user group can let its
+      members reach each other's devices (switch on the group's page, with a
+      control role); access rules let a user group reach a device group or
+      the devices of another user group's members. Someone not logged in is
+      let through to the device's own password unless the strategy needs a
+      login. Logged-in users without a grant are refused on managed devices
+      (with an owner or in a device group other than Default); unmanaged
+      devices behave as before, password only. Every refusal goes to the
+      audit log with its reason, and accepted ones say why they were allowed.
+- [x] Control roles: named permission sets (Full control, View only, Support
+      without files built in; more can be made). The server sends the role's
+      permissions, narrowed by the strategy, in `Incoming`; the host
+      intersects them with its own managed settings and enforces them: input
+      is dropped, file requests answer "file transfer isn't allowed in this
+      session", tunnel and file sessions are refused up front.
+- [x] Preauthorized sessions: a strategy can let a logged-in controller that
+      passed access control in without the device's password. Off unless a
+      strategy turns it on. The host trusts it only from the server's own
+      message (never on a LAN direct connection), still shows the session,
+      and with "ask every time" someone at the device must click Accept.
+- [x] Strategies: named sets of settings (incoming on/off, accept mode,
+      permanent password, one-time password length or off, logged-in
+      controllers only, direct LAN on/off, ask every time, lock settings,
+      highest quality and frame rate, permissions, preauthorized, record).
+      Assigned to a device, a device group, a user group (for its members'
+      devices) or as the server default; device > device group > user group
+      > default, field by field. Pushed to online devices at once
+      (`StrategyUpdate`) and sent at registration. The permanent password is
+      turned into a verifier on the device and never shown or sent back.
+- [x] The app applies them: managed values in Settings with a "Managed by
+      your organization" card, locked controls greyed out, the CLI refuses
+      `set-password` and `direct-access` when they're managed.
+- [x] Shared address books: every user has "My address book"; more books can
+      be made and shared with users or user groups, read-only or read-write.
+      Entries: ID, name, tags, note (no passwords). Console page and API.
+      The app shows them when logged in (a picker above the address book:
+      "On this computer", "My address book", shared books), changes them on
+      the server when writable, and reloads when the server says a book
+      changed. The first time an account is used on a computer, that
+      computer's own address book is copied into "My address book" (once),
+      and the app says so. `tether books` lists, shows and edits them.
+- [x] Group, role, rule, strategy and book changes are console actions in the
+      audit log.
+- [x] No limit on concurrent sessions (six at once to one host tested; the
+      code has no cap).
+
+Tested (Linux, X11 under Xvfb, local server, release builds): a scripted
+console and API run (groups, bulk moves, roles, rules, strategies, books,
+sharing, non-admins refused on groups, roles, rules, strategies and other
+people's books); CLI sessions: refused without a grant, owner, not logged in,
+View only role (`--move`/`--type` ignored by the host, `--ls` and `--get`
+refused, `--forward` refused), same-group with "Support without files",
+strategy precedence, managed permanent password and 8-character one-time
+password pushed to a running host, "logged-in only" refused by the server and
+by the host on a LAN direct connection, host-side permissions on a direct
+connection, direct LAN closed by a strategy, incoming off, preauthorized
+without a password, "ask every time" on a host with no window, six sessions
+at once, address book copy at first login and sync between two logged-in
+computers (pushed to a running one), editing a shared book from the app
+window, read-only book in the app.
+
+Not tested yet:
+
+- The quality and frame-rate cap: the host clamps them, but nothing measured
+  the frames.
+- Preauthorized and "ask every time" with the app window open (only a
+  headless host, which refuses, was tried).
+- Strategies on macOS and Windows.
+
+Gaps:
+
+- Recording: a strategy can ask for it and the app shows it, but recording
+  itself comes in round 6.
+- Changing a strategy doesn't end sessions already running; it applies to
+  the next one.
+- A user group's strategy applies to the devices its members own; a device
+  with no owner only gets its device group's or its own.
+- Several access rules for the same pair add their permissions together;
+  there is no "deny" rule.
+- The address book picker isn't remembered between runs (it starts on "My
+  address book" when logged in). Notes on entries show in the console and
+  `tether books`, not in the app window yet.
+- The Strategy struct gained a field (`preauthorized`), which changes the
+  wire format: apps and servers from before this round don't understand
+  strategies from this one. No release had strategies yet.
+- Setting a strategy over the API replaces all of its settings (leave
+  `permanent_password` out to keep the password).
+
+## Round 5, identity
+
+Built:
+
+- [x] OpenID Connect sign-in, any number of providers (Settings › Single
+      sign-on): name, ID (in the URLs), button text, issuer URL, client ID,
+      client secret (kept on the server, never shown or sent back), scopes,
+      allowed email domains, make users at the first sign-in on/off, link to
+      the user with the same confirmed email on/off, user group for new
+      users. Discovery, authorization code flow with PKCE (S256), `state`
+      and `nonce`, `client_secret_basic` or `_post` as the provider says,
+      ID token signature against the provider's JWKS (RS256/384/512,
+      PS256/384/512, ES256, ES384, EdDSA; `none` and HMAC refused), then issuer, audience
+      (and `azp`), expiry, not-before, issued-at and nonce. The email comes
+      from the ID token, or from userinfo when the token has none. People
+      are found by the stored (provider, subject) first, then, only if the
+      admin allowed it, by an email the provider says is verified; an
+      unverified email never links and can't pass a domain restriction.
+      The callback is `/auth/oidc/<id>/callback`, shown with a Copy button.
+- [x] GitHub sign-in (OAuth app): client ID and secret, optional
+      organizations (asks for `read:org` and checks membership),
+      GitHub Enterprise addresses. People are found by GitHub's numeric user
+      ID; the primary verified email is used for linking only when allowed.
+- [x] The state is single-use, expires in 10 minutes, stored hashed, and
+      bound to the browser that started the sign-in (a cookie only that
+      browser has), so a callback link can't be replayed or handed to
+      someone else.
+- [x] LDAP / Active Directory: `ldap://` (with StartTLS) or `ldaps://`,
+      optional extra CA certificate, bind DN and password (a secret, never
+      shown back), search base, filter with `{username}` (RFC 4515 escaped),
+      name and email attributes, group search base, an admins group, and
+      "directory group = Tether user group" mapping lines. Tether searches
+      as the bind account, then binds as the user's DN to check the
+      password. Empty passwords are refused before the directory is asked.
+      LDAP users log in with the normal form (console, app, CLI,
+      `/api/login`), and Tether's two-step verification still applies.
+      Their name, email (counted as confirmed), role (admins group) and
+      user group are refreshed at every login. A Test button checks the
+      connection, the bind and a lookup.
+- [x] Email (Settings › Email): SMTP server, port, STARTTLS / TLS / none,
+      username, password (a secret), From, and a test email button. Sent
+      with lettre over rustls.
+      - Emailed login codes: each user can turn them on under My account
+        (once their address is confirmed), or the admin requires them for
+        everyone. 6 digits, 10 minutes, single use, 5 wrong tries, at most 5
+        codes a user per 10 minutes (30 an address per hour), stored salted
+        and hashed. An authenticator app, when set up, is asked instead.
+        Console, app, CLI and `/api/login` all handle it.
+      - Users set their address (with their current password) and confirm
+        it with an emailed code; admins can set an address, which counts as
+        confirmed.
+      - Forgotten password: "Forgot password?" on the login page, by
+        username or confirmed email. A single-use link, valid 30 minutes,
+        stored hashed; a newer link replaces an older one. The page says the
+        same thing whether the account exists or not. Not offered to LDAP or
+        single sign-on users. Setting a new password signs out the user's
+        console sessions.
+- [x] Login page buttons for every provider; Settings pages (General,
+      Single sign-on, LDAP, Email) with an overview of the ways to sign in;
+      the Users list shows how each user signs in; a user's page shows and
+      sets their email, emailed codes, linked accounts (unlink) and whether
+      their password is checked by Tether or LDAP; My account lists the
+      sign-in methods, links new ones (through the provider) and unlinks
+      (only while another way in remains).
+- [x] Disabled users can't sign in by any method; the same lockout,
+      forced-password-change and audit paths are used. Single sign-on users
+      with an authenticator are asked for its code after the provider.
+- [x] App and CLI single sign-on: the login dialog has a "Sign in with ..."
+      button per provider; `tether login --sso <provider>` (no provider:
+      list them; `--no-browser` prints the link). The app asks the server
+      over the rendezvous connection, opens the browser on a one-time page
+      bound to this device that expires in 5 minutes, and both sides show
+      the same 8-letter code. The browser page names the device and asks to
+      check the code before going on to the provider. The app polls over
+      the rendezvous connection; the server checks the device and the
+      account (disabled?) again before handing out the login.
+- [x] Audit: provider, LDAP, SMTP and policy changes (secrets only as "set"),
+      single sign-on and LDAP logins (with the provider's name or "LDAP")
+      and failures (`sso_failed`, `ldap_error` alarms when the directory
+      can't be reached), links and unlinks, app sign-ins started and
+      approved, emailed codes sent, failed emails, email changes and
+      confirmations, password reset links sent or refused, resets done.
+
+Tested (Linux, local server, all against local stand-ins, no real provider):
+
+- A Python stand-in for an OpenID Connect provider (discovery, JWKS with an
+  RSA and an EC key, token endpoint checking the client secret, redirect URI
+  and PKCE) and for GitHub (OAuth, `/user`, `/user/emails`, `/user/orgs`):
+  good sign-in, auto-create into a user group, same subject maps to the same
+  user, ES256, and refusals for a bad signature, another audience, expired,
+  wrong nonce, another issuer, `alg: none`, `access_denied`, a replayed
+  state, a callback opened in another browser, a forged state, emails outside
+  the allowed domains, an unverified email with a domain restriction,
+  auto-create off, linking off, linking on an unverified email, a disabled
+  user; TOTP after single sign-on; GitHub org restriction (`read:org` asked,
+  case-insensitive), mapping by numeric ID after a rename, unverified GitHub
+  email not linked; linking from My account; unlinking (refused for the only
+  way in). 75 checks.
+- OpenLDAP (slapd) on ldap:// with StartTLS and ldaps:// with a private CA:
+  good and wrong passwords, empty password, injection attempts in the
+  username (`*`, `*)(uid=*`, ...), auto-create, group mapping, admins group,
+  a group change picked up at the next login, a local user with the same
+  name, an admin switching a user to LDAP, a disabled LDAP user, a missing
+  CA, a wrong bind password, `/api/login`, the Test button. 34 checks.
+- An SMTP catcher (aiosmtpd) on STARTTLS with a login and on plain: test
+  email (wrong password, self-signed certificate refused unless told),
+  confirmation codes (wrong, right, reused), login codes (wrong, right,
+  reused, resent, expired), `/api/login` with an emailed code, the 5-codes
+  limit, TOTP taking precedence, forgotten password (link, same answer for
+  unknown and LDAP users, single use, a newer link replacing an older one,
+  old password refused, console sessions signed out), the "required for
+  everyone" policy (refused until the admin has a second factor; LDAP user
+  gets a code; user without email refused; SMTP down answers 503). 57
+  checks.
+- App and CLI: `tether login --sso` against the stand-in (success, cancel in
+  the browser, provider failure reaching the CLI, single-use device link,
+  device page form from another browser refused, TOTP in the browser, expired
+  sign-in, disabled user), and the app's dialog under Xvfb with the browser
+  replaced by a script that records the URL: Sign in with Keycloak, the code
+  shown in the app and on the page, logged in after the browser finished;
+  password login with an emailed code in the app and the CLI.
+
+Not tested:
+
+- No real provider was tried: not Google, Microsoft Entra ID, Okta, Keycloak,
+  Authentik or GitHub. Only the local stand-ins above. Provider quirks may
+  turn up.
+- Not tried against Active Directory, only OpenLDAP.
+- Not tried against a real mail provider, only the local catcher.
+- The app on macOS and Windows (opening the browser uses `open` and
+  `rundll32` there).
+
+Gaps:
+
+- If SMTP breaks while emailed codes are required for everyone, users without
+  an authenticator app can't log in with a password (the page and the API
+  say the email couldn't be sent). Admins should keep an authenticator app.
+- Resetting a password by email signs out console sessions but doesn't revoke
+  API tokens or logged-in apps (`tthd_`); an admin does that on the user's
+  page.
+- A local user wins over an LDAP user of the same name; an admin switches
+  such a user to LDAP on their page.
+- Microsoft Entra ID doesn't send `email_verified`, so with Entra, linking by
+  email never happens and a domain restriction refuses everyone; use Entra's
+  own "assignment required" instead. Use the tenant's issuer
+  (`https://login.microsoftonline.com/<tenant-id>/v2.0`), not `common`.
+- Nested AD groups aren't followed: only direct `member`, `uniqueMember`,
+  `memberUid` or the user's `memberOf`.
+- Single sign-on users are checked by their provider: the "required for
+  everyone" emailed codes don't apply to them (Tether TOTP does, if set).
+- The forgotten-password page needs a public web address (Settings ›
+  General or `TETHER_PUBLIC_URL`) and working SMTP; without them the link
+  isn't shown.
+- Cancel in the app stops waiting, but the browser page stays usable until it
+  expires (5 minutes); the login it would make is thrown away because nobody
+  polls for it.
+- Sign-ins in progress, emailed codes and reset links are kept in the
+  database; the limits on how many emails may be sent are in memory and
+  start over when the server restarts.
+- The protocol gained messages (`SsoProviders`, `SsoStart`, `SsoPoll`,
+  `NeedEmailCode`): older apps can't use single sign-on or emailed codes.
 
 ## Later rounds (not started)
 
-- Round 4, control: user and device groups, access control, cross-group
-  access, control roles, strategies, shared address books.
-- Round 5, identity: OIDC, GitHub sign-in, LDAP, email verification.
 - Round 6, scale and distribution: distributed relays, custom client
   generator, web client, session recording, audio, privacy mode, system
   service install.
@@ -124,8 +381,6 @@ Gaps:
 - The logo is a placeholder (the word "tether") until there's a real one.
 - Peer cards: no online/offline dot yet, and the OS icon only shows after a
   first connection.
-- The address book lives on one computer for now. Syncing it between your
-  computers and sharing it with a team comes in round 4.
 - Port forwarding: the list of forwards isn't saved, so you add them again
   each session. TCP only, no UDP.
 - Anyone the host lets open a tunnel can reach any address and port the host

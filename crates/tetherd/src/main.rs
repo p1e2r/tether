@@ -8,13 +8,17 @@
 //! * `WS   /ws/rendezvous`  devices register and request sessions
 //! * `WS   /ws/relay?t=..`  relay for end-to-end encrypted session traffic
 
+mod access;
 mod actions;
 mod api;
 mod auth;
 mod db;
+mod idp;
 mod login;
+mod policy;
 mod relay;
 mod rendezvous;
+mod store;
 mod web;
 
 use axum::{
@@ -46,6 +50,8 @@ pub struct AppState {
     pub limiter: auth::Limiter,
     /// Small rate limits (ID changes, audit events, token creation).
     pub throttle: auth::Throttle,
+    /// Sign-in providers: HTTP client and discovery cache.
+    pub idp: idp::Runtime,
 }
 
 impl AppState {
@@ -176,6 +182,7 @@ async fn main() -> anyhow::Result<()> {
         relay: relay::Relay::default(),
         limiter: auth::Limiter::default(),
         throttle: auth::Throttle::default(),
+        idp: idp::Runtime::default(),
     });
     first_admin(&st)?;
     let app = Router::new()

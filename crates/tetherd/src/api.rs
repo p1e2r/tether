@@ -5,7 +5,9 @@
 //! user can: admins see everything, other users their own devices and records.
 
 use crate::{
+    access::{ShareTo, Target},
     actions::{self, Actor},
+    policy,
     auth,
     db::{AuditFilter, Role, Scope, TokenKind, User},
     login, Shared,
@@ -31,6 +33,27 @@ pub fn routes() -> Router<Shared> {
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{session}/kill", post(kill))
         .route("/api/audit", get(audit))
+        .route("/api/devices/{id}/strategy", get(device_strategy))
+        .route("/api/users/{id}", post(update_user))
+        .route("/api/user-groups", get(user_groups).post(create_user_group))
+        .route("/api/user-groups/{id}", get(user_group).post(update_user_group).delete(delete_user_group))
+        .route("/api/user-groups/{id}/members", post(user_group_members))
+        .route("/api/device-groups", get(device_groups).post(create_device_group))
+        .route("/api/device-groups/{id}", get(device_group).post(update_device_group).delete(delete_device_group))
+        .route("/api/device-groups/{id}/members", post(device_group_members))
+        .route("/api/roles", get(roles).post(create_role))
+        .route("/api/roles/{id}", get(role).post(update_role).delete(delete_role))
+        .route("/api/rules", get(rules).post(create_rule))
+        .route("/api/rules/{id}", axum::routing::delete(delete_rule))
+        .route("/api/strategies", get(strategies).post(create_strategy))
+        .route("/api/strategies/default", get(default_strategy).post(set_default_strategy))
+        .route("/api/strategies/{id}", get(strategy).post(update_strategy).delete(delete_strategy))
+        .route("/api/books", get(books).post(create_book))
+        .route("/api/books/{id}", get(book).post(rename_book).delete(delete_book))
+        .route("/api/books/{id}/entries", get(book).post(put_entry))
+        .route("/api/books/{id}/entries/{peer}", axum::routing::delete(delete_entry))
+        .route("/api/books/{id}/shares", get(book_shares).post(share_book))
+        .route("/api/books/{id}/shares/{share}", axum::routing::delete(unshare_book))
 }
 
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -75,7 +98,7 @@ impl FromRequestParts<Shared> for ApiUser {
 fn refused(msg: String) -> Response {
     let code = if msg.starts_with("No such") || msg.contains("has ended") {
         StatusCode::NOT_FOUND
-    } else if msg.starts_with("Only admins") {
+    } else if msg.starts_with("Only ") || msg.contains("read-only for you") {
         StatusCode::FORBIDDEN
     } else {
         StatusCode::BAD_REQUEST
@@ -116,9 +139,24 @@ async fn login_route(State(st): State<Shared>, ConnectInfo(peer): ConnectInfo<So
             }
             Json(json!({ "token": token, "user": user.name, "role": user.role })).into_response()
         }
-        login::Outcome::NeedCode(_) => {
-            (StatusCode::UNAUTHORIZED, Json(json!({ "error": "two-step verification code needed", "need_code": true }))).into_response()
-        }
+        login::Outcome::NeedCode(_) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "two-step verification code needed", "need_code": true, "method": "totp" })),
+        )
+            .into_response(),
+        login::Outcome::NeedEmailCode(u) => match crate::idp::send_code(&st, &u, "login", &u.email, &ip).await {
+            Ok(()) => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": "a code was sent by email; send the login again with it",
+                    "need_code": true,
+                    "method": "email",
+                    "to": crate::idp::mail::mask(&u.email),
+                })),
+            )
+                .into_response(),
+            Err(m) => err(StatusCode::SERVICE_UNAVAILABLE, m),
+        },
         login::Outcome::Failed(m) => err(StatusCode::UNAUTHORIZED, m),
         login::Outcome::Locked => err(StatusCode::TOO_MANY_REQUESTS, login::LOCKED),
     }
@@ -163,6 +201,16 @@ struct DeviceUpdate {
     owner: Option<String>,
     disabled: Option<bool>,
     new_id: Option<String>,
+    /// Device group id (admins only).
+    group: Option<i64>,
+    /// The device's own strategy id; `null` takes it off (admins only).
+    #[serde(default, deserialize_with = "some")]
+    strategy: Option<Option<i64>>,
+}
+
+/// Tell a field set to `null` (`Some(None)`) from a field left out (`None`).
+fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 async fn update_device(State(st): State<Shared>, u: ApiUser, Path(id): Path<String>, Json(b): Json<DeviceUpdate>) -> Response {
@@ -178,6 +226,12 @@ async fn update_device(State(st): State<Shared>, u: ApiUser, Path(id): Path<Stri
         }
         if let Some(dis) = b.disabled {
             actions::device_disabled(&st, &a, &id, dis)?;
+        }
+        if let Some(g) = b.group {
+            policy::move_devices(&st, &a, std::slice::from_ref(&id), g)?;
+        }
+        if let Some(s) = b.strategy {
+            policy::device_strategy(&st, &a, std::slice::from_ref(&id), s)?;
         }
         if let Some(n) = &b.new_id {
             id = actions::device_change_id(&st, &a, &id, n)?;
@@ -261,5 +315,547 @@ async fn audit(State(st): State<Shared>, u: ApiUser, Query(q): Query<AuditQuery>
     match st.db.audit_rows(&Scope::of(&u.user), &f) {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// --- round 4: groups, roles, access rules, strategies, address books ---------------
+
+fn admin_only(u: &ApiUser) -> Result<(), Response> {
+    if u.user.is_admin() {
+        Ok(())
+    } else {
+        Err(err(StatusCode::FORBIDDEN, "Only admins can do that"))
+    }
+}
+
+fn done<T: serde::Serialize>(r: actions::Res<T>) -> Response {
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+fn internal_err(e: anyhow::Error) -> Response {
+    err(StatusCode::INTERNAL_SERVER_ERROR, actions::internal(e))
+}
+
+/// The effective strategy of a device (what the server sends it).
+async fn device_strategy(State(st): State<Shared>, u: ApiUser, Path(id): Path<String>) -> Response {
+    let d = match actions::device(&st, &u.actor(), &id) {
+        Ok(d) => d,
+        Err(m) => return refused(m),
+    };
+    match st.db.effective_strategy(&d.id) {
+        Ok(s) => Json(json!({ "name": s.name, "settings": policy::strategy_json(&s) })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct UserUpdate {
+    /// User group id.
+    group: Option<i64>,
+}
+
+async fn update_user(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<UserUpdate>) -> Response {
+    if let Some(g) = b.group {
+        if let Err(m) = policy::move_users(&st, &u.actor(), &[id], g) {
+            return refused(m);
+        }
+    }
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    match st.db.user(id) {
+        Ok(Some(x)) => Json(x).into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "No such user"),
+        Err(e) => internal_err(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct GroupBody {
+    name: Option<String>,
+    note: Option<String>,
+    /// User groups: members reach each other's devices.
+    same_group: Option<bool>,
+    /// User groups: their role then (`null`: full control).
+    #[serde(default, deserialize_with = "some")]
+    member_role: Option<Option<i64>>,
+    /// Strategy for the group's devices (`null`: none).
+    #[serde(default, deserialize_with = "some")]
+    strategy: Option<Option<i64>>,
+}
+
+fn group_json(st: &Shared, device: bool, id: i64) -> Response {
+    if device {
+        match st.db.device_group(id) {
+            Ok(Some(g)) => {
+                let members: Vec<String> = st.db.devices(&Scope::All).unwrap_or_default().into_iter().filter(|d| d.group.unwrap_or(-1) == id || (g.builtin && d.group.is_none())).map(|d| d.id).collect();
+                let mut v = serde_json::to_value(&g).unwrap_or_default();
+                v["members"] = json!(members);
+                Json(v).into_response()
+            }
+            Ok(None) => err(StatusCode::NOT_FOUND, "No such group"),
+            Err(e) => internal_err(e),
+        }
+    } else {
+        match st.db.user_group(id) {
+            Ok(Some(g)) => {
+                let members: Vec<String> = st.db.users().unwrap_or_default().into_iter().filter(|u| u.group.unwrap_or(-1) == id || (g.builtin && u.group.is_none())).map(|u| u.name).collect();
+                let mut v = serde_json::to_value(&g).unwrap_or_default();
+                v["members"] = json!(members);
+                Json(v).into_response()
+            }
+            Ok(None) => err(StatusCode::NOT_FOUND, "No such group"),
+            Err(e) => internal_err(e),
+        }
+    }
+}
+
+fn apply_group(st: &Shared, a: &Actor, device: bool, id: i64, b: &GroupBody) -> actions::Res {
+    if b.name.is_some() || b.note.is_some() {
+        let (name, note) = if device {
+            let g = st.db.device_group(id).map_err(actions::internal)?.ok_or("No such group")?;
+            (g.name, g.note)
+        } else {
+            let g = st.db.user_group(id).map_err(actions::internal)?.ok_or("No such group")?;
+            (g.name, g.note)
+        };
+        policy::update_group(st, a, device, id, b.name.as_deref().unwrap_or(&name), b.note.as_deref().unwrap_or(&note))?;
+    }
+    if !device && (b.same_group.is_some() || b.member_role.is_some()) {
+        let g = st.db.user_group(id).map_err(actions::internal)?.ok_or("No such group")?;
+        policy::user_group_options(st, a, id, b.same_group.unwrap_or(g.same_group), b.member_role.unwrap_or(g.member_role))?;
+    }
+    if let Some(s) = b.strategy {
+        policy::group_strategy(st, a, device, id, s)?;
+    }
+    Ok(())
+}
+
+async fn list_groups(st: Shared, u: ApiUser, device: bool) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    if device {
+        st.db.device_groups().map(|v| Json(v).into_response()).unwrap_or_else(internal_err)
+    } else {
+        st.db.user_groups().map(|v| Json(v).into_response()).unwrap_or_else(internal_err)
+    }
+}
+
+async fn create_group(st: Shared, u: ApiUser, device: bool, b: GroupBody) -> Response {
+    let a = u.actor();
+    let r = (|| {
+        let id = policy::create_group(&st, &a, device, b.name.as_deref().unwrap_or(""), b.note.as_deref().unwrap_or(""))?;
+        apply_group(&st, &a, device, id, &GroupBody { name: None, note: None, ..b })?;
+        Ok(id)
+    })();
+    match r {
+        Ok(id) => group_json(&st, device, id),
+        Err(m) => refused(m),
+    }
+}
+
+async fn get_group(st: Shared, u: ApiUser, device: bool, id: i64) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    group_json(&st, device, id)
+}
+
+async fn update_group(st: Shared, u: ApiUser, device: bool, id: i64, b: GroupBody) -> Response {
+    match apply_group(&st, &u.actor(), device, id, &b) {
+        Ok(()) => get_group(st, u, device, id).await,
+        Err(m) => refused(m),
+    }
+}
+
+async fn delete_group(st: Shared, u: ApiUser, device: bool, id: i64) -> Response {
+    match policy::delete_group(&st, &u.actor(), device, id) {
+        Ok(()) => Json(json!({ "deleted": id })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn user_groups(State(st): State<Shared>, u: ApiUser) -> Response {
+    list_groups(st, u, false).await
+}
+async fn create_user_group(State(st): State<Shared>, u: ApiUser, Json(b): Json<GroupBody>) -> Response {
+    create_group(st, u, false, b).await
+}
+async fn user_group(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    get_group(st, u, false, id).await
+}
+async fn update_user_group(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<GroupBody>) -> Response {
+    update_group(st, u, false, id, b).await
+}
+async fn delete_user_group(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    delete_group(st, u, false, id).await
+}
+async fn device_groups(State(st): State<Shared>, u: ApiUser) -> Response {
+    list_groups(st, u, true).await
+}
+async fn create_device_group(State(st): State<Shared>, u: ApiUser, Json(b): Json<GroupBody>) -> Response {
+    create_group(st, u, true, b).await
+}
+async fn device_group(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    get_group(st, u, true, id).await
+}
+async fn update_device_group(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<GroupBody>) -> Response {
+    update_group(st, u, true, id, b).await
+}
+async fn delete_device_group(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    delete_group(st, u, true, id).await
+}
+
+#[derive(Deserialize)]
+struct UserMembers {
+    /// User ids, or names.
+    users: Vec<Value>,
+}
+
+async fn user_group_members(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<UserMembers>) -> Response {
+    let mut ids = Vec::new();
+    for v in &b.users {
+        let found = match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(name) => st.db.user_by_name(name).ok().flatten().map(|x| x.id),
+            _ => None,
+        };
+        match found {
+            Some(i) => ids.push(i),
+            None => return err(StatusCode::NOT_FOUND, format!("No such user: {v}")),
+        }
+    }
+    match policy::move_users(&st, &u.actor(), &ids, id) {
+        Ok(n) => Json(json!({ "moved": n })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeviceMembers {
+    devices: Vec<String>,
+}
+
+async fn device_group_members(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<DeviceMembers>) -> Response {
+    let ids: Vec<String> = b.devices.iter().map(|d| tether_proto::id::normalize(d).unwrap_or_else(|| d.clone())).collect();
+    match policy::move_devices(&st, &u.actor(), &ids, id) {
+        Ok(n) => Json(json!({ "moved": n })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+#[derive(Deserialize)]
+struct RoleBody {
+    name: Option<String>,
+    /// Permission names to true or false; unnamed ones keep their value
+    /// (off for a new role).
+    #[serde(default)]
+    perms: std::collections::BTreeMap<String, bool>,
+}
+
+fn perms_from(base: tether_proto::msg::Permissions, m: &std::collections::BTreeMap<String, bool>) -> actions::Res<tether_proto::msg::Permissions> {
+    let mut p = base;
+    for (k, v) in m {
+        if !p.set(k, *v) {
+            return Err(format!("Unknown permission \"{k}\" (known: {})", p.fields().iter().map(|f| f.0).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    Ok(p)
+}
+
+async fn roles(State(st): State<Shared>, u: ApiUser) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    st.db.roles().map(|v| Json(v).into_response()).unwrap_or_else(internal_err)
+}
+
+async fn role(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    done(policy::role(&st, id))
+}
+
+async fn create_role(State(st): State<Shared>, u: ApiUser, Json(b): Json<RoleBody>) -> Response {
+    let r = perms_from(tether_proto::msg::Permissions::NONE, &b.perms).and_then(|p| policy::create_role(&st, &u.actor(), b.name.as_deref().unwrap_or(""), p));
+    match r {
+        Ok(id) => done(policy::role(&st, id)),
+        Err(m) => refused(m),
+    }
+}
+
+async fn update_role(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<RoleBody>) -> Response {
+    let r = (|| {
+        admin_only(&u).map_err(|_| "Only admins can do that".to_string())?;
+        let old = policy::role(&st, id)?;
+        let p = perms_from(old.perms, &b.perms)?;
+        policy::update_role(&st, &u.actor(), id, b.name.as_deref().unwrap_or(&old.name), p)
+    })();
+    match r {
+        Ok(()) => done(policy::role(&st, id)),
+        Err(m) => refused(m),
+    }
+}
+
+async fn delete_role(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match policy::delete_role(&st, &u.actor(), id) {
+        Ok(()) => Json(json!({ "deleted": id })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn rules(State(st): State<Shared>, u: ApiUser) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    st.db.rules().map(|v| Json(v).into_response()).unwrap_or_else(internal_err)
+}
+
+#[derive(Deserialize)]
+struct RuleBody {
+    /// Whose members get access.
+    user_group: i64,
+    /// Reach this device group...
+    device_group: Option<i64>,
+    /// ...or the devices owned by this user group's members.
+    target_user_group: Option<i64>,
+    role: i64,
+}
+
+async fn create_rule(State(st): State<Shared>, u: ApiUser, Json(b): Json<RuleBody>) -> Response {
+    let target = match (b.device_group, b.target_user_group) {
+        (Some(g), None) => Target::DeviceGroup(g),
+        (None, Some(g)) => Target::UserGroup(g),
+        _ => return err(StatusCode::BAD_REQUEST, "give device_group or target_user_group"),
+    };
+    match policy::put_rule(&st, &u.actor(), b.user_group, target, b.role) {
+        Ok(id) => match st.db.rule(id) {
+            Ok(Some(r)) => Json(r).into_response(),
+            _ => Json(json!({ "id": id })).into_response(),
+        },
+        Err(m) => refused(m),
+    }
+}
+
+async fn delete_rule(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match policy::delete_rule(&st, &u.actor(), id) {
+        Ok(()) => Json(json!({ "deleted": id })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+fn strategy_row_json(r: &crate::store::StrategyRow) -> Value {
+    json!({ "id": r.id, "name": r.name, "settings": policy::strategy_json(&r.body), "created": r.created, "updated": r.updated })
+}
+
+/// A strategy's settings from JSON. Each field is the `Strategy` field of
+/// the same name; left out or `null` means "not set". On an update,
+/// `permanent_password` left out keeps the stored one and `null` clears it.
+fn strategy_from(v: &Value) -> actions::Res<(tether_proto::rendezvous::Strategy, bool)> {
+    let mut s: tether_proto::rendezvous::Strategy = serde_json::from_value(v.clone()).map_err(|e| format!("Bad settings: {e}"))?;
+    s.name = None;
+    let keep_password = v.get("permanent_password").is_none();
+    if s.permanent_password.as_deref() == Some("") {
+        s.permanent_password = None;
+    }
+    Ok((s, keep_password))
+}
+
+#[derive(Deserialize)]
+struct StrategyBody {
+    name: Option<String>,
+    settings: Option<Value>,
+}
+
+async fn strategies(State(st): State<Shared>, u: ApiUser) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    match st.db.strategies() {
+        Ok(v) => Json(v.iter().map(strategy_row_json).collect::<Vec<_>>()).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn strategy(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    match policy::strategy(&st, id) {
+        Ok(r) => Json(strategy_row_json(&r)).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn create_strategy(State(st): State<Shared>, u: ApiUser, Json(b): Json<StrategyBody>) -> Response {
+    let r = strategy_from(b.settings.as_ref().unwrap_or(&json!({}))).and_then(|(s, _)| policy::create_strategy(&st, &u.actor(), b.name.as_deref().unwrap_or(""), &s));
+    match r {
+        Ok(id) => strategy(State(st), u, Path(id)).await,
+        Err(m) => refused(m),
+    }
+}
+
+async fn update_strategy(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<StrategyBody>) -> Response {
+    let r = (|| {
+        admin_only(&u).map_err(|_| "Only admins can do that".to_string())?;
+        let old = policy::strategy(&st, id)?;
+        let (s, keep) = match &b.settings {
+            Some(v) => strategy_from(v)?,
+            None => (old.body.clone(), true),
+        };
+        policy::update_strategy(&st, &u.actor(), id, b.name.as_deref().unwrap_or(&old.name), &s, keep)
+    })();
+    match r {
+        Ok(()) => strategy(State(st), u, Path(id)).await,
+        Err(m) => refused(m),
+    }
+}
+
+async fn delete_strategy(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match policy::delete_strategy(&st, &u.actor(), id) {
+        Ok(()) => Json(json!({ "deleted": id })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn default_strategy(State(st): State<Shared>, u: ApiUser) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    st.db.default_strategy().map(|v| Json(json!({ "strategy": v })).into_response()).unwrap_or_else(internal_err)
+}
+
+#[derive(Deserialize)]
+struct DefaultStrategyBody {
+    strategy: Option<i64>,
+}
+
+async fn set_default_strategy(State(st): State<Shared>, u: ApiUser, Json(b): Json<DefaultStrategyBody>) -> Response {
+    match policy::set_default_strategy(&st, &u.actor(), b.strategy) {
+        Ok(()) => Json(json!({ "strategy": b.strategy })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+fn book_json(st: &Shared, u: &User, id: i64) -> Response {
+    match policy::book(st, u, id) {
+        Ok((b, r)) => {
+            let content = match st.db.book_content(id) {
+                Ok(c) => c,
+                Err(e) => return internal_err(e),
+            };
+            let mut v = serde_json::to_value(policy::info(&b, r)).unwrap_or_default();
+            v["right"] = json!(format!("{r:?}").to_lowercase());
+            v["tags"] = json!(content.tags);
+            v["entries"] = json!(content.entries);
+            Json(v).into_response()
+        }
+        Err(m) => refused(m),
+    }
+}
+
+async fn books(State(st): State<Shared>, u: ApiUser) -> Response {
+    match policy::books(&st, &u.user) {
+        Ok(v) => Json(
+            v.iter()
+                .map(|(b, r)| {
+                    let mut x = serde_json::to_value(policy::info(b, *r)).unwrap_or_default();
+                    x["right"] = json!(format!("{r:?}").to_lowercase());
+                    x["entries"] = json!(b.entries);
+                    x
+                })
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+#[derive(Deserialize)]
+struct BookBody {
+    name: String,
+}
+
+async fn create_book(State(st): State<Shared>, u: ApiUser, Json(b): Json<BookBody>) -> Response {
+    match policy::create_book(&st, &u.actor(), &b.name) {
+        Ok(id) => book_json(&st, &u.user, id),
+        Err(m) => refused(m),
+    }
+}
+
+async fn book(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    book_json(&st, &u.user, id)
+}
+
+async fn rename_book(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<BookBody>) -> Response {
+    match policy::rename_book(&st, &u.actor(), id, &b.name) {
+        Ok(()) => book_json(&st, &u.user, id),
+        Err(m) => refused(m),
+    }
+}
+
+async fn delete_book(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match policy::delete_book(&st, &u.actor(), id) {
+        Ok(()) => Json(json!({ "deleted": id })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn put_entry(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(e): Json<tether_proto::book::BookEntry>) -> Response {
+    match policy::edit_book(&st, &u.actor(), id, &[tether_proto::book::BookOp::Upsert(e)]) {
+        Ok(_) => book_json(&st, &u.user, id),
+        Err(m) => refused(m),
+    }
+}
+
+async fn delete_entry(State(st): State<Shared>, u: ApiUser, Path((id, peer)): Path<(i64, String)>) -> Response {
+    match policy::edit_book(&st, &u.actor(), id, &[tether_proto::book::BookOp::Remove(peer)]) {
+        Ok(_) => book_json(&st, &u.user, id),
+        Err(m) => refused(m),
+    }
+}
+
+async fn book_shares(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match policy::book(&st, &u.user, id) {
+        Ok(_) => st.db.book_shares(id).map(|v| Json(v).into_response()).unwrap_or_else(internal_err),
+        Err(m) => refused(m),
+    }
+}
+
+#[derive(Deserialize)]
+struct ShareBody {
+    /// A username...
+    user: Option<String>,
+    /// ...or a user group id.
+    group: Option<i64>,
+    #[serde(default)]
+    write: bool,
+}
+
+async fn share_book(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<ShareBody>) -> Response {
+    let to = match (&b.user, b.group) {
+        (Some(name), None) => match st.db.user_by_name(name) {
+            Ok(Some(x)) => ShareTo::User(x.id),
+            Ok(None) => return err(StatusCode::NOT_FOUND, format!("No user named {name}")),
+            Err(e) => return internal_err(e),
+        },
+        (None, Some(g)) => ShareTo::Group(g),
+        _ => return err(StatusCode::BAD_REQUEST, "give user or group"),
+    };
+    match policy::share_book(&st, &u.actor(), id, to, b.write) {
+        Ok(()) => book_shares(State(st), u, Path(id)).await,
+        Err(m) => refused(m),
+    }
+}
+
+async fn unshare_book(State(st): State<Shared>, u: ApiUser, Path((id, share)): Path<(i64, i64)>) -> Response {
+    match policy::unshare_book(&st, &u.actor(), id, share) {
+        Ok(()) => Json(json!({ "deleted": share })).into_response(),
+        Err(m) => refused(m),
     }
 }

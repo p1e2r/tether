@@ -9,6 +9,7 @@
 //! * [`msg`]: session messages exchanged inside the encrypted channel.
 //! * [`transport`] (feature `net`): byte-frame transports (WebSocket, TCP).
 
+pub mod book;
 pub mod config;
 pub mod crypto;
 pub mod id;

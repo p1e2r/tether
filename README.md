@@ -84,8 +84,40 @@ Nobody can become admin just by opening the console first.
   login), change the role (admin or user), reset a password, turn off a
   user's two-step verification, disable or delete.
 - **Account**: change your password, set up two-step verification (any TOTP
-  authenticator app; 10 one-time recovery codes), API tokens, and the apps
-  logged in to your account.
+  authenticator app; 10 one-time recovery codes), your email address and
+  emailed login codes, linked sign-in methods (single sign-on accounts), API
+  tokens, and the apps logged in to your account.
+- **Settings** (admins): the public web address, single sign-on providers,
+  LDAP and email. See [Sign-in options](#sign-in-options).
+
+- **Groups** (admins): user groups and device groups. Every user is in one
+  user group and every device in one device group ("Default" to start).
+  Move people and devices on their own pages, or tick several on the Users
+  or Devices list and move them at once. A user group can let its members
+  reach each other's devices.
+- **Access** (admins): access rules ("members of Support may reach devices
+  in Servers as View only") and control roles, the sets of permissions a
+  session gets (Full control, View only, Support without files, or your
+  own).
+- **Strategies** (admins): named sets of app settings for devices: incoming
+  sessions on or off, how sessions are accepted, a permanent password, the
+  one-time password's length, logged-in controllers only, direct LAN, ask
+  every time, lock the app's settings, highest quality and frame rate,
+  what controllers may do, and letting access rules skip the password. Give
+  one to a device, a device group, a user group (for its members' devices)
+  or make it the server's default; the most specific wins, field by field.
+  Online devices get a change at once.
+- **Address books**: your own "My address book" and any books shared with
+  you. Make a book and share it with users or user groups, read-only or
+  read-write. The app shows them under Address book once it's logged in.
+
+Who may connect: the server decides before the device hears of it. Admins
+reach every device, owners their own, members of a user group each other's
+(if the group allows it), and access rules the rest. Logged-in users without
+any of these are refused on managed devices (devices with an owner or in a
+device group other than Default). Someone not logged in still gets to the
+device's password, unless its strategy needs a login. The device then allows
+only what both the control role and its own strategy allow.
 
 A user (not admin) sees only the devices they own and their audit records.
 Repeated wrong passwords lock the username for 15 minutes (5 tries) and the
@@ -94,6 +126,128 @@ IP address too (20 tries); each lockout is logged as an alarm.
 The app logs in under Settings › Account (or `tether login`). The computer is
 then managed by that user: it shows up under their devices, and the people it
 connects to see the account name in their accept prompt.
+
+## Sign-in options
+
+Besides Tether's own usernames and passwords, the console (Settings, admins)
+can let people sign in with an OpenID Connect provider, with GitHub, with an
+LDAP or Active Directory password, and can email login codes and password
+reset links. Set the server's public web address first (Settings › General,
+or `TETHER_PUBLIC_URL`): the callback URLs and emailed links use it.
+
+### OpenID Connect (Google, Microsoft Entra ID, Okta, Keycloak, Authentik)
+
+Settings › Single sign-on › Add OpenID Connect. Pick an ID (it goes in the
+URLs, for example `google`); the page shows the callback URL to register at
+the provider, for example:
+
+```
+https://remote.example.com/auth/oidc/google/callback
+```
+
+Register Tether as a web application with that redirect URI, then paste the
+provider's issuer URL, client ID and client secret into Tether. The secret
+stays on the server and is never shown again.
+
+| Provider | Where to register | Issuer URL |
+| --- | --- | --- |
+| Google | Google Cloud console › APIs & Services › Credentials › Create OAuth client ID (Web application), "Authorized redirect URIs" | `https://accounts.google.com` |
+| Microsoft Entra ID | Entra admin center › App registrations › New registration, platform "Web", Redirect URI; Certificates & secrets › New client secret | `https://login.microsoftonline.com/<tenant-id>/v2.0` |
+| Okta | Admin console › Applications › Create App Integration › OIDC, Web Application, "Sign-in redirect URIs" | `https://<your-org>.okta.com` (or your custom authorization server, e.g. `.../oauth2/default`) |
+| Keycloak | Realm › Clients › Create client (OpenID Connect, client authentication on), "Valid redirect URIs" | `https://keycloak.example.com/realms/<realm>` |
+| Authentik | Applications › Providers › Create (OAuth2/OpenID), "Redirect URIs" | `https://authentik.example.com/application/o/<app-slug>/` |
+
+Options per provider: scopes (default `openid email profile`), allowed email
+domains (needs an email the provider marks verified), make a Tether user at
+the first sign-in, link to an existing user with the same confirmed email
+(only when the provider says the email is verified; off by default), and the
+user group for new users. People who already have a Tether account can link a
+provider under My account › Sign-in methods.
+
+Entra ID doesn't mark emails as verified: leave email linking and domain
+restrictions off and use Entra's "Assignment required" to choose who may
+sign in.
+
+### GitHub
+
+Settings › Single sign-on › Add GitHub. In GitHub: Settings › Developer
+settings › OAuth Apps › New OAuth App, with the callback URL Tether shows,
+for example `https://remote.example.com/auth/github/github/callback`. Paste
+the client ID and a client secret. Optionally list organizations: only their
+members get in (Tether then asks for `read:org`). People are recognized by
+their numeric GitHub ID. For GitHub Enterprise Server, set the GitHub
+address (`https://github.example.com`) and the API address
+(`https://github.example.com/api/v3`).
+
+### LDAP and Active Directory
+
+Settings › LDAP. Users then log in with their directory username and
+password in the normal login form, the app and the CLI; Tether's two-step
+verification still applies. Tether searches for the user as a service (bind)
+account and then checks the password by binding as the user. Use `ldaps://`
+or StartTLS so passwords aren't sent in the clear; paste your CA certificate
+if the directory's isn't publicly trusted. "Test connection" checks the
+settings without a password.
+
+OpenLDAP example:
+
+```
+Server address  ldaps://ldap.example.com:636
+Bind DN         cn=tether,ou=services,dc=example,dc=com
+Search base     ou=people,dc=example,dc=com
+Filter          (&(objectClass=inetOrgPerson)(uid={username}))
+Name / email    cn / mail
+Group base      ou=groups,dc=example,dc=com
+Admins group    cn=tether-admins,ou=groups,dc=example,dc=com
+Group mapping   cn=support,ou=groups,dc=example,dc=com = Support
+```
+
+Active Directory example:
+
+```
+Server address  ldaps://dc1.corp.example.com:636
+Bind DN         CN=svc-tether,OU=Service Accounts,DC=corp,DC=example,DC=com
+Search base     DC=corp,DC=example,DC=com
+Filter          (&(objectClass=user)(sAMAccountName={username}))
+Name / email    displayName / mail
+Group base      (empty: use the user's memberOf)
+Admins group    CN=Tether Admins,OU=Groups,DC=corp,DC=example,DC=com
+```
+
+`{username}` is escaped (RFC 4515). The admins group decides the role at
+every login; mapping lines put people in a Tether user group. Nested AD
+groups aren't followed. A local Tether user with the same name keeps their
+Tether password; an admin can switch them to LDAP on their user page.
+
+### Email (SMTP)
+
+Settings › Email: server, port, security (STARTTLS on 587, TLS on 465, or
+none for a local relay), username and password, and the From address. "Send
+a test email" checks them. With email working:
+
+- Users set an email address under My account and confirm it with a code.
+- Users can turn on a 6-digit code emailed after their password (10 minutes,
+  single use), or the admin requires it for everyone. An authenticator app,
+  when set up, is used instead. Keep one for the admins: if email stops
+  working while codes are required, people without an authenticator can't
+  log in with a password.
+- "Forgot password?" on the login page emails a single-use link (30 minutes)
+  to the user's confirmed address. It isn't offered to LDAP or single
+  sign-on users.
+
+### The app and the command line
+
+When the server has providers, the app's login dialog (Settings › Account ›
+Log in) shows a "Sign in with ..." button for each. The app opens the
+browser on a one-time page for this computer and shows a code; check that the
+page shows the same code, then sign in with the provider. The app is logged
+in once the browser is done (the link works for 5 minutes). On the command
+line:
+
+```sh
+tether login --sso              # list the providers
+tether login --sso google       # opens the browser; --no-browser just prints the link
+```
 
 ## API
 
@@ -119,7 +273,22 @@ devices and records).
 | `GET /api/sessions` | sessions running now |
 | `POST /api/sessions/{session}/kill` | disconnect one |
 | `GET /api/audit` | audit records, newest first; query `category` (`conn`, `file`, `tunnel`, `alarm`, `console`), `q`, `device`, `since`, `until` (Unix seconds), `limit`, `offset` |
-| `POST /api/login` | `{"username", "password", "code"}` gives a device-login token (`tthd_`), the kind the app keeps after `tether login`; answers 401 with `"need_code": true` when the two-step code is missing |
+| `GET /api/devices/{id}/strategy` | the settings the device gets (all its strategies merged; the password only as `permanent_password_set`) |
+| `POST /api/users/{id}` | `{"group": id}` moves a user to a user group (admins) |
+| `GET/POST /api/user-groups`, `GET/POST/DELETE /api/user-groups/{id}` | user groups; `name`, `note`, `same_group` (members reach each other's devices), `member_role`, `strategy` (admins) |
+| `POST /api/user-groups/{id}/members` | `{"users": [id or name, ...]}` moves them in |
+| `GET/POST /api/device-groups`, `GET/POST/DELETE /api/device-groups/{id}` | device groups; `name`, `note`, `strategy` (admins) |
+| `POST /api/device-groups/{id}/members` | `{"devices": ["123456789", ...]}` |
+| `POST /api/devices/{id}` | also takes `group` and `strategy` (`null` for none; admins) |
+| `GET/POST /api/roles`, `GET/POST/DELETE /api/roles/{id}` | control roles; `name`, `perms` (`{"view": true, "input": false, ...}`: view, input, clipboard, file_transfer, tunnel, chat, audio, actions, recording) |
+| `GET/POST /api/rules`, `DELETE /api/rules/{id}` | access rules; `user_group`, then `device_group` or `target_user_group`, and `role` |
+| `GET/POST /api/strategies`, `GET/POST/DELETE /api/strategies/{id}` | strategies; `name`, `settings` (`allow_incoming`, `accept_mode` password/approve/both, `perms`, `permanent_password`, `otp_length` 0 or 4-16, `require_login`, `allow_direct`, `always_notify`, `lock_settings`, `max_quality`, `max_fps`, `preauthorized`, `record_incoming`). Posting settings replaces them all; leave `permanent_password` out to keep it, `null` to clear it. It is never returned. |
+| `GET/POST /api/strategies/default` | `{"strategy": id or null}`, the server's default |
+| `GET/POST /api/books`, `GET/POST/DELETE /api/books/{id}` | address books you can see; `{"name"}` makes or renames one |
+| `GET/POST /api/books/{id}/entries`, `DELETE /api/books/{id}/entries/{peer}` | entries: `id`, `alias`, `tags`, `note` (needs write access) |
+| `GET/POST /api/books/{id}/shares`, `DELETE /api/books/{id}/shares/{share}` | `{"user": name}` or `{"group": id}`, and `"write": true/false` (owner or admin) |
+| `POST /api/login` | `{"username", "password", "code"}` gives a device-login token (`tthd_`), the kind the app keeps after `tether login`; answers 401 with `"need_code": true` and `"method": "totp"` or `"email"` (with `"to"`, the masked address the code went to) when a code is missing, 503 if the email couldn't be sent. LDAP users log in here too |
+| `GET /api/auth/providers` | the sign-in providers (`id`, `kind`, `name`, `label`, `start` URL) and whether password reset by email is offered (no token needed) |
 
 Errors come back as `{"error": "..."}` with a 4xx status.
 
@@ -155,7 +324,8 @@ Open the app, then Settings › Network, and enter your server, for example
   View only.
 - For unattended access, set a permanent password in Settings.
 - Settings › Account logs this computer in to your account on the server
-  (username, password and the two-step code if it's on). The account name is
+  (username, password and the two-step code if it's on, or a "Sign in with
+  ..." button for the server's single sign-on providers). The account name is
   shown at the bottom left of Home. Change ID (in the ⋮ menu next to the ID,
   or Settings › Account) picks an easier ID: 6 to 16 letters, digits, - or _.
 
@@ -169,11 +339,21 @@ tether set-password <pw>       permanent password ("" clears it)
 tether connect <id> --password <pw> [--snapshot out.png] [--move x,y] [--type text] [--view-only]
 tether connect <id> --password <pw> --forward 8080:localhost:80   port forwarding (repeat --forward for more)
 tether book [add <id|IP> [--name n] [--tag t] | remove <id> | tag <id> <t,t>]
-tether login <user> [--code 123456]   log in to an account (password from TETHER_PASSWORD or a prompt)
+tether login <user> [--code 123456]   log in to an account (password from TETHER_PASSWORD or a prompt;
+                               asks for an emailed code when the server sends one)
+tether login --sso [<provider>] [--no-browser]   log in through the browser with single sign-on
 tether logout                  log out (the server revokes this computer's login)
 tether whoami                  server, this computer's ID and the account
 tether change-id <new id>      pick a new ID
+tether books [<book> [add <id> [--name n] [--tag t] | remove <id>]]   the server's address books
 ```
+
+When the server's admin manages this computer with a strategy, Settings shows
+a "Managed by your organization" card with what is set, and those controls
+(or, with locked settings, all of them) can't be changed here. Once logged
+in, the address book has a picker: this computer's own book, "My address
+book" on the server and any books shared with you. The first login copies
+this computer's address book into "My address book" once.
 
 Run `login`, `logout` and `change-id` while the app isn't open, or use
 Settings in the app: the command connects as this computer for a moment.

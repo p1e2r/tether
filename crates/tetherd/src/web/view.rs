@@ -11,6 +11,11 @@ pub enum Nav {
     Sessions,
     Audit,
     Users,
+    Groups,
+    Access,
+    Strategies,
+    Books,
+    Settings,
     Account,
 }
 
@@ -24,6 +29,7 @@ const ICONS: &[(&str, &str)] = &[
     ("block", include_str!("../../assets/icons/block.svg")),
     ("check", include_str!("../../assets/icons/check.svg")),
     ("close", include_str!("../../assets/icons/close.svg")),
+    ("contacts", include_str!("../../assets/icons/contacts.svg")),
     ("copy", include_str!("../../assets/icons/copy.svg")),
     ("delete", include_str!("../../assets/icons/delete.svg")),
     ("desktop", include_str!("../../assets/icons/desktop.svg")),
@@ -31,22 +37,31 @@ const ICONS: &[(&str, &str)] = &[
     ("download", include_str!("../../assets/icons/download.svg")),
     ("edit", include_str!("../../assets/icons/edit.svg")),
     ("folder", include_str!("../../assets/icons/folder.svg")),
+    ("group", include_str!("../../assets/icons/group.svg")),
     ("history", include_str!("../../assets/icons/history.svg")),
     ("id", include_str!("../../assets/icons/id.svg")),
     ("info", include_str!("../../assets/icons/info.svg")),
     ("key", include_str!("../../assets/icons/key.svg")),
+    ("link", include_str!("../../assets/icons/link.svg")),
     ("link_off", include_str!("../../assets/icons/link_off.svg")),
     ("lock", include_str!("../../assets/icons/lock.svg")),
+    ("login", include_str!("../../assets/icons/login.svg")),
     ("logo", include_str!("../../assets/icons/logo.svg")),
     ("logout", include_str!("../../assets/icons/logout.svg")),
+    ("mail", include_str!("../../assets/icons/mail.svg")),
     ("person", include_str!("../../assets/icons/person.svg")),
+    ("policy", include_str!("../../assets/icons/policy.svg")),
     ("search", include_str!("../../assets/icons/search.svg")),
     ("sessions", include_str!("../../assets/icons/sessions.svg")),
+    ("settings", include_str!("../../assets/icons/settings.svg")),
+    ("share", include_str!("../../assets/icons/share.svg")),
     ("shield", include_str!("../../assets/icons/shield.svg")),
     ("swap", include_str!("../../assets/icons/swap.svg")),
+    ("tune", include_str!("../../assets/icons/tune.svg")),
     ("tunnel", include_str!("../../assets/icons/tunnel.svg")),
     ("users", include_str!("../../assets/icons/users.svg")),
     ("warning", include_str!("../../assets/icons/warning.svg")),
+    ("workspaces", include_str!("../../assets/icons/workspaces.svg")),
 ];
 
 pub fn icon(name: &str) -> Markup {
@@ -86,9 +101,14 @@ pub fn banner(f: &Flash) -> Markup {
 }
 
 pub fn head(title: &str) -> Markup {
+    head_extra(title, html! {})
+}
+
+pub fn head_extra(title: &str, extra: Markup) -> Markup {
     html! {
         head {
             meta charset="utf-8";
+            (extra)
             meta name="viewport" content="width=device-width, initial-scale=1";
             meta name="color-scheme" content="light dark";
             title { (title) " · Tether" }
@@ -132,7 +152,14 @@ pub fn frame(f: Frame, body: Markup) -> Markup {
                             (dest(Nav::Devices, "/devices", "devices", "Devices"))
                             (dest(Nav::Sessions, "/sessions", "sessions", "Sessions"))
                             (dest(Nav::Audit, "/audit", "audit", "Audit log"))
-                            @if f.admin { (dest(Nav::Users, "/users", "users", "Users")) }
+                            @if f.admin {
+                                (dest(Nav::Users, "/users", "users", "Users"))
+                                (dest(Nav::Groups, "/groups", "workspaces", "Groups"))
+                                (dest(Nav::Access, "/access", "policy", "Access"))
+                                (dest(Nav::Strategies, "/strategies", "tune", "Strategies"))
+                            }
+                            (dest(Nav::Books, "/books", "contacts", "Address books"))
+                            @if f.admin { (dest(Nav::Settings, "/settings", "settings", "Settings")) }
                             (dest(Nav::Account, "/account", "account", "Account"))
                         }
                         div.spacer {}
@@ -156,6 +183,19 @@ pub fn frame(f: Frame, body: Markup) -> Markup {
                     }
                 }
             }
+        }
+    }
+}
+
+/// A page without the rail that moves on to `to` by itself (a sign-in
+/// that came back from a provider: a same-site navigation, so the
+/// SameSite=Strict session cookie goes along).
+pub fn moving_on(title: &str, to: &str, body: Markup) -> Markup {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            (head_extra(title, html! { meta http-equiv="refresh" content=(format!("0;url={to}")); }))
+            body { div.center { (body) } }
         }
     }
 }

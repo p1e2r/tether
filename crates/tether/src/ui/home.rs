@@ -10,6 +10,7 @@ use super::{
     },
 };
 use crate::{
+    books::Which,
     config::{Accept, Peer, Quality, ThemePref},
     core::{CoreRef, Link},
 };
@@ -23,7 +24,10 @@ use gpui_kit_material::{
     tokens::elevation,
 };
 use std::time::{Duration, Instant};
-use tether_proto::msg::SessionKind;
+use tether_proto::{
+    book::{Book, BookEntry, BookOp},
+    msg::SessionKind,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -87,6 +91,8 @@ enum Dialog {
     Unbook(String),
     /// Log in to an account on the server.
     Login,
+    /// Signing in with a provider in the browser; the app waits.
+    SsoWait,
     /// Pick a new ID for this computer.
     ChangeId,
 }
@@ -129,6 +135,17 @@ pub struct MainWindow {
     dialog_error: Option<String>,
     /// The server asked for a two-step verification code.
     need_code: bool,
+    /// ...sent by email to this (masked) address.
+    email_to: Option<String>,
+    /// The server's "Sign in with ..." buttons.
+    sso_buttons: Vec<tether_proto::rendezvous::SsoButton>,
+    /// The browser sign-in the app waits for, and how to stop waiting.
+    sso: Option<tether_proto::rendezvous::SsoBegin>,
+    sso_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The address book the Address book tab shows.
+    book: Which,
+    /// The person picked it (else "My address book" once logged in).
+    book_chosen: bool,
 }
 
 impl HasMenu for MainWindow {
@@ -199,6 +216,12 @@ impl MainWindow {
             busy: false,
             dialog_error: None,
             need_code: false,
+            email_to: None,
+            sso_buttons: Vec::new(),
+            sso: None,
+            sso_cancel: Default::default(),
+            book: Which::Local,
+            book_chosen: false,
         }
     }
 
@@ -209,8 +232,95 @@ impl MainWindow {
         self.login_code.update(cx, |f, cx| f.set("", cx));
         self.dialog_error = None;
         self.need_code = false;
+        self.email_to = None;
         self.busy = false;
         window.focus(&self.login_user.read(cx).focus.clone(), cx);
+        self.dialog = Some(Dialog::Login);
+        // The server's single sign-on buttons, when it has any.
+        let core = self.core.clone();
+        let job = self.core.rt.spawn(async move { core.sso_providers().await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(list)) = job.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.sso_buttons = list;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// "Sign in with ...": the server starts a browser sign-in for this
+    /// device; open it and wait.
+    fn start_sso(&mut self, provider: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.dialog_error = None;
+        let core = self.core.clone();
+        let job = self.core.rt.spawn(async move { core.sso_start(&provider).await });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match r {
+                    Ok(Ok(begin)) => {
+                        if let Err(e) = crate::sso::open_browser(&begin.url) {
+                            this.toast(format!("{e:#}; open the link yourself"), cx);
+                        }
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        this.sso_cancel = cancel.clone();
+                        this.sso = Some(begin.clone());
+                        this.dialog = Some(Dialog::SsoWait);
+                        let core = this.core.clone();
+                        let job = this.core.rt.spawn(async move { core.sso_wait(&begin, move || cancel.load(std::sync::atomic::Ordering::Relaxed)).await });
+                        cx.spawn(async move |this, cx| {
+                            let r = job.await;
+                            let _ = this.update(cx, |this, cx| {
+                                if !matches!(this.dialog, Some(Dialog::SsoWait)) {
+                                    return;
+                                }
+                                use tether_proto::rendezvous::LoginResult;
+                                this.sso = None;
+                                match r {
+                                    Ok(Ok(LoginResult::Ok { account, .. })) => {
+                                        this.dialog = None;
+                                        this.toast(format!("Logged in as {account}"), cx);
+                                    }
+                                    Ok(Ok(LoginResult::Failed(e))) => {
+                                        this.dialog = Some(Dialog::Login);
+                                        this.dialog_error = Some(e);
+                                    }
+                                    Ok(Ok(_)) => {
+                                        this.dialog = Some(Dialog::Login);
+                                        this.dialog_error = Some("unexpected answer from the server".into());
+                                    }
+                                    Ok(Err(e)) => {
+                                        this.dialog = Some(Dialog::Login);
+                                        this.dialog_error = Some(format!("{e:#}"));
+                                    }
+                                    Err(_) => this.dialog = Some(Dialog::Login),
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                    Ok(Err(e)) => this.dialog_error = Some(format!("{e:#}")),
+                    Err(_) => this.dialog_error = Some("something went wrong".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_sso(&mut self, cx: &mut Context<Self>) {
+        self.sso_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.sso = None;
         self.dialog = Some(Dialog::Login);
         cx.notify();
     }
@@ -245,7 +355,13 @@ impl MainWindow {
                     }
                     Ok(Ok(LoginResult::NeedCode)) => {
                         this.need_code = true;
-                        this.dialog_error = Some("Enter the code from your authenticator app".into());
+                        this.email_to = None;
+                        this.dialog_error = None;
+                    }
+                    Ok(Ok(LoginResult::NeedEmailCode { to })) => {
+                        this.need_code = true;
+                        this.dialog_error = None;
+                        this.email_to = Some(to);
                     }
                     Ok(Ok(LoginResult::Failed(e))) => this.dialog_error = Some(e),
                     Ok(Err(e)) => this.dialog_error = Some(format!("{e:#}")),
@@ -318,7 +434,105 @@ impl MainWindow {
 
     fn poll(&mut self, cx: &mut Context<Self>) {
         self.sync_cm(cx);
+        let (notice, personal) = {
+            let mut st = self.core.state.lock().unwrap();
+            (st.books.notice.take(), st.books.personal().map(|b| b.id))
+        };
+        if !self.book_chosen {
+            self.book = personal.map_or(Which::Local, Which::Server);
+        }
+        if let Some(n) = notice {
+            self.toast(n, cx);
+        }
         cx.notify();
+    }
+
+    // --- address books ---------------------------------------------------------
+
+    /// The address book the Address book tab shows, its contents and whether
+    /// it can be changed here. Falls back to this computer's own book when a
+    /// server book is gone (logged out, unshared).
+    fn shown_book(&self) -> (Which, Book, bool) {
+        if let Some((b, w)) = self.core.book(self.book).filter(|_| self.book != Which::Local) {
+            return (self.book, b, w);
+        }
+        let (b, w) = self.core.book(Which::Local).unwrap_or_default();
+        (Which::Local, b, w)
+    }
+
+    fn book_name(&self, w: Which) -> String {
+        match w {
+            Which::Local => "On this computer".into(),
+            Which::Server(id) => self.core.state.lock().unwrap().books.info(id).map(|b| b.name.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// Change the shown book; says why not in a toast.
+    fn edit_book(&mut self, ops: Vec<BookOp>, cx: &mut Context<Self>) -> bool {
+        let (w, _, writable) = self.shown_book();
+        if !writable {
+            self.toast("This address book is read-only for you", cx);
+            return false;
+        }
+        match self.core.book_apply(w, ops) {
+            Ok(()) => true,
+            Err(e) => {
+                self.toast(e, cx);
+                false
+            }
+        }
+    }
+
+    /// The tags in the order that gives them their colors in the list shown.
+    fn tag_order(&self) -> Vec<String> {
+        if self.peer_tab == PeerTab::AddressBook { self.shown_book().1.tags } else { self.core.cfg().tags }
+    }
+
+    /// A computer's name as the list shown has it.
+    fn alias_of(&self, id: &str) -> String {
+        if self.peer_tab == PeerTab::AddressBook {
+            if let Some(e) = self.shown_book().1.entry(id).filter(|e| !e.alias.is_empty()) {
+                return e.alias.clone();
+            }
+        }
+        self.core.cfg().peers.get(id).map(|p| p.alias.clone()).unwrap_or_default()
+    }
+
+    /// The menu that picks the address book (when logged in to an account).
+    fn book_menu(&mut self, at: gpui::Point<gpui::Pixels>) {
+        let (cur, _, _) = self.shown_book();
+        let (list, me) = {
+            let st = self.core.state.lock().unwrap();
+            (st.books.list.clone(), st.account.clone().unwrap_or_default())
+        };
+        let mut items = vec![MenuItem::new("On this computer", |this: &mut Self, _, _| {
+            this.book = Which::Local;
+            this.book_chosen = true;
+            this.tag_filter.clear();
+        })
+        .checked(cur == Which::Local)];
+        for (n, b) in list.into_iter().enumerate() {
+            let w = Which::Server(b.id);
+            let label = match (b.personal || b.owner == me, b.writable) {
+                (true, _) => b.name.clone(),
+                (false, true) => format!("{} (shared by {})", b.name, b.owner),
+                (false, false) => format!("{} (shared by {}, read-only)", b.name, b.owner),
+            };
+            items.push(
+                MenuItem::new(label, move |this: &mut Self, _, _| {
+                    this.book = w;
+                    this.book_chosen = true;
+                    this.tag_filter.clear();
+                })
+                .checked(cur == w),
+            );
+            if n == 0 {
+                // A line between this computer's book and the server's.
+                let i = items.pop().unwrap();
+                items.push(i.divider());
+            }
+        }
+        self.menu = Some(Menu { at, items });
     }
 
     /// Show the connection window while someone is connected or asking.
@@ -412,7 +626,15 @@ impl MainWindow {
     fn finish_rename(&mut self, cx: &mut Context<Self>) {
         let Some(Dialog::Rename(id)) = self.dialog.take() else { return };
         let name = self.rename.update(cx, |f, cx| f.take(cx)).trim().to_string();
-        self.core.update_cfg(|c| c.peers.entry(id).or_default().alias = name);
+        let (w, book, _) = self.shown_book();
+        match book.entry(&id).cloned() {
+            // A server book keeps its own names.
+            Some(mut e) if self.peer_tab == PeerTab::AddressBook && w != Which::Local => {
+                e.alias = name;
+                self.edit_book(vec![BookOp::Upsert(e)], cx);
+            }
+            _ => self.core.update_cfg(|c| c.peers.entry(id).or_default().alias = name),
+        }
         cx.notify();
     }
 
@@ -443,15 +665,28 @@ impl MainWindow {
         };
         let alias = self.book_alias.update(cx, |f, cx| f.take(cx)).trim().to_string();
         let tags = std::mem::take(&mut self.pick_tags);
-        self.core.update_cfg(|c| c.book_add(&id, (!alias.is_empty()).then_some(alias.as_str()), &tags));
+        let (w, book, _) = self.shown_book();
+        let mut e = book.entry(&id).cloned().unwrap_or(BookEntry { id: id.clone(), ..Default::default() });
+        if !alias.is_empty() {
+            e.alias = alias;
+        }
+        for t in tags {
+            if !e.tags.contains(&t) {
+                e.tags.push(t);
+            }
+        }
+        if !self.edit_book(vec![BookOp::Upsert(e)], cx) {
+            return;
+        }
         self.book_id.update(cx, |f, cx| f.set("", cx));
         self.dialog = None;
         self.peer_tab = PeerTab::AddressBook;
-        self.toast(format!("Added {} to the address book", tether_proto::id::pretty(&id)), cx);
+        let to = if w == Which::Local { "the address book".to_string() } else { format!("\"{}\"", self.book_name(w)) };
+        self.toast(format!("Added {} to {to}", tether_proto::id::pretty(&id)), cx);
     }
 
     fn open_tags(&mut self, id: String, cx: &mut Context<Self>) {
-        self.pick_tags = self.core.cfg().peers.get(&id).map(|p| p.tags.clone()).unwrap_or_default();
+        self.pick_tags = self.shown_book().1.entry(&id).map(|e| e.tags.clone()).unwrap_or_default();
         self.tag_name.update(cx, |f, cx| f.set("", cx));
         self.dialog = Some(Dialog::EditTags(id));
         cx.notify();
@@ -464,15 +699,13 @@ impl MainWindow {
         match self.dialog.take() {
             Some(Dialog::NewTag) => {
                 if !name.is_empty() {
-                    self.core.update_cfg(|c| {
-                        if !c.tags.contains(&name) {
-                            c.tags.push(name.clone());
-                        }
-                    });
+                    self.edit_book(vec![BookOp::AddTag(name)], cx);
                 }
             }
             Some(Dialog::RenameTag(old)) => {
-                self.core.update_cfg(|c| c.tag_rename(&old, &name));
+                if !self.edit_book(vec![BookOp::RenameTag { from: old.clone(), to: name.clone() }], cx) {
+                    return;
+                }
                 for t in &mut self.tag_filter {
                     if *t == old {
                         *t = name.clone();
@@ -480,12 +713,7 @@ impl MainWindow {
                 }
             }
             Some(d @ (Dialog::EditTags(_) | Dialog::AddToBook)) => {
-                if !name.is_empty() {
-                    self.core.update_cfg(|c| {
-                        if !c.tags.contains(&name) {
-                            c.tags.push(name.clone());
-                        }
-                    });
+                if !name.is_empty() && self.edit_book(vec![BookOp::AddTag(name.clone())], cx) {
                     if !self.pick_tags.contains(&name) {
                         self.pick_tags.push(name);
                     }
@@ -501,11 +729,11 @@ impl MainWindow {
     fn save_tags(&mut self, cx: &mut Context<Self>) {
         let Some(Dialog::EditTags(id)) = self.dialog.take() else { return };
         let tags = std::mem::take(&mut self.pick_tags);
-        self.core.update_cfg(|c| {
-            let order = c.tags.clone();
-            let p = c.peers.entry(id).or_default();
-            p.tags = order.into_iter().filter(|t| tags.contains(t)).collect();
-        });
+        let (_, book, _) = self.shown_book();
+        if let Some(mut e) = book.entry(&id).cloned() {
+            e.tags = book.tags.iter().filter(|t| tags.contains(t)).cloned().collect();
+            self.edit_book(vec![BookOp::Upsert(e)], cx);
+        }
         cx.notify();
     }
 
@@ -649,7 +877,7 @@ impl MainWindow {
                                     .text_size(px(font::TITLE_MEDIUM))
                                     .text_color(c(t.text))
                                     .cursor_pointer()
-                                    .child(if cfg.accept == Accept::Click { "-".to_string() } else { otp })
+                                    .child(if cfg.accept_mode() == Accept::Click || otp.is_empty() { "-".to_string() } else { otp })
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(otp_copy.clone()));
                                         this.toast("Password copied", cx);
@@ -698,7 +926,25 @@ impl MainWindow {
                         .text_size(px(12.))
                         .text_color(c(t.muted))
                         .child(icon("lock", 12., t.muted))
-                        .child(div().flex_1().min_w_0().child("A permanent password is set")),
+                        .child(div().flex_1().min_w_0().child(if cfg.permanent_managed {
+                            "Your organization set a permanent password"
+                        } else {
+                            "A permanent password is set"
+                        })),
+                )
+            })
+            .when(!cfg.incoming_allowed(), |d| {
+                d.child(
+                    div()
+                        .mx(px(20.))
+                        .mt_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(12.))
+                        .text_color(c(t.err))
+                        .child(icon("shield-check", 12., t.err))
+                        .child(div().flex_1().min_w_0().child("Incoming sessions are turned off by your organization")),
                 )
             })
             .child(div().flex_1())
@@ -850,10 +1096,20 @@ impl MainWindow {
             PeerTab::Recent => cfg.recent.iter().map(|id| (id.clone(), cfg.peers.get(id).cloned().unwrap_or_default())).collect(),
             PeerTab::Favorites => cfg.peers.iter().filter(|(_, p)| p.favorite).map(|(i, p)| (i.clone(), p.clone())).collect(),
             PeerTab::Discovered => self.discovered.clone(),
-            PeerTab::AddressBook => cfg
-                .book
-                .iter()
-                .map(|id| (id.clone(), cfg.peers.get(id).cloned().unwrap_or_default()))
+            PeerTab::AddressBook => self
+                .shown_book()
+                .1
+                .entries
+                .into_iter()
+                .map(|e| {
+                    // What this computer knows of it (name, OS), with the book's name and tags.
+                    let mut p = cfg.peers.get(&e.id).cloned().unwrap_or_default();
+                    if !e.alias.is_empty() {
+                        p.alias = e.alias;
+                    }
+                    p.tags = e.tags;
+                    (e.id, p)
+                })
                 .filter(|(_, p)| self.tag_filter.is_empty() || p.tags.iter().any(|t| self.tag_filter.contains(t)))
                 .collect(),
         };
@@ -887,7 +1143,7 @@ impl MainWindow {
                     move |_, _, cx| super::open_session(cx, id.clone(), String::new(), SessionKind::Tunnel)
                 }),
                 MenuItem::new("Rename", move |this: &mut Self, window, cx| {
-                    let alias = this.core.cfg().peers.get(&d).map(|p| p.alias.clone()).unwrap_or_default();
+                    let alias = this.alias_of(&d);
                     this.rename.update(cx, |f, cx| {
                         f.set(alias, cx);
                         f.select_all(cx);
@@ -905,15 +1161,26 @@ impl MainWindow {
                 MenuItem::new("Remove", move |this: &mut Self, _, _| this.dialog = Some(Dialog::Remove(f.clone()))).danger(),
             ],
         });
+        let (w, book, writable) = self.shown_book();
+        let book_label = if w == Which::Local { "Add to address book".to_string() } else { format!("Add to \"{}\"", self.book_name(w)) };
         let items = &mut self.menu.as_mut().unwrap().items;
         let (g, h) = (id.clone(), id.clone());
         if self.peer_tab == PeerTab::AddressBook {
             // Address book: tags, and Remove takes it out of the book only.
-            items.insert(5, MenuItem::new("Edit tags", move |this: &mut Self, _, cx| this.open_tags(g.clone(), cx)));
+            // A book shared read-only can't be changed here.
             items.pop();
-            items.push(MenuItem::new("Remove from address book", move |this: &mut Self, _, _| this.dialog = Some(Dialog::Unbook(h.clone()))).danger());
-        } else if !cfg.book.contains(&id) {
-            items.insert(5, MenuItem::new("Add to address book", move |this: &mut Self, window, cx| this.open_add(Some(g.clone()), window, cx)));
+            if writable {
+                items.insert(5, MenuItem::new("Edit tags", move |this: &mut Self, _, cx| this.open_tags(g.clone(), cx)));
+                items.push(MenuItem::new("Remove from address book", move |this: &mut Self, _, _| this.dialog = Some(Dialog::Unbook(h.clone()))).danger());
+            } else {
+                // "Rename" names it in the book, which is read-only.
+                // (A divider goes above its item.)
+                items.remove(4);
+                let fav = items.remove(4);
+                items.insert(4, fav.divider());
+            }
+        } else if writable && book.entry(&id).is_none() {
+            items.insert(5, MenuItem::new(book_label, move |this: &mut Self, window, cx| this.open_add(Some(g.clone()), window, cx)));
         }
         if !known.macs.is_empty() {
             let name = Self::peer_label(&id, &known);
@@ -952,11 +1219,57 @@ impl MainWindow {
             );
         }
         let title = PEER_TABS.iter().find(|p| p.0 == self.peer_tab).map(|p| p.2).unwrap_or("");
+        let in_book = self.peer_tab == PeerTab::AddressBook;
+        let (shown, _, writable) = self.shown_book();
+        // Logged in: the title picks the book (this computer's or the server's).
+        let has_books = !self.core.state.lock().unwrap().books.list.is_empty();
+        let title_el = if in_book && has_books {
+            div()
+                .id("book-pick")
+                .ml_2()
+                .h(px(32.))
+                .pl(px(8.))
+                .pr(px(4.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(shape::SMALL))
+                .cursor_pointer()
+                .hover(move |d| d.bg(t.hover))
+                .child(div().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child(self.book_name(shown)))
+                .child(icon("chevron-down", 18., t.muted))
+                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                    this.book_menu(ev.position());
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            div().ml_3().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child(title).into_any_element()
+        };
+        let read_only = in_book && !writable;
         let actions = div()
             .flex()
             .items_center()
             .gap_1()
-            .when(self.peer_tab == PeerTab::AddressBook, |d| {
+            .when(read_only, |d| {
+                d.child(
+                    div()
+                        .h(px(24.))
+                        .px_2()
+                        .mr_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded(px(shape::SMALL))
+                        .border_1()
+                        .border_color(c(t.border))
+                        .text_size(px(font::LABEL_MEDIUM))
+                        .text_color(c(t.muted))
+                        .child(icon("lock", 12., t.muted))
+                        .child("Read-only"),
+                )
+            })
+            .when(in_book && writable, |d| {
                 d.child(icon_button(t, "book-add", "plus", 16.).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_add(None, window, cx))))
             })
             .child(icon_button(t, "peers-refresh", "rotate-cw", 16.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1004,7 +1317,8 @@ impl MainWindow {
                 PeerTab::Discovered if self.scanning => "Looking for computers on this network…",
                 PeerTab::Discovered => "No tether computers answered on this network.",
                 PeerTab::AddressBook if !self.tag_filter.is_empty() => "No computers have these tags.",
-                PeerTab::AddressBook => "Your address book is empty. Add a computer with the + button.",
+                PeerTab::AddressBook if read_only => "Nothing in this shared address book yet.",
+                PeerTab::AddressBook => "This address book is empty. Add a computer with the + button.",
             };
             body = body.child(
                 div()
@@ -1041,7 +1355,7 @@ impl MainWindow {
                     .items_center()
                     .pr(px(12.))
                     .child(tabs)
-                    .child(div().ml_3().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child(title))
+                    .child(title_el)
                     .child(div().flex_1())
                     .when(self.searching, |d| d.child(div().w(px(200.)).mr_1().child(self.search.clone())))
                     .child(actions),
@@ -1055,7 +1369,8 @@ impl MainWindow {
 
     /// The address book's tag list: click to filter, menu to rename or delete.
     fn tag_pane(&mut self, t: Theme, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let all_tags = self.core.cfg().tags;
+        let (_, book, writable) = self.shown_book();
+        let all_tags = book.tags;
         let mut wrap = div().flex().flex_wrap().gap(px(6.));
         for (n, tag) in all_tags.clone().into_iter().enumerate() {
             let on = self.tag_filter.contains(&tag);
@@ -1075,8 +1390,10 @@ impl MainWindow {
                     .on_mouse_down(
                         gpui::MouseButton::Right,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                            this.tag_menu(b.clone(), ev.position);
-                            cx.notify();
+                            if writable {
+                                this.tag_menu(b.clone(), ev.position);
+                                cx.notify();
+                            }
                         }),
                     ),
             );
@@ -1102,21 +1419,26 @@ impl MainWindow {
                     .flex()
                     .items_center()
                     .child(div().flex_1().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child("Tags"))
-                    .child(icon_button(t, "tags-menu", "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                        let mut items = vec![MenuItem::new("Add tag", |this: &mut Self, window, cx| {
-                            this.tag_name.update(cx, |f, cx| f.set("", cx));
-                            window.focus(&this.tag_name.read(cx).focus.clone(), cx);
-                            this.dialog = Some(Dialog::NewTag);
-                        })];
+                    .when(writable || any, |d| d.child(icon_button(t, "tags-menu", "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        let mut items = Vec::new();
+                        if writable {
+                            items.push(MenuItem::new("Add tag", |this: &mut Self, window, cx| {
+                                this.tag_name.update(cx, |f, cx| f.set("", cx));
+                                window.focus(&this.tag_name.read(cx).focus.clone(), cx);
+                                this.dialog = Some(Dialog::NewTag);
+                            }));
+                        }
                         if any {
                             items.push(MenuItem::new("Unselect all tags", |this: &mut Self, _, _| this.tag_filter.clear()));
                         }
-                        this.menu = Some(Menu { at: ev.position(), items });
+                        if !items.is_empty() {
+                            this.menu = Some(Menu { at: ev.position(), items });
+                        }
                         cx.notify();
-                    }))),
+                    })))),
             )
             .child(wrap)
-            .when(self.core.cfg().tags.is_empty(), |d| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child("No tags yet")))
+            .when(all_tags.is_empty(), |d| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child("No tags yet")))
     }
 
     fn peer_label(id: &str, p: &Peer) -> String {
@@ -1138,7 +1460,7 @@ impl MainWindow {
             _ => String::new(),
         };
         let top = peer_color(&id, &p.os).opacity(0.5);
-        let all_tags = self.core.cfg().tags;
+        let all_tags = self.tag_order();
         let (cid, mid) = (id.clone(), id.clone());
         div()
             .id(("peer", n))
@@ -1191,7 +1513,7 @@ impl MainWindow {
 
     fn peer_row(&mut self, t: Theme, n: usize, id: String, p: Peer, cx: &mut Context<Self>) -> impl IntoElement {
         let who = if p.hostname.is_empty() { String::new() } else { format!("{}@{}", p.username, p.hostname) };
-        let all_tags = self.core.cfg().tags;
+        let all_tags = self.tag_order();
         let (cid, mid) = (id.clone(), id.clone());
         div()
             .id(("peer-row", n))
@@ -1336,6 +1658,82 @@ impl MainWindow {
         let cfg = self.core.cfg();
         let mut body = div().id("settings-body").flex_1().min_w_0().h_full().overflow_y_scroll().bg(c(t.bg)).p(px(20.)).flex().flex_col().gap_4();
         let muted = |s: String| div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child(s);
+        // Settings the server's strategy sets can't be changed here; with
+        // "lock settings" none of the ones below can.
+        let locked = cfg.locked();
+        let m = cfg.managed.clone();
+        let managed_note = |what: &str| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(font::BODY_SMALL))
+                .text_color(c(t.accent))
+                .child(icon("lock", 12., t.accent))
+                .child(format!("{what} managed by your organization"))
+        };
+        if cfg.is_managed() && self.section != Section::About {
+            let row = |k: &str, v: String| {
+                div()
+                    .flex()
+                    .gap_3()
+                    .text_size(px(font::BODY_SMALL))
+                    .child(div().w(px(200.)).flex_none().text_color(c(t.muted)).child(k.to_string()))
+                    .child(div().flex_1().text_color(c(t.text)).child(v))
+            };
+            let yes = |b: bool| if b { "Yes".to_string() } else { "No".to_string() };
+            let mut card = Self::card(t, "Managed by your organization").child(muted(
+                if locked {
+                    "Your organization's server sets these, and has locked this computer's settings."
+                } else {
+                    "Your organization's server sets these. The rest you can change here."
+                }
+                .into(),
+            ));
+            if let Some(v) = m.allow_incoming {
+                card = card.child(row("Incoming sessions", if v { "Allowed".into() } else { "Turned off".into() }));
+            }
+            if m.accept_mode.is_some() {
+                card = card.child(row("Accept sessions", match cfg.accept_mode() {
+                    Accept::Password => "With a password".into(),
+                    Accept::Click => "With a click".into(),
+                    Accept::Both => "With a password or a click".into(),
+                }));
+            }
+            if cfg.permanent_managed {
+                card = card.child(row("Permanent password", "Set by your organization".into()));
+            }
+            if let Some(n) = m.otp_length {
+                card = card.child(row("One-time password", if n == 0 { "Off".into() } else { format!("{n} characters") }));
+            }
+            if let Some(v) = m.require_login {
+                card = card.child(row("Only people logged in to the server", yes(v)));
+            }
+            if let Some(v) = m.allow_direct {
+                card = card.child(row("Direct IP access", if v { "Allowed".into() } else { "Off".into() }));
+            }
+            if let Some(v) = m.always_notify {
+                card = card.child(row("Always ask before letting someone in", yes(v)));
+            }
+            if let Some(v) = m.preauthorized {
+                card = card.child(row("Access rules skip the password", yes(v)));
+            }
+            if m.max_quality.is_some() || m.max_fps.is_some() {
+                let (q, f) = cfg.quality_cap();
+                card = card.child(row("Image", format!("At most {q}% quality, {f} frames a second")));
+            }
+            if let Some(p) = m.perms {
+                let off: Vec<&str> = p.fields().iter().filter(|f| !f.2).map(|f| f.1).collect();
+                card = card.child(row("Not allowed in sessions", if off.is_empty() { "Nothing is held back".into() } else { off.join(", ") }));
+            }
+            if let Some(v) = m.record_incoming {
+                card = card.child(row("Record incoming sessions", if v { "Asked for (recording comes in a later version)".into() } else { "No".into() }));
+            }
+            if locked {
+                card = card.child(row("Settings", "Locked".into()));
+            }
+            body = body.child(card);
+        }
         match self.section {
             Section::General => {
                 let mut card = Self::card(t, "Theme");
@@ -1360,13 +1758,28 @@ impl MainWindow {
                 .into_iter()
                 .enumerate()
                 {
-                    approve = approve.child(radio(t, ("accept", n), label, cfg.accept == mode).on_change(cx.listener(move |this, _: &bool, _, cx| {
-                        this.core.update_cfg(|c| c.accept = mode);
-                        cx.notify();
-                    })));
+                    approve = approve.child(
+                        radio(t, ("accept", n), label, cfg.accept_mode() == mode)
+                            .disabled(locked || m.accept_mode.is_some())
+                            .on_change(cx.listener(move |this, _: &bool, _, cx| {
+                                this.core.update_cfg(|c| c.accept = mode);
+                                cx.notify();
+                            })),
+                    );
                 }
                 approve = approve.child(muted("A computer shared without this window open only accepts passwords.".into()));
+                if locked || m.accept_mode.is_some() {
+                    approve = approve.child(managed_note("How sessions are accepted is"));
+                }
 
+                let pw_managed = Self::card(t, "Permanent password")
+                    .child(muted("Your organization set this computer's permanent password. It works alongside the one-time password.".into()))
+                    .child(managed_note("The permanent password is"));
+                let pw_locked = Self::card(t, "Permanent password")
+                    .child(muted(
+                        if cfg.permanent.is_some() { "A permanent password is set." } else { "No permanent password is set." }.into(),
+                    ))
+                    .child(managed_note("This setting is"));
                 let pw = Self::card(t, "Permanent password")
                     .child(muted(
                         if cfg.permanent.is_some() {
@@ -1405,7 +1818,21 @@ impl MainWindow {
                                 this.toast("Permanent password set", cx);
                             }))),
                     );
-                let otp = Self::card(t, "One-time password").child(muted("A new one-time password is made after every session.".into())).child(
+                let pw = if cfg.permanent_managed {
+                    pw_managed
+                } else if locked {
+                    pw_locked
+                } else {
+                    pw
+                };
+                let otp = Self::card(t, "One-time password").child(muted(
+                    if cfg.otp_length() == 0 {
+                        "Your organization turned one-time passwords off for this computer.".to_string()
+                    } else {
+                        format!("A new one-time password ({} characters) is made after every session.", cfg.otp_length())
+                    },
+                ))
+                .child(
                     div().flex().child(button(t, "otp-renew", "Make a new one now", Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.core.new_otp();
                         this.toast("New one-time password made", cx);
@@ -1417,7 +1844,8 @@ impl MainWindow {
                 let card = Self::card(t, "ID / Relay server")
                     .child(muted("Your own tetherd server. Leave it as it is unless you run a different one.".into()))
                     .child(self.server.clone())
-                    .child(div().flex().justify_end().child(button(t, "save-server", "Apply", Btn::Primary).on_click(cx.listener(
+                    .when(locked, |d| d.child(managed_note("The server is")))
+                    .child(div().flex().justify_end().child(button(t, "save-server", "Apply", Btn::Primary).disabled(locked).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             let s = this.server.read(cx).text.trim().to_string();
                             this.core.update_cfg(|c| c.server = s);
@@ -1426,7 +1854,7 @@ impl MainWindow {
                         },
                     ))));
                 let lan = Self::card(t, "Local network")
-                    .child(checkbox(t, "direct-access", "Enable direct IP access", cfg.direct_access).on_change(cx.listener(
+                    .child(checkbox(t, "direct-access", "Enable direct IP access", cfg.direct_on()).disabled(locked || m.allow_direct == Some(false) || !cfg.incoming_allowed()).on_change(cx.listener(
                         |this, on: &CheckboxState, _, cx| {
                             let on = *on == CheckboxState::Checked;
                             this.core.update_cfg(|c| c.direct_access = on);
@@ -1437,7 +1865,8 @@ impl MainWindow {
                         "Computers on your network can connect by typing this computer's IP address, without the server. They still need the password or your Accept. Port {}.",
                         cfg.direct_port
                     )))
-                    .child(checkbox(t, "lan-discovery", "Let other computers on this network find this one", cfg.lan_discovery).on_change(
+                    .when(locked || m.allow_direct == Some(false) || !cfg.incoming_allowed(), |d| d.child(managed_note("Direct IP access is")))
+                    .child(checkbox(t, "lan-discovery", "Let other computers on this network find this one", cfg.lan_discovery).disabled(locked).on_change(
                         cx.listener(|this, on: &CheckboxState, _, cx| {
                             let on = *on == CheckboxState::Checked;
                             this.core.update_cfg(|c| c.lan_discovery = on);
@@ -1450,10 +1879,19 @@ impl MainWindow {
             Section::Display => {
                 let mut card = Self::card(t, "Default image quality");
                 for (n, q) in Quality::ALL.into_iter().enumerate() {
-                    card = card.child(radio(t, ("quality", n), q.label(), cfg.quality == q).on_change(cx.listener(move |this, _: &bool, _, cx| {
-                        this.core.update_cfg(|c| c.quality = q);
-                        cx.notify();
-                    })));
+                    card = card.child(radio(t, ("quality", n), q.label(), cfg.quality == q).disabled(locked).on_change(cx.listener(
+                        move |this, _: &bool, _, cx| {
+                            this.core.update_cfg(|c| c.quality = q);
+                            cx.notify();
+                        },
+                    )));
+                }
+                if m.max_quality.is_some() || m.max_fps.is_some() {
+                    let (q, f) = cfg.quality_cap();
+                    card = card.child(muted(format!("People connecting to this computer get at most {q}% quality and {f} frames a second.")));
+                }
+                if locked {
+                    card = card.child(managed_note("This setting is"));
                 }
                 body = body.child(card);
             }
@@ -1530,7 +1968,7 @@ impl MainWindow {
 
     /// Tags to tick in the add and edit dialogs, with a field to make a new one.
     fn tag_picker(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
-        let all_tags = self.core.cfg().tags;
+        let all_tags = self.shown_book().1.tags;
         let mut wrap = div().flex().flex_wrap().gap(px(6.));
         for (n, tag) in all_tags.clone().into_iter().enumerate() {
             let on = self.pick_tags.contains(&tag);
@@ -1572,9 +2010,11 @@ impl MainWindow {
         match self.dialog.as_ref()? {
             Dialog::AddToBook => {
                 let picker = self.tag_picker(t, cx);
+                let (w, _, _) = self.shown_book();
+                let title = if w == Which::Local { "Add to address book".to_string() } else { format!("Add to \"{}\"", self.book_name(w)) };
                 Some(dialog(
                     t,
-                    "Add to address book",
+                    title,
                     Some("book-user"),
                     div().flex().flex_col().gap_3().child(self.book_id.clone()).child(self.book_alias.clone()).child(picker),
                     div().flex().child(Self::cancel_btn(t, "add-cancel", cx)).child(
@@ -1609,7 +2049,7 @@ impl MainWindow {
             }
             Dialog::RemoveTag(tag) => {
                 let tag = tag.clone();
-                let n = self.core.cfg().peers.values().filter(|p| p.tags.contains(&tag)).count();
+                let n = self.shown_book().1.entries.iter().filter(|e| e.tags.contains(&tag)).count();
                 let text = match n {
                     0 => format!("Delete the tag \"{tag}\"?"),
                     1 => format!("Delete the tag \"{tag}\"? 1 computer has it. The computer stays in the address book."),
@@ -1622,8 +2062,9 @@ impl MainWindow {
                     div().child(text),
                     div().flex().child(Self::cancel_btn(t, "rmtag-cancel", cx)).child(button(t, "rmtag-ok", "Delete", Btn::Danger).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
-                            this.core.update_cfg(|c| c.tag_remove(&tag));
-                            this.tag_filter.retain(|t| *t != tag);
+                            if this.edit_book(vec![BookOp::RemoveTag(tag.clone())], cx) {
+                                this.tag_filter.retain(|t| *t != tag);
+                            }
                             this.dialog = None;
                             cx.notify();
                         },
@@ -1632,24 +2073,71 @@ impl MainWindow {
             }
             Dialog::Unbook(id) => {
                 let id = id.clone();
+                let (w, _, _) = self.shown_book();
+                let from = if w == Which::Local { "the address book".to_string() } else { format!("\"{}\"", self.book_name(w)) };
                 Some(dialog(
                     t,
                     "Remove from address book",
                     Some("trash"),
-                    div().child(format!("Remove {} from the address book?", tether_proto::id::pretty(&id))),
+                    div().child(format!("Remove {} from {from}?", tether_proto::id::pretty(&id))),
                     div().flex().child(Self::cancel_btn(t, "unbook-cancel", cx)).child(button(t, "unbook-ok", "Remove", Btn::Danger).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
-                            this.core.update_cfg(|c| c.book_remove(&id));
+                            this.edit_book(vec![BookOp::Remove(id.clone())], cx);
                             this.dialog = None;
                             cx.notify();
                         },
                     ))),
                 ))
             }
+            Dialog::SsoWait => {
+                let begin = self.sso.clone()?;
+                let url = begin.url.clone();
+                let url2 = begin.url.clone();
+                Some(dialog(
+                    t,
+                    "Continue in your browser",
+                    Some("log-in"),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(muted_text(t, "Sign in on the page that opened. Check that it shows this code before you go on:"))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_center()
+                                .py(px(12.))
+                                .rounded(px(12.))
+                                .bg(c(t.surface_highest))
+                                .text_size(px(28.))
+                                .line_height(px(36.))
+                                .font_family("monospace")
+                                .child(begin.code.clone()),
+                        )
+                        .child(muted_text(t, "No page? Open the link yourself; it works for 5 minutes."))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(button(t, "sso-open", "Open again", Btn::Outline).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    if let Err(e) = crate::sso::open_browser(&url) {
+                                        this.toast(format!("{e:#}"), cx);
+                                    }
+                                })))
+                                .child(button(t, "sso-copy", "Copy link", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(url2.clone()));
+                                    this.toast("Link copied", cx);
+                                }))),
+                        ),
+                    div().flex().child(button(t, "sso-cancel", "Cancel", Btn::Text).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_sso(cx)))),
+                ))
+            }
             Dialog::Login => {
                 let err = self.dialog_error.clone();
                 let busy = self.busy;
                 let need_code = self.need_code;
+                let email = self.email_to.clone();
+                let sso: Vec<_> = self.sso_buttons.clone();
                 Some(dialog(
                     t,
                     "Log in",
@@ -1665,9 +2153,36 @@ impl MainWindow {
                             div()
                                 .text_size(px(font::BODY_SMALL))
                                 .text_color(c(t.muted))
-                                .child(if need_code { "Two-step verification is on for this account." } else { "Only if two-step verification is on. A recovery code works too." }),
+                                .child(if let Some(to) = &email {
+                                    format!("We emailed a code to {to}. Enter it above; it works once, for 10 minutes.")
+                                } else if need_code {
+                                    "Two-step verification is on: enter the code from your authenticator app (or a recovery code).".to_string()
+                                } else {
+                                    "Only if two-step verification is on (or the server emails you a code). A recovery code works too.".to_string()
+                                }),
                         )
-                        .when_some(err, |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e))),
+                        .when_some(err, |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e)))
+                        .when(!sso.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .text_size(px(font::BODY_SMALL))
+                                    .text_color(c(t.muted))
+                                    .child(div().flex_1().h(px(1.)).bg(c(t.border)))
+                                    .child("or")
+                                    .child(div().flex_1().h(px(1.)).bg(c(t.border))),
+                            )
+                            .children(sso.into_iter().enumerate().map(|(i, b)| {
+                                let id = b.id.clone();
+                                div().flex().flex_col().child(
+                                    button(t, ("sso", i), b.label.clone(), Btn::Outline)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.start_sso(id.clone(), cx))),
+                                )
+                            }))
+                        }),
                     div().flex().child(Self::cancel_btn(t, "login-cancel", cx)).child(
                         button(t, "login-ok", if busy { "Logging in…" } else { "Log in" }, Btn::Primary)
                             .disabled(busy)

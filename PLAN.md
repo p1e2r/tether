@@ -56,18 +56,18 @@ which it gets from the server, and shows its fingerprint.
 - [x] Web console
 - [x] Login users (no limit) with 2FA (TOTP)
 - [x] Managed devices (no limit)
-- [ ] Unlimited concurrent connections
-- [ ] Shared address books synced to clients
+- [x] Unlimited concurrent connections
+- [x] Shared address books synced to clients
 - [x] Audit log: connections, file transfers, alarms, console actions
 - [x] Change ID
-- [ ] Access control: users, user groups, device groups, cross-group access
-- [ ] Control roles (what a technician can do in a session)
-- [ ] Centralized settings (strategies pushed to devices)
+- [x] Access control: users, user groups, device groups, cross-group access
+- [x] Control roles (what a technician can do in a session)
+- [x] Centralized settings (strategies pushed to devices)
 - [ ] Distributed relay servers
-- [ ] OIDC single sign-on
-- [ ] GitHub sign-in
-- [ ] LDAP / Active Directory
-- [ ] Email login verification (SMTP)
+- [x] OIDC single sign-on
+- [x] GitHub sign-in
+- [x] LDAP / Active Directory
+- [x] Email login verification (SMTP)
 - [x] API tokens and REST API
 - [ ] Custom client generator (branded, pre-configured clients)
 - [ ] Web client (control a computer from a browser tab)
@@ -95,8 +95,11 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
 - [x] **Round 3, accounts**: web console, users, 2FA, managed devices, audit log,
       change ID, API tokens. The app logs in to an account (Settings › Account
       or `tether login`), and the console can disconnect live sessions.
-- [ ] **Round 4, control**: user and device groups, access control, cross-group
-      access, control roles, strategies, shared address books.
-- [ ] **Round 5, identity**: OIDC, GitHub sign-in, LDAP, email verification.
+- [x] **Round 4, control**: user and device groups, access control, cross-group
+      access, control roles, strategies, shared address books. The server
+      checks every connection; the app applies the strategy it is sent.
+- [x] **Round 5, identity**: OpenID Connect and GitHub sign-in (console, app
+      and CLI through the browser), LDAP / Active Directory passwords, SMTP:
+      emailed login codes, confirmed email addresses, password reset by email.
 - [ ] **Round 6, scale and distribution**: distributed relays, custom client
       generator, web client, recording, audio, privacy mode, service install.

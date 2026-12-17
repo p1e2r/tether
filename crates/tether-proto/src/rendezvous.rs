@@ -2,7 +2,10 @@
 //! postcard encoded). TLS (wss) protects these on the wire; the server reads
 //! them. Session content never goes through here.
 
-use crate::msg::{Permissions, SessionKind};
+use crate::{
+    book::{BookOp, BookReply},
+    msg::{Permissions, SessionKind},
+};
 use serde::{Deserialize, Serialize};
 
 /// Settings an admin pushes to devices ("strategies" / centralized settings).
@@ -33,14 +36,22 @@ pub struct Strategy {
     /// Max JPEG quality / fps.
     pub max_quality: Option<u8>,
     pub max_fps: Option<u8>,
+    /// Let a controller that passed the server's access control in without
+    /// the device's password (`Incoming.preauthorized`). Off unless set.
+    pub preauthorized: Option<bool>,
 }
 
 impl Strategy {
+    /// Nothing is set.
+    pub fn is_empty(&self) -> bool {
+        *self == Strategy { name: self.name.clone(), ..Default::default() }
+    }
+
     /// Layer `top` over `self` (top wins where set).
     pub fn merge(&self, top: &Strategy) -> Strategy {
         macro_rules! m { ($($f:ident),*) => { Strategy { $($f: top.$f.clone().or_else(|| self.$f.clone()),)* } } }
         m!(name, allow_incoming, accept_mode, perms, permanent_password, otp_length, require_login,
-           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps)
+           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, preauthorized)
     }
 }
 
@@ -101,6 +112,45 @@ pub enum ToServer {
     /// server answers `LoginResult::Ok` with a new device-login token and
     /// binds this device to the account (registered devices only).
     Login { req: u32, username: String, password: String, code: Option<String> },
+    /// The address books the logged-in account can read (answer: `BookReply::List`).
+    BookList { req: u32 },
+    /// One address book's tags and entries (answer: `BookReply::Book`).
+    BookGet { req: u32, book: i64 },
+    /// Change an address book the account may write to (answer: the
+    /// changed `BookReply::Book`, or `Failed`).
+    BookEdit { req: u32, book: i64, ops: Vec<BookOp> },
+    /// The single sign-on buttons this server offers (answer: `SsoProviders`).
+    SsoProviders { req: u32 },
+    /// Sign in with a provider through the browser (registered devices only;
+    /// answer: `SsoStarted`). The app opens the URL; the person checks that
+    /// the browser shows the same code, signs in at the provider, and the
+    /// app asks with `SsoPoll` until it's done.
+    SsoStart { req: u32, provider: String },
+    /// How is the browser sign-in going? (answer: `SsoPolled`).
+    SsoPoll { req: u32, poll: String },
+}
+
+/// A single sign-on button.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SsoButton {
+    /// The provider's ID (for `SsoStart`).
+    pub id: String,
+    /// "Sign in with Google".
+    pub label: String,
+    /// `oidc` or `github`.
+    pub kind: String,
+}
+
+/// A browser sign-in the server started for this device.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SsoBegin {
+    /// The page to open in the browser.
+    pub url: String,
+    /// Shown in the app and on that page, to compare.
+    pub code: String,
+    /// For `SsoPoll`.
+    pub poll: String,
+    pub expires_in: u32,
 }
 
 /// Answer to `ToServer::Login`.
@@ -113,6 +163,9 @@ pub enum LoginResult {
     /// send the same login again with `code` (an authenticator or recovery code).
     NeedCode,
     Failed(String),
+    /// The password was right and a code was emailed (to the masked address
+    /// `to`): send the same login again with that code.
+    NeedEmailCode { to: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,4 +235,13 @@ pub enum FromServer {
     Account { account: Option<String> },
     /// `ToServer::ChangeId` was refused.
     ChangeIdFailed(String),
+    /// Answer to `BookList`, `BookGet` or `BookEdit`.
+    BookReply { req: u32, reply: BookReply },
+    /// An address book this account can read changed (`Some(id)`), or the
+    /// list of books did (`None`: one was shared, unshared, made or deleted).
+    BooksChanged { book: Option<i64> },
+    SsoProviders { req: u32, providers: Vec<SsoButton> },
+    SsoStarted { req: u32, result: Result<SsoBegin, String> },
+    /// `None`: still waiting for the browser.
+    SsoPolled { req: u32, result: Option<LoginResult> },
 }
