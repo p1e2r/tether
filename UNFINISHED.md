@@ -35,10 +35,72 @@ full feature list and rounds.
       peer's menu opens a Port Forward window; `tether connect <id> --forward
       8080:localhost:80` on the command line
 
+## Round 3, accounts
+
+Built:
+
+- [x] Users in SQLite (Argon2id passwords), roles admin and user, disable,
+      delete. The first admin gets a random password (log and
+      `initial_admin_password`, mode 0600) or `TETHER_ADMIN_PASSWORD`, and
+      must change it at the first login. No API or app token is handed out
+      before that change.
+- [x] Two-step verification (TOTP): QR code (SVG) and key, confirm with a
+      code, codes can't be reused, 10 hashed recovery codes, admin reset.
+- [x] Login lockout per user (5 failures in 15 minutes) and per IP address
+      (20), logged as alarms.
+- [x] Web console at `/`: Devices, Sessions (Disconnect), Audit log
+      (Connections, Files, Tunnels, Alarms, Console; filters, CSV), Users,
+      My account. Server-rendered (maud), Material 3 light and dark, one small
+      script file. Server-side sessions, CSRF on every form, strict CSP.
+- [x] API tokens (`tth_`, SHA-256 hashed, optional expiry, revocable) and a
+      REST API (README, "API").
+- [x] App login: Settings › Account and `tether login/logout/whoami`. The
+      device is bound to the account; the controller's account name is shown
+      in the host's accept prompt and connection window.
+- [x] Change ID from the app (Settings › Account, the ⋮ menu by the ID,
+      `tether change-id`) and from the console or API, rate-limited and
+      audited; an online device gets its new ID at once.
+- [x] Audit: connection requests (accepted, rejected, denied, offline, no
+      answer), session start and end with duration, files, tunnels, alarms,
+      console actions.
+- [x] Disconnect from the console: the host closes that session and logs it.
+
+Tested (Linux, X11 under Xvfb, local server): everything above, by a scripted
+run against the server (first admin, forced change, CSRF refusal, users, 2FA
+with replay and recovery codes, API token, lockout, headers, CSV) and by hand
+in the app (log in with a 2FA code, log out, change ID including a taken one,
+accept prompt with the account name, Disconnect from the console).
+
+Not tested yet:
+
+- The console behind a real HTTPS proxy or Cloudflare tunnel (the Secure
+  cookie flag was only checked with a faked `X-Forwarded-Proto`).
+- The console in Chrome, Firefox and Safari (screenshots were taken with
+  WebKitGTK).
+- The app's account features on macOS and Windows.
+
+Gaps:
+
+- No email: a user who forgets their password needs an admin to reset it.
+- Admins can't see or revoke another user's API tokens or app logins from the
+  console (disabling the user stops them all).
+- The API has no endpoints to create users or tokens; that is console only.
+- `tether login`, `logout` and `change-id` connect as this computer for a
+  moment. While the app or `tether host` is running with the same settings
+  folder they briefly take over its server connection, and the running app
+  may later save its settings over the new login. Use the app's Settings
+  while it's open.
+- Console times are shown in UTC.
+- Lockout and rate-limit counters live in memory, so a server restart clears
+  them.
+- A disabled device is refused when it registers, but it can still reach other
+  computers over the LAN direct connection, which doesn't use the server.
+- Users, groups and per-device access rules (who may connect to what) come in
+  round 4; today any logged-in user can still connect to any device whose
+  password they have, as before.
+
 ## Later rounds (not started)
 
-- Round 3, accounts: web console, users, 2FA, managed devices, audit log,
-  change ID, API tokens.
 - Round 4, control: user and device groups, access control, cross-group
   access, control roles, strategies, shared address books.
 - Round 5, identity: OIDC, GitHub sign-in, LDAP, email verification.
@@ -63,7 +125,7 @@ full feature list and rounds.
 - Peer cards: no online/offline dot yet, and the OS icon only shows after a
   first connection.
 - The address book lives on one computer for now. Syncing it between your
-  computers and sharing it with a team needs accounts (round 3).
+  computers and sharing it with a team comes in round 4.
 - Port forwarding: the list of forwards isn't saved, so you add them again
   each session. TCP only, no UDP.
 - Anyone the host lets open a tunnel can reach any address and port the host
