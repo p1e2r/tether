@@ -11,7 +11,7 @@ use std::{
 use tether_proto::{
     crypto,
     msg::SessionKind,
-    rendezvous::{ConnectResult, FromServer, ToServer},
+    rendezvous::{AuditEvent, ConnectResult, FromServer, LoginResult, ToServer},
     transport::{self, FrameSink},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -29,6 +29,8 @@ pub enum Link {
 pub struct Incoming {
     pub session: String,
     pub who: String,
+    /// The controller's account on the server, if its app is logged in.
+    pub user: Option<String>,
     pub kind: SessionKind,
     pub cancel: Arc<tokio::sync::Notify>,
     /// Messages for the controller (chat replies from the person here).
@@ -53,6 +55,8 @@ pub struct ChatLine {
 pub struct Ask {
     pub session: String,
     pub who: String,
+    /// The controller's account on the server, if its app is logged in.
+    pub user: Option<String>,
     pub kind: SessionKind,
     pub answer: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
 }
@@ -113,12 +117,19 @@ pub struct State {
     pub asks: Vec<Ask>,
     /// Failed password attempts in the current minute (brute-force guard).
     pub failures: Vec<std::time::Instant>,
+    /// The account the server says this device is logged in to.
+    pub account: Option<String>,
 }
 
 pub struct Core {
     pub state: Mutex<State>,
     to_server: Mutex<Option<mpsc::UnboundedSender<ToServer>>>,
     pending: Mutex<HashMap<u32, oneshot::Sender<ConnectResult>>>,
+    logins: Mutex<HashMap<u32, oneshot::Sender<LoginResult>>>,
+    /// Waiting for the answer to a change of ID.
+    id_change: Mutex<Option<oneshot::Sender<Result<String, String>>>>,
+    /// Waiting for the answer to a log out.
+    account_wait: Mutex<Option<oneshot::Sender<Option<String>>>>,
     next_req: AtomicU32,
     pub rt: tokio::runtime::Handle,
     /// Called when state changes (GUI repaint).
@@ -135,6 +146,7 @@ impl Core {
         let core = Arc::new(Core {
             state: Mutex::new(State {
                 id: cfg.last_id.clone(),
+                account: cfg.account.clone(),
                 cfg,
                 link: Link::Connecting,
                 otp: crypto::random_password(6),
@@ -144,6 +156,9 @@ impl Core {
             }),
             to_server: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
+            logins: Mutex::new(HashMap::new()),
+            id_change: Mutex::new(None),
+            account_wait: Mutex::new(None),
             next_req: AtomicU32::new(1),
             rt: rt.clone(),
             notify: Mutex::new(None),
@@ -223,6 +238,146 @@ impl Core {
         }
     }
 
+    /// Log this device in to an account on the server. On success the
+    /// device-login token is kept in the config and sent on every connect.
+    pub async fn login(&self, username: &str, password: &str, code: Option<&str>) -> Result<LoginResult> {
+        let req = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.logins.lock().unwrap().insert(req, tx);
+        let sent = match self.to_server.lock().unwrap().as_ref() {
+            Some(s) => s
+                .send(ToServer::Login {
+                    req,
+                    username: username.to_string(),
+                    password: password.to_string(),
+                    code: code.map(str::to_string).filter(|c| !c.trim().is_empty()),
+                })
+                .is_ok(),
+            None => false,
+        };
+        if !sent {
+            self.logins.lock().unwrap().remove(&req);
+            return Err(anyhow!("not connected to the server"));
+        }
+        let r = match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            Ok(Ok(r)) => r,
+            _ => {
+                self.logins.lock().unwrap().remove(&req);
+                return Err(anyhow!("the server did not answer"));
+            }
+        };
+        if let LoginResult::Ok { token, account } = &r {
+            info!("logged in as {account}");
+            self.state.lock().unwrap().account = Some(account.clone());
+            self.update_cfg(|c| {
+                c.account_token = Some(token.clone());
+                c.account = Some(account.clone());
+            });
+        }
+        Ok(r)
+    }
+
+    /// Log out: the server revokes the device-login token. The local token is
+    /// forgotten even when the server can't be reached.
+    pub async fn logout(&self) -> Result<()> {
+        let had = self.cfg().account_token.is_some();
+        self.forget_account();
+        if !had {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        *self.account_wait.lock().unwrap() = Some(tx);
+        let sent = match self.to_server.lock().unwrap().as_ref() {
+            Some(s) => s.send(ToServer::SetAccount { account_token: None }).is_ok(),
+            None => false,
+        };
+        if !sent {
+            self.account_wait.lock().unwrap().take();
+            return Err(anyhow!("logged out here, but the server could not be told (not connected)"));
+        }
+        match tokio::time::timeout(Duration::from_secs(15), rx).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(anyhow!("logged out here, but the server did not answer")),
+        }
+    }
+
+    fn forget_account(&self) {
+        self.state.lock().unwrap().account = None;
+        self.update_cfg(|c| {
+            c.account_token = None;
+            c.account = None;
+        });
+    }
+
+    /// Ask the server for a new ID for this device. Returns the new ID.
+    pub async fn change_id(&self, new_id: &str) -> Result<String> {
+        let Some(new_id) = tether_proto::id::normalize(new_id) else {
+            return Err(anyhow!("an ID has 6 to 16 letters, digits, - or _"));
+        };
+        let (tx, rx) = oneshot::channel();
+        *self.id_change.lock().unwrap() = Some(tx);
+        let sent = match self.to_server.lock().unwrap().as_ref() {
+            Some(s) => s.send(ToServer::ChangeId { new_id }).is_ok(),
+            None => false,
+        };
+        if !sent {
+            self.id_change.lock().unwrap().take();
+            return Err(anyhow!("not connected to the server"));
+        }
+        match tokio::time::timeout(Duration::from_secs(15), rx).await {
+            Ok(Ok(Ok(id))) => Ok(id),
+            Ok(Ok(Err(e))) => Err(anyhow!(e)),
+            _ => {
+                self.id_change.lock().unwrap().take();
+                Err(anyhow!("the server did not answer"))
+            }
+        }
+    }
+
+    /// The server (an admin in the web console) ended an incoming session.
+    fn kill(&self, session: &str, to_server: &mpsc::UnboundedSender<ToServer>) {
+        let mut st = self.state.lock().unwrap();
+        let mut found = None;
+        if let Some(i) = st.incoming.iter().find(|i| i.session == session) {
+            i.disconnect();
+            found = Some(i.who.clone());
+        }
+        if let Some(pos) = st.asks.iter().position(|a| a.session == session) {
+            let a = st.asks.remove(pos);
+            if let Some(tx) = a.answer.lock().unwrap().take() {
+                let _ = tx.send(false);
+            }
+            found = Some(a.who);
+        }
+        drop(st);
+        if let Some(who) = found {
+            info!("the server ended the session from {who}");
+            let _ = to_server.send(ToServer::Audit(AuditEvent::Alarm {
+                kind: "session_killed".into(),
+                detail: format!("session {session} from {who} closed on the server's request"),
+            }));
+        }
+        self.changed();
+    }
+
+    fn set_account(&self, account: Option<String>) {
+        let mut st = self.state.lock().unwrap();
+        let changed = st.account != account;
+        st.account = account.clone();
+        if account.is_none() && st.cfg.account_token.is_some() {
+            // The token was revoked or isn't valid on this server any more.
+            st.cfg.account_token = None;
+        }
+        if st.cfg.account != account {
+            st.cfg.account = account;
+            let _ = st.cfg.save();
+        }
+        drop(st);
+        if changed {
+            self.changed();
+        }
+    }
+
     fn set_link(&self, l: Link) {
         self.state.lock().unwrap().link = l;
         self.changed();
@@ -240,6 +395,12 @@ impl Core {
             *self.to_server.lock().unwrap() = None;
             for (_, tx) in self.pending.lock().unwrap().drain() {
                 let _ = tx.send(ConnectResult::Denied("lost the server connection".into()));
+            }
+            for (_, tx) in self.logins.lock().unwrap().drain() {
+                let _ = tx.send(LoginResult::Failed("lost the server connection".into()));
+            }
+            if let Some(tx) = self.id_change.lock().unwrap().take() {
+                let _ = tx.send(Err("lost the server connection".into()));
             }
             warn!("rendezvous: {err}");
             self.set_link(Link::Offline(err));
@@ -270,7 +431,7 @@ impl Core {
             username: whoami::username(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             direct_addrs: vec![],
-            account_token: None,
+            account_token: cfg.account_token.clone(),
         };
         transport::send_plain(&mut sink, &reg).await?;
 
@@ -302,8 +463,12 @@ impl Core {
                 Ok(Ok(Some(m))) => m,
             };
             match m {
-                FromServer::Registered { id, .. } => {
+                FromServer::Registered { id, account, .. } => {
                     info!("online as {}", tether_proto::id::pretty(&id));
+                    if let Some(a) = &account {
+                        info!("logged in as {a}");
+                    }
+                    self.set_account(account);
                     {
                         let mut st = self.state.lock().unwrap();
                         st.id = Some(id.clone());
@@ -334,10 +499,37 @@ impl Core {
                     }
                 }
                 FromServer::IdChanged { id } => {
-                    self.state.lock().unwrap().id = Some(id);
+                    info!("ID changed to {}", tether_proto::id::pretty(&id));
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.id = Some(id.clone());
+                        st.cfg.last_id = Some(id.clone());
+                        let _ = st.cfg.save();
+                    }
+                    if let Some(w) = self.id_change.lock().unwrap().take() {
+                        let _ = w.send(Ok(id));
+                    }
                     self.changed();
                 }
-                FromServer::HelloOk { .. } | FromServer::Pong(_) | FromServer::StrategyUpdate(_) | FromServer::Kill { .. } => {}
+                FromServer::ChangeIdFailed(e) => {
+                    warn!("change of ID refused: {e}");
+                    if let Some(w) = self.id_change.lock().unwrap().take() {
+                        let _ = w.send(Err(e));
+                    }
+                }
+                FromServer::LoginResult { req, result } => {
+                    if let Some(tx) = self.logins.lock().unwrap().remove(&req) {
+                        let _ = tx.send(result);
+                    }
+                }
+                FromServer::Account { account } => {
+                    self.set_account(account.clone());
+                    if let Some(w) = self.account_wait.lock().unwrap().take() {
+                        let _ = w.send(account);
+                    }
+                }
+                FromServer::Kill { session } => self.kill(&session, &tx),
+                FromServer::HelloOk { .. } | FromServer::Pong(_) | FromServer::StrategyUpdate(_) => {}
             }
         };
         writer.abort();

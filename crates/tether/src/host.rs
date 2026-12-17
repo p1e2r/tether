@@ -150,6 +150,7 @@ async fn serve(
                     core.state.lock().unwrap().asks.push(crate::core::Ask {
                         session: session.to_string(),
                         who: who.clone(),
+                        user: controller.user.clone(),
                         kind,
                         answer: std::sync::Arc::new(std::sync::Mutex::new(Some(atx))),
                     });
@@ -196,6 +197,7 @@ async fn serve(
         st.incoming.push(crate::core::Incoming {
             session: session.to_string(),
             who: who.clone(),
+            user: controller.user.clone(),
             kind,
             cancel: cancel.clone(),
             to_peer: peer_tx,

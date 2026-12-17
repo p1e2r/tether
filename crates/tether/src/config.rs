@@ -53,6 +53,12 @@ pub struct Config {
     /// Answer "who's there?" from other tether apps on the local network.
     #[serde(default = "yes")]
     pub lan_discovery: bool,
+    /// Device-login token for an account on the server (`tether login`).
+    #[serde(default)]
+    pub account_token: Option<String>,
+    /// The account name it belongs to, shown while offline.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 fn default_direct_port() -> u16 {
@@ -199,6 +205,8 @@ impl Config {
                 direct_access: false,
                 direct_port: tether_proto::DEFAULT_DIRECT_PORT,
                 lan_discovery: true,
+                account_token: None,
+                account: None,
             },
         };
         if prov != ProvisionConfig::default() && prov != cfg.provision {
