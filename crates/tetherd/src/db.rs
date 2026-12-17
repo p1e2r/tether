@@ -93,6 +93,17 @@ pub struct User {
     pub last_login: i64,
     /// User group (`None`: the default group).
     pub group: Option<i64>,
+    /// Email address ("" when none), and whether it was verified (a code
+    /// was sent to it, an admin set it, or the directory gave it).
+    pub email: String,
+    pub email_verified: bool,
+    /// The user asked for an emailed code at every password login.
+    pub email_login: bool,
+    /// Where the account came from: `local`, `ldap`, `oidc:<provider>` or
+    /// `github:<provider>`.
+    pub source: String,
+    /// Full name from the directory or the sign-in provider.
+    pub display_name: String,
 }
 
 impl User {
@@ -101,6 +112,14 @@ impl User {
     }
     pub fn has_2fa(&self) -> bool {
         self.totp_secret.is_some()
+    }
+    /// The account has a password kept by this server (not LDAP or SSO only).
+    pub fn has_password(&self) -> bool {
+        self.pw_hash.starts_with("$argon2")
+    }
+    /// The password is checked against LDAP / Active Directory.
+    pub fn is_ldap(&self) -> bool {
+        self.source == "ldap"
     }
 }
 
@@ -144,6 +163,9 @@ pub struct WebSession {
     /// "full", or "2fa" while the second step is still to do.
     pub stage: String,
     pub flash: Option<String>,
+    /// What to finish once the second step is done (`device:<hash>`: an
+    /// app's browser sign-in).
+    pub after: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -243,7 +265,7 @@ pub(crate) fn device_row(r: &Row) -> rusqlite::Result<Device> {
     })
 }
 
-pub(crate) const USER_COLS: &str = "id, name, role, disabled, must_change, pw_hash, totp_secret, totp_last_step, created, last_login, group_id";
+pub(crate) const USER_COLS: &str = "id, name, role, disabled, must_change, pw_hash, totp_secret, totp_last_step, created, last_login, group_id, email, email_verified, email_login, source, display_name";
 
 pub(crate) fn user_row(r: &Row) -> rusqlite::Result<User> {
     Ok(User {
@@ -258,6 +280,11 @@ pub(crate) fn user_row(r: &Row) -> rusqlite::Result<User> {
         created: r.get(8)?,
         last_login: r.get(9)?,
         group: r.get(10)?,
+        email: r.get(11)?,
+        email_verified: r.get::<_, i64>(12)? != 0,
+        email_login: r.get::<_, i64>(13)? != 0,
+        source: r.get(14)?,
+        display_name: r.get(15)?,
     })
 }
 
@@ -401,6 +428,8 @@ impl Db {
         add_column(c, "devices", "disabled", "INTEGER NOT NULL DEFAULT 0")?;
         // Round 4: groups, roles, access rules, strategies, address books.
         crate::store::migrate(c)?;
+        // Round 5: single sign-on, LDAP and email.
+        crate::idp::store::migrate(c)?;
         Ok(())
     }
 
@@ -742,13 +771,14 @@ impl Db {
 
     // --- console sessions --------------------------------------------------------------
 
-    pub fn create_web_session(&self, hash: &str, user_id: i64, csrf: &str, stage: &str, ttl: i64, ip: &str) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_web_session(&self, hash: &str, user_id: i64, csrf: &str, stage: &str, ttl: i64, ip: &str, after: Option<&str>) -> Result<()> {
         let c = self.0.lock().unwrap();
         let now = crate::now() as i64;
         c.execute("DELETE FROM web_sessions WHERE expires<?1", [now])?;
         c.execute(
-            "INSERT INTO web_sessions (hash, user_id, csrf, stage, created, expires, ip) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![hash, user_id, csrf, stage, now, now + ttl, ip],
+            "INSERT INTO web_sessions (hash, user_id, csrf, stage, created, expires, ip, after) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![hash, user_id, csrf, stage, now, now + ttl, ip, after],
         )?;
         Ok(())
     }
@@ -758,12 +788,13 @@ impl Db {
     pub fn web_session(&self, hash: &str, ttl: i64, max_age: i64) -> Result<Option<WebSession>> {
         let c = self.0.lock().unwrap();
         let now = crate::now() as i64;
-        let row: Option<(i64, String, String, i64, i64, Option<String>)> = c
-            .query_row("SELECT user_id, csrf, stage, created, expires, flash FROM web_sessions WHERE hash=?1", [hash], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        type Row = (i64, String, String, i64, i64, Option<String>, Option<String>);
+        let row: Option<Row> = c
+            .query_row("SELECT user_id, csrf, stage, created, expires, flash, after FROM web_sessions WHERE hash=?1", [hash], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
             })
             .optional()?;
-        let Some((user_id, csrf, stage, created, expires, flash)) = row else { return Ok(None) };
+        let Some((user_id, csrf, stage, created, expires, flash, after)) = row else { return Ok(None) };
         if expires <= now || now - created > max_age {
             c.execute("DELETE FROM web_sessions WHERE hash=?1", [hash])?;
             return Ok(None);
@@ -771,7 +802,7 @@ impl Db {
         if expires - now < ttl - 60 {
             c.execute("UPDATE web_sessions SET expires=?2 WHERE hash=?1", params![hash, now + ttl])?;
         }
-        Ok(Some(WebSession { user_id, csrf, stage, flash }))
+        Ok(Some(WebSession { user_id, csrf, stage, flash, after }))
     }
 
     pub fn delete_web_session(&self, hash: &str) -> Result<()> {

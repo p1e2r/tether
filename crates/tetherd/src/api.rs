@@ -139,9 +139,24 @@ async fn login_route(State(st): State<Shared>, ConnectInfo(peer): ConnectInfo<So
             }
             Json(json!({ "token": token, "user": user.name, "role": user.role })).into_response()
         }
-        login::Outcome::NeedCode(_) => {
-            (StatusCode::UNAUTHORIZED, Json(json!({ "error": "two-step verification code needed", "need_code": true }))).into_response()
-        }
+        login::Outcome::NeedCode(_) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "two-step verification code needed", "need_code": true, "method": "totp" })),
+        )
+            .into_response(),
+        login::Outcome::NeedEmailCode(u) => match crate::idp::send_code(&st, &u, "login", &u.email, &ip).await {
+            Ok(()) => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": "a code was sent by email; send the login again with it",
+                    "need_code": true,
+                    "method": "email",
+                    "to": crate::idp::mail::mask(&u.email),
+                })),
+            )
+                .into_response(),
+            Err(m) => err(StatusCode::SERVICE_UNAVAILABLE, m),
+        },
         login::Outcome::Failed(m) => err(StatusCode::UNAUTHORIZED, m),
         login::Outcome::Locked => err(StatusCode::TOO_MANY_REQUESTS, login::LOCKED),
     }

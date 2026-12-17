@@ -29,3 +29,14 @@ sha1 = "0.10"
 maud = "0.27"
 # QR code for two-step verification setup, as SVG.
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+# Outbound HTTPS for single sign-on (OIDC discovery, token exchange, GitHub API).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# ID token signatures (RS*, PS*, ES256/384, EdDSA); already used by rustls.
+ring = "0.17"
+# LDAP / Active Directory sign-in.
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
+# Email (login codes, address verification, password reset).
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "hostname", "tokio1", "tokio1-rustls-tls"] }
+# CA certificates in PEM for LDAPS / StartTLS.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "1", features = ["std"] }

@@ -53,32 +53,62 @@ pub(super) fn not_found(st: &Shared, c: &Console, nav: Nav, what: &str) -> Respo
 
 // --- login ------------------------------------------------------------------------
 
-fn login_page(csrf: &str, username: &str, error: Option<&str>) -> Markup {
+/// What the login page offers besides the password form.
+pub(super) struct LoginExtras {
+    /// (label, start path)
+    pub sso: Vec<(String, String)>,
+    pub forgot: bool,
+}
+
+pub(super) fn login_extras(st: &Shared) -> LoginExtras {
+    let sso = st
+        .db
+        .providers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.enabled)
+        .map(|p| (p.button(), p.start_path()))
+        .collect();
+    LoginExtras { sso, forgot: super::sso::forgot_available(st) }
+}
+
+pub(super) fn login_page(x: &LoginExtras, csrf: &str, username: &str, error: Option<&str>) -> Markup {
     view::bare(
         "Log in",
         html! {
-            form.login method="post" action="/login" {
+            div.login {
                 div.logo { (icon("logo")) }
                 h1 { "Log in to Tether" }
                 p.muted { "The web console of this Tether server." }
                 @if let Some(e) = error { (view::banner(&Flash { ok: false, text: e.into() })) }
-                input type="hidden" name="csrf" value=(csrf);
-                div.field {
-                    label for="u" { "Username" }
-                    input #u type="text" name="username" value=(username) autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus[username.is_empty()];
+                form method="post" action="/login" {
+                    input type="hidden" name="csrf" value=(csrf);
+                    div.field {
+                        label for="u" { "Username" }
+                        input #u type="text" name="username" value=(username) autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus[username.is_empty()];
+                    }
+                    div.field {
+                        label for="p" { "Password" }
+                        input #p type="password" name="password" autocomplete="current-password" required autofocus[!username.is_empty()];
+                    }
+                    @if x.forgot { p.forgot { a href="/login/forgot" { "Forgot password?" } } }
+                    button.btn.wide type="submit" { "Log in" }
                 }
-                div.field {
-                    label for="p" { "Password" }
-                    input #p type="password" name="password" autocomplete="current-password" required autofocus[!username.is_empty()];
+                @if !x.sso.is_empty() {
+                    div.or { span { "or" } }
+                    div.sso {
+                        @for (label, href) in &x.sso {
+                            a.btn.outlined.wide href=(href) { (icon("login")) (label) }
+                        }
+                    }
                 }
-                button.btn.wide type="submit" { "Log in" }
                 p.foot.small.muted { "Tether " (env!("CARGO_PKG_VERSION")) " · MIT licensed" }
             }
         },
     )
 }
 
-pub async fn login_form(State(st): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn login_form(State(st): State<Shared>, headers: HeaderMap, Query(q): Q) -> Response {
     if let Some((_, s)) = super::session_of(&st, &headers, super::IDLE_SECS) {
         if s.stage == "full" {
             return Redirect::to("/").into_response();
@@ -86,7 +116,9 @@ pub async fn login_form(State(st): State<Shared>, headers: HeaderMap) -> Respons
     }
     let csrf = auth::random_secret();
     let https = crate::is_https(&headers);
-    let mut r = Html(login_page(&csrf, "", None).into_string()).into_response();
+    // A message from a sign-in that came back here (`?e=` is one of ours, by key).
+    let msg = q.get("m").and_then(|k| super::sso::login_message(k));
+    let mut r = Html(login_page(&login_extras(&st), &csrf, "", msg).into_string()).into_response();
     r.headers_mut().append(header::SET_COOKIE, super::login_csrf_cookie(&csrf, https));
     r
 }
@@ -100,8 +132,9 @@ pub async fn login_submit(State(st): State<Shared>, ConnectInfo(peer): ConnectIn
     }
     let username = field(&f, "username").trim().to_string();
     let password = field(&f, "password").to_string();
+    let extras = login_extras(&st);
     let retry = |msg: &str| {
-        let mut r = Html(login_page(&expected, &username, Some(msg)).into_string()).into_response();
+        let mut r = Html(login_page(&extras, &expected, &username, Some(msg)).into_string()).into_response();
         *r.status_mut() = StatusCode::UNAUTHORIZED;
         r
     };
@@ -119,6 +152,12 @@ pub async fn login_submit(State(st): State<Shared>, ConnectInfo(peer): ConnectIn
             (u, "full", super::IDLE_SECS, to)
         }
         login::Outcome::NeedCode(u) => (u, "2fa", super::SECOND_STEP_TTL, "/login/2fa"),
+        login::Outcome::NeedEmailCode(u) => {
+            if let Err(m) = crate::idp::send_code(&st, &u, "login", &u.email, &ip).await {
+                return retry(&m);
+            }
+            (u, "email", super::SECOND_STEP_TTL, "/login/2fa")
+        }
         login::Outcome::Failed(m) => return retry(m),
         login::Outcome::Locked => return retry(login::LOCKED),
     };
@@ -126,7 +165,7 @@ pub async fn login_submit(State(st): State<Shared>, ConnectInfo(peer): ConnectIn
     if let Some((old, _)) = super::session_of(&st, &headers, 1) {
         let _ = st.db.delete_web_session(&old);
     }
-    match super::start_session(&st, user.id, stage, ttl, &ip, https) {
+    match super::start_session(&st, user.id, stage, ttl, &ip, https, None) {
         Ok(cookie) => {
             let mut r = Redirect::to(to).into_response();
             r.headers_mut().append(header::SET_COOKIE, cookie);
@@ -137,34 +176,52 @@ pub async fn login_submit(State(st): State<Shared>, ConnectInfo(peer): ConnectIn
 }
 
 /// Where a finished login lands: the forced password change, else the devices.
-fn landing(u: &crate::db::User) -> &'static str {
+pub(super) fn landing(u: &crate::db::User) -> &'static str {
     if u.must_change { "/account/password" } else { "/devices" }
 }
 
-fn second_step_page(csrf: &str, name: &str, error: Option<&str>) -> Markup {
+/// The second step's page: the authenticator, or the emailed code (`email`).
+fn second_step_page(csrf: &str, u: &crate::db::User, email: bool, msg: Option<&Flash>) -> Markup {
     view::bare(
-        "Two-step verification",
+        if email { "Check your email" } else { "Two-step verification" },
         html! {
-            form.login method="post" action="/login/2fa" {
-                div.logo { (icon("shield")) }
-                h1 { "Two-step verification" }
-                p.muted { "Hi " (name) ". Enter the 6-digit code from your authenticator app, or one of your recovery codes." }
-                @if let Some(e) = error { (view::banner(&Flash { ok: false, text: e.into() })) }
-                input type="hidden" name="csrf" value=(csrf);
-                div.field {
-                    label for="c" { "Code" }
-                    input.code #c type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="16" required autofocus;
+            div.login {
+                div.logo { (icon(if email { "mail" } else { "shield" })) }
+                @if email {
+                    h1 { "Check your email" }
+                    p.muted { "Hi " (u.name) ". We sent a 6-digit code to " strong { (crate::idp::mail::mask(&u.email)) } ". It works once, for 10 minutes." }
+                } @else {
+                    h1 { "Two-step verification" }
+                    p.muted { "Hi " (u.name) ". Enter the 6-digit code from your authenticator app, or one of your recovery codes." }
                 }
-                button.btn.wide type="submit" { "Verify" }
+                @if let Some(m) = msg { (view::banner(m)) }
+                form method="post" action="/login/2fa" {
+                    input type="hidden" name="csrf" value=(csrf);
+                    div.field {
+                        label for="c" { "Code" }
+                        input.code #c type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength=(if email { "7" } else { "16" }) required autofocus;
+                    }
+                    button.btn.wide type="submit" { "Verify" }
+                }
+                @if email {
+                    form.resend method="post" action="/login/2fa/resend" {
+                        input type="hidden" name="csrf" value=(csrf);
+                        button.btn.text.wide type="submit" { "Send a new code" }
+                    }
+                }
                 p.foot { a href="/login" { "Use another account" } }
             }
         },
     )
 }
 
+fn err_flash(m: &str) -> Flash {
+    Flash { ok: false, text: m.into() }
+}
+
 pub async fn second_step_form(State(st): State<Shared>, headers: HeaderMap) -> Response {
     match super::second_step(&st, &headers) {
-        Some((_, s, u)) => Html(second_step_page(&s.csrf, &u.name, None).into_string()).into_response(),
+        Some((_, s, u)) => Html(second_step_page(&s.csrf, &u, s.stage == "email", None).into_string()).into_response(),
         None => Redirect::to("/login").into_response(),
     }
 }
@@ -177,10 +234,19 @@ pub async fn second_step_submit(State(st): State<Shared>, ConnectInfo(peer): Con
     let ip = crate::client_ip(&headers, peer);
     let https = crate::is_https(&headers);
     let code = field(&f, "code").to_string();
-    match login::code(&st, &user, &code, &ip, "console") {
+    let email = s.stage == "email";
+    let via = match s.after.as_deref() {
+        Some(a) if a.starts_with("device:") => "app, through the browser",
+        _ => "console",
+    };
+    let outcome = if email { login::email_code(&st, &user, &code, &ip, via) } else { login::code(&st, &user, &code, &ip, via) };
+    match outcome {
         login::Outcome::Ok(u) => {
             let _ = st.db.delete_web_session(&hash);
-            match super::start_session(&st, u.id, "full", super::IDLE_SECS, &ip, https) {
+            if let Some(dev) = s.after.as_deref().and_then(|a| a.strip_prefix("device:")) {
+                return super::sso::device_done(&st, dev, &u, https);
+            }
+            match super::start_session(&st, u.id, "full", super::IDLE_SECS, &ip, https, None) {
                 Ok(cookie) => {
                     let mut r = Redirect::to(landing(&u)).into_response();
                     r.headers_mut().append(header::SET_COOKIE, cookie);
@@ -191,16 +257,38 @@ pub async fn second_step_submit(State(st): State<Shared>, ConnectInfo(peer): Con
         }
         login::Outcome::Locked => {
             let _ = st.db.delete_web_session(&hash);
-            let mut r = Html(second_step_page(&s.csrf, &user.name, Some(login::LOCKED)).into_string()).into_response();
+            let mut r = Html(second_step_page(&s.csrf, &user, email, Some(&err_flash(login::LOCKED))).into_string()).into_response();
             *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
             r
         }
+        login::Outcome::Failed(m) => {
+            let mut r = Html(second_step_page(&s.csrf, &user, email, Some(&err_flash(m))).into_string()).into_response();
+            *r.status_mut() = StatusCode::UNAUTHORIZED;
+            r
+        }
         _ => {
-            let mut r = Html(second_step_page(&s.csrf, &user.name, Some(login::WRONG_CODE)).into_string()).into_response();
+            let mut r = Html(second_step_page(&s.csrf, &user, email, Some(&err_flash(login::WRONG_CODE))).into_string()).into_response();
             *r.status_mut() = StatusCode::UNAUTHORIZED;
             r
         }
     }
+}
+
+/// "Send a new code" on the emailed-code step.
+pub async fn second_step_resend(State(st): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, axum::Form(f): Form) -> Response {
+    let Some((_, s, user)) = super::second_step(&st, &headers) else { return Redirect::to("/login").into_response() };
+    if !auth::csrf_ok(&s.csrf, f.get("csrf").map(String::as_str)) {
+        return super::forbidden();
+    }
+    if s.stage != "email" {
+        return Redirect::to("/login/2fa").into_response();
+    }
+    let ip = crate::client_ip(&headers, peer);
+    let msg = match crate::idp::send_code(&st, &user, "login", &user.email, &ip).await {
+        Ok(()) => Flash { ok: true, text: "A new code is on its way. Only the newest code works.".into() },
+        Err(m) => err_flash(&m),
+    };
+    Html(second_step_page(&s.csrf, &user, true, Some(&msg)).into_string()).into_response()
 }
 
 pub async fn logout(State(st): State<Shared>, c: Console, axum::Form(f): Form) -> Response {

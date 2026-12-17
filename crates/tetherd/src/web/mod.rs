@@ -9,6 +9,8 @@
 
 mod control;
 mod pages;
+mod settings;
+mod sso;
 pub mod view;
 
 use crate::{
@@ -43,6 +45,23 @@ pub fn routes() -> Router<Shared> {
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/login", get(pages::login_form).post(pages::login_submit))
         .route("/login/2fa", get(pages::second_step_form).post(pages::second_step_submit))
+        .route("/login/2fa/resend", post(pages::second_step_resend))
+        .route("/login/forgot", get(sso::forgot_form).post(sso::forgot_submit))
+        .route("/login/reset/{token}", get(sso::reset_form).post(sso::reset_submit))
+        .route("/api/auth/providers", get(sso::providers_json))
+        .route("/auth/{kind}/{slug}/start", get(sso::start))
+        .route("/auth/{kind}/{slug}/callback", get(sso::callback))
+        .route("/auth/device/{secret}", get(sso::device_page).post(sso::device_go))
+        .route("/account/identities/link/{slug}", post(sso::link_start))
+        .route("/account/identities/{id}/unlink", post(sso::unlink))
+        .route("/settings", get(settings::general).post(settings::general_save))
+        .route("/settings/sso", get(settings::sso))
+        .route("/settings/sso/{id}", get(settings::sso_edit).post(settings::sso_save))
+        .route("/settings/sso/{id}/delete", post(settings::sso_delete))
+        .route("/settings/ldap", get(settings::ldap).post(settings::ldap_save))
+        .route("/settings/ldap/test", post(settings::ldap_test))
+        .route("/settings/email", get(settings::email).post(settings::email_save))
+        .route("/settings/email/test", post(settings::email_test))
         .route("/logout", post(pages::logout))
         .route("/devices", get(pages::devices))
         .route("/devices/bulk", post(control::devices_bulk))
@@ -198,10 +217,12 @@ pub fn flash_to(st: &Shared, c: &Console, ok: bool, text: &str, to: &str) -> Res
 }
 
 /// Start a console session for `user` and set its cookie.
-pub fn start_session(st: &Shared, user_id: i64, stage: &str, ttl: i64, ip: &str, https: bool) -> anyhow::Result<HeaderValue> {
+/// `after` says what a finished second step leads to (`device:<hash>`: an
+/// app's browser sign-in, not a console session).
+pub fn start_session(st: &Shared, user_id: i64, stage: &str, ttl: i64, ip: &str, https: bool, after: Option<&str>) -> anyhow::Result<HeaderValue> {
     let raw = auth::random_secret();
     let csrf = auth::random_secret();
-    st.db.create_web_session(&auth::hash_token(&raw), user_id, &csrf, stage, ttl, ip)?;
+    st.db.create_web_session(&auth::hash_token(&raw), user_id, &csrf, stage, ttl, ip, after)?;
     Ok(set_cookie(COOKIE, &raw, None, https, "/"))
 }
 
@@ -220,7 +241,7 @@ pub fn login_csrf(headers: &HeaderMap) -> Option<&str> {
 /// The second-step session (password done, code still to type).
 pub fn second_step(st: &Shared, headers: &HeaderMap) -> Option<(String, WebSession, User)> {
     let (hash, s) = session_of(st, headers, SECOND_STEP_SECS)?;
-    if s.stage != "2fa" {
+    if s.stage != "2fa" && s.stage != "email" {
         return None;
     }
     let user = st.db.user(s.user_id).ok().flatten().filter(|u| !u.disabled)?;
