@@ -77,7 +77,7 @@ jobs:
   macos:
     name: macOS ${{ matrix.arch }}
     needs: version
-    runs-on: macos-14
+    runs-on: macos-latest
     strategy:
       matrix:
         include:
