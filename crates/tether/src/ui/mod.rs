@@ -3,11 +3,17 @@
 //! The windows follow RustDesk's desktop layout: a main window (home and
 //! settings), a window of remote sessions, a window of file transfers, and a
 //! small connection window on the computer being controlled.
+//!
+//! The look is Material 3, from gpui-kit-material (on Longbridge GPUI Kit):
+//! its color roles, shapes and type scale, its buttons, selection controls
+//! and chips, and Google's Material Symbols for icons.
 
+pub mod brand;
 mod cm;
 mod files;
 mod home;
 mod icons;
+mod recordings;
 mod remote;
 mod theme;
 mod tunnels;
@@ -19,6 +25,7 @@ use gpui::{App, AppContext, AssetSource, Bounds, Global, SharedString, TitlebarO
 use std::borrow::Cow;
 use tether_proto::msg::SessionKind;
 
+/// The app's own SVG icons (the fallback behind Material Symbols).
 struct Assets;
 
 impl AssetSource for Assets {
@@ -37,6 +44,7 @@ pub struct Windows {
     pub files: Option<WindowHandle<remote::RemoteWindow>>,
     pub tunnels: Option<WindowHandle<remote::RemoteWindow>>,
     pub cm: Option<WindowHandle<cm::CmWindow>>,
+    pub recordings: Option<WindowHandle<recordings::RecordingsWindow>>,
     /// The connection window is being opened.
     pub cm_opening: bool,
 }
@@ -51,9 +59,13 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
             let _ = tx.unbounded_send(());
         }));
     }
-    gpui_platform::application().with_assets(Assets).run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(gpui_kit_material::icons::Assets::with(Assets)).run(move |cx: &mut App| {
+        gpui_kit::init(cx);
+        gpui_kit_material::init(cx);
+        brand::init(&core.cfg().provision);
         cx.set_global(theme::Pref(core.cfg().theme));
-        cx.set_global(Windows { core: core.clone(), remote: None, files: None, tunnels: None, cm: None, cm_opening: false });
+        theme::sync(cx);
+        cx.set_global(Windows { core: core.clone(), remote: None, files: None, tunnels: None, cm: None, recordings: None, cm_opening: false });
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -64,7 +76,7 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some("Tether".into()), ..Default::default() }),
+                titlebar: Some(TitlebarOptions { title: Some(brand::name().into()), ..Default::default() }),
                 window_min_size: Some(size(px(720.), px(480.))),
                 ..Default::default()
             },
@@ -76,6 +88,17 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Every window: Material's 14px rem (the kit's components are sized in
+/// rems), and the kit's colors follow system light/dark changes.
+fn prepare_window<V: 'static>(window: &mut gpui::Window, cx: &mut gpui::Context<V>) {
+    window.set_rem_size(px(gpui_kit_material::tokens::typography::BASE_PX));
+    cx.observe_window_appearance(window, |_, _, cx| {
+        theme::sync(cx);
+        cx.notify();
+    })
+    .detach();
+}
+
 /// Keeps the UI in step with the core: one wake per change.
 fn spawn_wake<V: 'static>(mut rx: mpsc::UnboundedReceiver<()>, cx: &mut gpui::Context<V>, on: fn(&mut V, &mut gpui::Context<V>)) {
     cx.spawn(async move |this, cx| {
@@ -85,6 +108,31 @@ fn spawn_wake<V: 'static>(mut rx: mpsc::UnboundedReceiver<()>, cx: &mut gpui::Co
             if this.update(cx, |this, cx| on(this, cx)).is_err() {
                 break;
             }
+        }
+    })
+    .detach();
+}
+
+/// Open the Recordings window, or bring it to the front.
+pub fn open_recordings(cx: &mut App) {
+    if let Some(h) = cx.global::<Windows>().recordings {
+        if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            return;
+        }
+    }
+    let bounds = Bounds::centered(None, size(px(1100.), px(680.)), cx);
+    let task = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some("Recordings".into()), ..Default::default() }),
+            window_min_size: Some(size(px(720.), px(420.))),
+            ..Default::default()
+        },
+        |window, cx| cx.new(|cx| recordings::RecordingsWindow::new(window, cx)),
+    );
+    cx.spawn(async move |cx| {
+        if let Ok(h) = task.await {
+            let _ = cx.update_global::<Windows, _>(|w, _| w.recordings = Some(h));
         }
     })
     .detach();

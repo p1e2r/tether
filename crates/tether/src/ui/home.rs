@@ -2,11 +2,15 @@
 //! connect box and known computers) and the settings page.
 
 use super::{
-    Windows,
-    theme::{ACCENT, ERR, OK, Pref, Theme, WARN, c, ca, peer_color, tag_color, theme},
-    widgets::{checkbox, Btn, HasMenu, MONO, Menu, MenuItem, Submit, TextField, button, dialog, icon, icon_button, menu_layer, radio, tab, toast},
+    Windows, brand,
+    theme::{Pref, Theme, c, ca, font, peer_color, shape, tag_color, theme},
+    widgets::{
+        Btn, HasMenu, MONO, Menu, MenuItem, Submit, TextField, button, checkbox, close_button, dialog, icon, icon_button, icon_filled,
+        indicator, menu_layer, radio, tab, tag_chip, toast,
+    },
 };
 use crate::{
+    books::Which,
     config::{Accept, Peer, Quality, ThemePref},
     core::{CoreRef, Link},
 };
@@ -15,8 +19,15 @@ use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FontWeight, Render, SharedString, TitlebarOptions, Window,
     WindowBounds, WindowOptions, div, point, prelude::*, px, size,
 };
+use gpui_kit_material::{
+    components::{CheckboxState, IconButtonVariant, MaterialButton},
+    tokens::elevation,
+};
 use std::time::{Duration, Instant};
-use tether_proto::msg::SessionKind;
+use tether_proto::{
+    book::{Book, BookEntry, BookOp},
+    msg::SessionKind,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -78,6 +89,12 @@ enum Dialog {
     RemoveTag(String),
     /// Take a computer out of the address book.
     Unbook(String),
+    /// Log in to an account on the server.
+    Login,
+    /// Signing in with a provider in the browser; the app waits.
+    SsoWait,
+    /// Pick a new ID for this computer.
+    ChangeId,
 }
 
 pub struct MainWindow {
@@ -108,6 +125,31 @@ pub struct MainWindow {
     tag_filter: Vec<String>,
     /// Tags ticked in the add and edit dialogs.
     pick_tags: Vec<String>,
+    login_user: Entity<TextField>,
+    login_pw: Entity<TextField>,
+    login_code: Entity<TextField>,
+    new_id: Entity<TextField>,
+    /// A login or change of ID is on its way to the server.
+    busy: bool,
+    /// Why the last login or change of ID failed, shown in its dialog.
+    dialog_error: Option<String>,
+    /// The server asked for a two-step verification code.
+    need_code: bool,
+    /// ...sent by email to this (masked) address.
+    email_to: Option<String>,
+    /// The server's "Sign in with ..." buttons.
+    sso_buttons: Vec<tether_proto::rendezvous::SsoButton>,
+    /// The browser sign-in the app waits for, and how to stop waiting.
+    sso: Option<tether_proto::rendezvous::SsoBegin>,
+    sso_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The address book the Address book tab shows.
+    book: Which,
+    /// The person picked it (else "My address book" once logged in).
+    book_chosen: bool,
+    /// The system service, as last read (Settings › General).
+    service: Option<crate::service::Status>,
+    /// Installing or removing it.
+    service_busy: bool,
 }
 
 impl HasMenu for MainWindow {
@@ -131,13 +173,21 @@ impl MainWindow {
         cx.subscribe_in(&book_id, window, |this, _, _: &Submit, _, cx| this.finish_add(cx)).detach();
         cx.subscribe_in(&book_alias, window, |this, _, _: &Submit, _, cx| this.finish_add(cx)).detach();
         cx.subscribe_in(&tag_name, window, |this, _, _: &Submit, _, cx| this.finish_tag(cx)).detach();
+        let login_user = cx.new(|cx| TextField::new("Username", false, cx));
+        let login_pw = cx.new(|cx| TextField::new("Password", true, cx));
+        let login_code = cx.new(|cx| TextField::new("Verification code", false, cx));
+        let new_id = cx.new(|cx| TextField::new("New ID", false, cx).mono());
+        for f in [&login_user, &login_pw, &login_code] {
+            cx.subscribe_in(f, window, |this, _, _: &Submit, _, cx| this.finish_login(cx)).detach();
+        }
+        cx.subscribe_in(&new_id, window, |this, _, _: &Submit, _, cx| this.finish_change_id(cx)).detach();
         server.update(cx, |f, cx| f.set(core.cfg().server, cx));
         cx.subscribe_in(&connect_id, window, |this, _, _: &Submit, _, cx| this.connect(SessionKind::Control, cx)).detach();
         cx.subscribe_in(&rename, window, |this, _, _: &Submit, _, cx| this.finish_rename(cx)).detach();
         cx.subscribe(&search, |_, _, _: &Submit, cx| cx.notify()).detach();
         window.focus(&connect_id.read(cx).focus.clone(), cx);
         // Re-render on system light/dark changes.
-        cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
+        super::prepare_window(window, cx);
         MainWindow {
             core,
             page: Page::Home,
@@ -163,12 +213,379 @@ impl MainWindow {
             tag_name,
             tag_filter: Vec::new(),
             pick_tags: Vec::new(),
+            login_user,
+            login_pw,
+            login_code,
+            new_id,
+            busy: false,
+            dialog_error: None,
+            need_code: false,
+            email_to: None,
+            sso_buttons: Vec::new(),
+            sso: None,
+            sso_cancel: Default::default(),
+            book: Which::Local,
+            book_chosen: false,
+            service: None,
+            service_busy: false,
         }
+    }
+
+    // --- system service --------------------------------------------------------
+
+    fn refresh_service(&mut self, cx: &mut Context<Self>) {
+        let job = self.core.rt.spawn_blocking(crate::service::status);
+        cx.spawn(async move |this, cx| {
+            if let Ok(st) = job.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.service = Some(st);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_service(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.service_busy {
+            return;
+        }
+        self.service_busy = true;
+        let job = self.core.rt.spawn_blocking(move || -> anyhow::Result<String> {
+            #[cfg(windows)]
+            {
+                crate::service::run_elevated(if on { "install" } else { "uninstall" })?;
+                Ok(String::new())
+            }
+            #[cfg(not(windows))]
+            {
+                if on { crate::service::install() } else { crate::service::uninstall() }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.service_busy = false;
+                match r {
+                    Ok(Ok(_)) => this.toast(if on { "Tether now starts with the system" } else { "The service was removed" }, cx),
+                    Ok(Err(e)) => this.toast(format!("{e:#}"), cx),
+                    Err(_) => {}
+                }
+                this.refresh_service(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // --- account and ID ------------------------------------------------------
+
+    fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.login_pw.update(cx, |f, cx| f.set("", cx));
+        self.login_code.update(cx, |f, cx| f.set("", cx));
+        self.dialog_error = None;
+        self.need_code = false;
+        self.email_to = None;
+        self.busy = false;
+        window.focus(&self.login_user.read(cx).focus.clone(), cx);
+        self.dialog = Some(Dialog::Login);
+        // The server's single sign-on buttons, when it has any.
+        let core = self.core.clone();
+        let job = self.core.rt.spawn(async move { core.sso_providers().await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(list)) = job.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.sso_buttons = list;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// "Sign in with ...": the server starts a browser sign-in for this
+    /// device; open it and wait.
+    fn start_sso(&mut self, provider: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.dialog_error = None;
+        let core = self.core.clone();
+        let job = self.core.rt.spawn(async move { core.sso_start(&provider).await });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match r {
+                    Ok(Ok(begin)) => {
+                        if let Err(e) = crate::sso::open_browser(&begin.url) {
+                            this.toast(format!("{e:#}; open the link yourself"), cx);
+                        }
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        this.sso_cancel = cancel.clone();
+                        this.sso = Some(begin.clone());
+                        this.dialog = Some(Dialog::SsoWait);
+                        let core = this.core.clone();
+                        let job = this.core.rt.spawn(async move { core.sso_wait(&begin, move || cancel.load(std::sync::atomic::Ordering::Relaxed)).await });
+                        cx.spawn(async move |this, cx| {
+                            let r = job.await;
+                            let _ = this.update(cx, |this, cx| {
+                                if !matches!(this.dialog, Some(Dialog::SsoWait)) {
+                                    return;
+                                }
+                                use tether_proto::rendezvous::LoginResult;
+                                this.sso = None;
+                                match r {
+                                    Ok(Ok(LoginResult::Ok { account, .. })) => {
+                                        this.dialog = None;
+                                        this.toast(format!("Logged in as {account}"), cx);
+                                    }
+                                    Ok(Ok(LoginResult::Failed(e))) => {
+                                        this.dialog = Some(Dialog::Login);
+                                        this.dialog_error = Some(e);
+                                    }
+                                    Ok(Ok(_)) => {
+                                        this.dialog = Some(Dialog::Login);
+                                        this.dialog_error = Some("unexpected answer from the server".into());
+                                    }
+                                    Ok(Err(e)) => {
+                                        this.dialog = Some(Dialog::Login);
+                                        this.dialog_error = Some(format!("{e:#}"));
+                                    }
+                                    Err(_) => this.dialog = Some(Dialog::Login),
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                    Ok(Err(e)) => this.dialog_error = Some(format!("{e:#}")),
+                    Err(_) => this.dialog_error = Some("something went wrong".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_sso(&mut self, cx: &mut Context<Self>) {
+        self.sso_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.sso = None;
+        self.dialog = Some(Dialog::Login);
+        cx.notify();
+    }
+
+    fn finish_login(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.dialog, Some(Dialog::Login)) || self.busy {
+            return;
+        }
+        let user = self.login_user.read(cx).text.trim().to_string();
+        let pw = self.login_pw.read(cx).text.clone();
+        let code = self.login_code.read(cx).text.trim().to_string();
+        if user.is_empty() || pw.is_empty() {
+            self.dialog_error = Some("Enter your username and password".into());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.dialog_error = None;
+        let core = self.core.clone();
+        let job = self.core.rt.spawn(async move { core.login(&user, &pw, Some(&code)).await });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                use tether_proto::rendezvous::LoginResult;
+                match r {
+                    Ok(Ok(LoginResult::Ok { account, .. })) => {
+                        this.dialog = None;
+                        this.login_pw.update(cx, |f, cx| f.set("", cx));
+                        this.login_code.update(cx, |f, cx| f.set("", cx));
+                        this.toast(format!("Logged in as {account}"), cx);
+                    }
+                    Ok(Ok(LoginResult::NeedCode)) => {
+                        this.need_code = true;
+                        this.email_to = None;
+                        this.dialog_error = None;
+                    }
+                    Ok(Ok(LoginResult::NeedEmailCode { to })) => {
+                        this.need_code = true;
+                        this.dialog_error = None;
+                        this.email_to = Some(to);
+                    }
+                    Ok(Ok(LoginResult::Failed(e))) => this.dialog_error = Some(e),
+                    Ok(Err(e)) => this.dialog_error = Some(format!("{e:#}")),
+                    Err(_) => this.dialog_error = Some("something went wrong".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn logout(&mut self, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        let job = self.core.rt.spawn(async move { core.logout().await });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| match r {
+                Ok(Ok(())) => this.toast("Logged out", cx),
+                Ok(Err(e)) => this.toast(format!("{e:#}"), cx),
+                Err(_) => this.toast("Logged out", cx),
+            });
+        })
+        .detach();
+    }
+
+    fn open_change_id(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.core.state.lock().unwrap().id.clone().unwrap_or_default();
+        self.new_id.update(cx, |f, cx| f.set(id, cx));
+        self.dialog_error = None;
+        self.busy = false;
+        window.focus(&self.new_id.read(cx).focus.clone(), cx);
+        self.dialog = Some(Dialog::ChangeId);
+        cx.notify();
+    }
+
+    fn finish_change_id(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.dialog, Some(Dialog::ChangeId)) || self.busy {
+            return;
+        }
+        let new_id = self.new_id.read(cx).text.trim().to_string();
+        let current = self.core.state.lock().unwrap().id.clone();
+        if tether_proto::id::normalize(&new_id).is_some_and(|n| Some(&n) == current.as_ref()) {
+            self.dialog = None;
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.dialog_error = None;
+        let core = self.core.clone();
+        let job = self.core.rt.spawn(async move { core.change_id(&new_id).await });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match r {
+                    Ok(Ok(id)) => {
+                        this.dialog = None;
+                        this.toast(format!("Your ID is now {}", tether_proto::id::pretty(&id)), cx);
+                    }
+                    Ok(Err(e)) => this.dialog_error = Some(format!("{e:#}")),
+                    Err(_) => this.dialog_error = Some("something went wrong".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
         self.sync_cm(cx);
+        let (notice, personal) = {
+            let mut st = self.core.state.lock().unwrap();
+            (st.books.notice.take(), st.books.personal().map(|b| b.id))
+        };
+        if !self.book_chosen {
+            self.book = personal.map_or(Which::Local, Which::Server);
+        }
+        if let Some(n) = notice {
+            self.toast(n, cx);
+        }
         cx.notify();
+    }
+
+    // --- address books ---------------------------------------------------------
+
+    /// The address book the Address book tab shows, its contents and whether
+    /// it can be changed here. Falls back to this computer's own book when a
+    /// server book is gone (logged out, unshared).
+    fn shown_book(&self) -> (Which, Book, bool) {
+        if let Some((b, w)) = self.core.book(self.book).filter(|_| self.book != Which::Local) {
+            return (self.book, b, w);
+        }
+        let (b, w) = self.core.book(Which::Local).unwrap_or_default();
+        (Which::Local, b, w)
+    }
+
+    fn book_name(&self, w: Which) -> String {
+        match w {
+            Which::Local => "On this computer".into(),
+            Which::Server(id) => self.core.state.lock().unwrap().books.info(id).map(|b| b.name.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// Change the shown book; says why not in a toast.
+    fn edit_book(&mut self, ops: Vec<BookOp>, cx: &mut Context<Self>) -> bool {
+        let (w, _, writable) = self.shown_book();
+        if !writable {
+            self.toast("This address book is read-only for you", cx);
+            return false;
+        }
+        match self.core.book_apply(w, ops) {
+            Ok(()) => true,
+            Err(e) => {
+                self.toast(e, cx);
+                false
+            }
+        }
+    }
+
+    /// The tags in the order that gives them their colors in the list shown.
+    fn tag_order(&self) -> Vec<String> {
+        if self.peer_tab == PeerTab::AddressBook { self.shown_book().1.tags } else { self.core.cfg().tags }
+    }
+
+    /// A computer's name as the list shown has it.
+    fn alias_of(&self, id: &str) -> String {
+        if self.peer_tab == PeerTab::AddressBook {
+            if let Some(e) = self.shown_book().1.entry(id).filter(|e| !e.alias.is_empty()) {
+                return e.alias.clone();
+            }
+        }
+        self.core.cfg().peers.get(id).map(|p| p.alias.clone()).unwrap_or_default()
+    }
+
+    /// The menu that picks the address book (when logged in to an account).
+    fn book_menu(&mut self, at: gpui::Point<gpui::Pixels>) {
+        let (cur, _, _) = self.shown_book();
+        let (list, me) = {
+            let st = self.core.state.lock().unwrap();
+            (st.books.list.clone(), st.account.clone().unwrap_or_default())
+        };
+        let mut items = vec![MenuItem::new("On this computer", |this: &mut Self, _, _| {
+            this.book = Which::Local;
+            this.book_chosen = true;
+            this.tag_filter.clear();
+        })
+        .checked(cur == Which::Local)];
+        for (n, b) in list.into_iter().enumerate() {
+            let w = Which::Server(b.id);
+            let label = match (b.personal || b.owner == me, b.writable) {
+                (true, _) => b.name.clone(),
+                (false, true) => format!("{} (shared by {})", b.name, b.owner),
+                (false, false) => format!("{} (shared by {}, read-only)", b.name, b.owner),
+            };
+            items.push(
+                MenuItem::new(label, move |this: &mut Self, _, _| {
+                    this.book = w;
+                    this.book_chosen = true;
+                    this.tag_filter.clear();
+                })
+                .checked(cur == w),
+            );
+            if n == 0 {
+                // A line between this computer's book and the server's.
+                let i = items.pop().unwrap();
+                items.push(i.divider());
+            }
+        }
+        self.menu = Some(Menu { at, items });
     }
 
     /// Show the connection window while someone is connected or asking.
@@ -189,7 +606,7 @@ impl MainWindow {
                 }
             }
             (true, None) => {
-                let (w, h) = (320., 520.);
+                let (w, h) = (320., 600.);
                 let bounds = match cx.primary_display() {
                     Some(d) => {
                         let b = d.bounds();
@@ -201,7 +618,7 @@ impl MainWindow {
                 let task = cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        titlebar: Some(TitlebarOptions { title: Some("Tether: Connection".into()), ..Default::default() }),
+                        titlebar: Some(TitlebarOptions { title: Some(format!("{}: Connection", brand::name()).into()), ..Default::default() }),
                         window_min_size: Some(size(px(280.), px(420.))),
                         ..Default::default()
                     },
@@ -251,6 +668,10 @@ impl MainWindow {
     }
 
     fn open_settings(&mut self, section: Section, cx: &mut Context<Self>) {
+        if self.core.cfg().settings_hidden() {
+            self.toast("Settings are managed by your organization", cx);
+            return;
+        }
         self.settings_open = true;
         self.page = Page::Settings;
         self.section = section;
@@ -262,7 +683,15 @@ impl MainWindow {
     fn finish_rename(&mut self, cx: &mut Context<Self>) {
         let Some(Dialog::Rename(id)) = self.dialog.take() else { return };
         let name = self.rename.update(cx, |f, cx| f.take(cx)).trim().to_string();
-        self.core.update_cfg(|c| c.peers.entry(id).or_default().alias = name);
+        let (w, book, _) = self.shown_book();
+        match book.entry(&id).cloned() {
+            // A server book keeps its own names.
+            Some(mut e) if self.peer_tab == PeerTab::AddressBook && w != Which::Local => {
+                e.alias = name;
+                self.edit_book(vec![BookOp::Upsert(e)], cx);
+            }
+            _ => self.core.update_cfg(|c| c.peers.entry(id).or_default().alias = name),
+        }
         cx.notify();
     }
 
@@ -293,15 +722,28 @@ impl MainWindow {
         };
         let alias = self.book_alias.update(cx, |f, cx| f.take(cx)).trim().to_string();
         let tags = std::mem::take(&mut self.pick_tags);
-        self.core.update_cfg(|c| c.book_add(&id, (!alias.is_empty()).then_some(alias.as_str()), &tags));
+        let (w, book, _) = self.shown_book();
+        let mut e = book.entry(&id).cloned().unwrap_or(BookEntry { id: id.clone(), ..Default::default() });
+        if !alias.is_empty() {
+            e.alias = alias;
+        }
+        for t in tags {
+            if !e.tags.contains(&t) {
+                e.tags.push(t);
+            }
+        }
+        if !self.edit_book(vec![BookOp::Upsert(e)], cx) {
+            return;
+        }
         self.book_id.update(cx, |f, cx| f.set("", cx));
         self.dialog = None;
         self.peer_tab = PeerTab::AddressBook;
-        self.toast(format!("Added {} to the address book", tether_proto::id::pretty(&id)), cx);
+        let to = if w == Which::Local { "the address book".to_string() } else { format!("\"{}\"", self.book_name(w)) };
+        self.toast(format!("Added {} to {to}", tether_proto::id::pretty(&id)), cx);
     }
 
     fn open_tags(&mut self, id: String, cx: &mut Context<Self>) {
-        self.pick_tags = self.core.cfg().peers.get(&id).map(|p| p.tags.clone()).unwrap_or_default();
+        self.pick_tags = self.shown_book().1.entry(&id).map(|e| e.tags.clone()).unwrap_or_default();
         self.tag_name.update(cx, |f, cx| f.set("", cx));
         self.dialog = Some(Dialog::EditTags(id));
         cx.notify();
@@ -314,15 +756,13 @@ impl MainWindow {
         match self.dialog.take() {
             Some(Dialog::NewTag) => {
                 if !name.is_empty() {
-                    self.core.update_cfg(|c| {
-                        if !c.tags.contains(&name) {
-                            c.tags.push(name.clone());
-                        }
-                    });
+                    self.edit_book(vec![BookOp::AddTag(name)], cx);
                 }
             }
             Some(Dialog::RenameTag(old)) => {
-                self.core.update_cfg(|c| c.tag_rename(&old, &name));
+                if !self.edit_book(vec![BookOp::RenameTag { from: old.clone(), to: name.clone() }], cx) {
+                    return;
+                }
                 for t in &mut self.tag_filter {
                     if *t == old {
                         *t = name.clone();
@@ -330,12 +770,7 @@ impl MainWindow {
                 }
             }
             Some(d @ (Dialog::EditTags(_) | Dialog::AddToBook)) => {
-                if !name.is_empty() {
-                    self.core.update_cfg(|c| {
-                        if !c.tags.contains(&name) {
-                            c.tags.push(name.clone());
-                        }
-                    });
+                if !name.is_empty() && self.edit_book(vec![BookOp::AddTag(name.clone())], cx) {
                     if !self.pick_tags.contains(&name) {
                         self.pick_tags.push(name);
                     }
@@ -351,11 +786,11 @@ impl MainWindow {
     fn save_tags(&mut self, cx: &mut Context<Self>) {
         let Some(Dialog::EditTags(id)) = self.dialog.take() else { return };
         let tags = std::mem::take(&mut self.pick_tags);
-        self.core.update_cfg(|c| {
-            let order = c.tags.clone();
-            let p = c.peers.entry(id).or_default();
-            p.tags = order.into_iter().filter(|t| tags.contains(t)).collect();
-        });
+        let (_, book, _) = self.shown_book();
+        if let Some(mut e) = book.entry(&id).cloned() {
+            e.tags = book.tags.iter().filter(|t| tags.contains(t)).cloned().collect();
+            self.edit_book(vec![BookOp::Upsert(e)], cx);
+        }
         cx.notify();
     }
 
@@ -381,14 +816,14 @@ impl MainWindow {
 
     fn tab_bar(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
-            .h(px(32.))
+            .h(px(40.))
             .flex_none()
             .flex()
             .items_center()
             .bg(c(t.pane))
             .border_b_1()
             .border_color(c(t.border))
-            .child(div().px_3().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(c(ACCENT)).child("tether"))
+            .child(div().px_4().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::BOLD).text_color(c(t.accent)).child(if brand::custom() { brand::name() } else { "tether".into() }))
             .child(tab(t, "tab-home", "house", "Home", self.page == Page::Home).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.page = Page::Home;
                 cx.notify();
@@ -400,7 +835,7 @@ impl MainWindow {
                         this.page = Page::Settings;
                         cx.notify();
                     }))
-                    .child(icon_button(t, "close-settings", "x", 12.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(close_button(t, "close-settings").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.settings_open = false;
                         this.page = Page::Home;
@@ -414,15 +849,15 @@ impl MainWindow {
     // --- home --------------------------------------------------------------
 
     fn left_pane(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
-        let (id, otp) = {
+        let (id, otp, account) = {
             let st = self.core.state.lock().unwrap();
-            (st.id.clone(), st.otp.clone())
+            (st.id.clone(), st.otp.clone(), st.account.clone())
         };
         let cfg = self.core.cfg();
         let id_text = id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| "...".into());
         let raw = id.clone().unwrap_or_default();
-        let label = |s: &'static str| div().text_size(px(14.)).text_color(ca(t.text & 0xffffff, 0x80)).child(s);
-        let bar = |h: f32| div().w(px(2.)).h(px(h)).mt(px(5.)).bg(c(ACCENT)).flex_none();
+        let label = |s: &'static str| div().text_size(px(font::LABEL_LARGE)).font_weight(FontWeight::MEDIUM).text_color(c(t.muted)).child(s);
+        let bar = |h: f32| div().w(px(3.)).h(px(h)).mt(px(5.)).rounded_full().bg(c(t.accent)).flex_none();
 
         let id_board = div()
             .ml(px(20.))
@@ -452,8 +887,11 @@ impl MainWindow {
                                             cx.write_to_clipboard(ClipboardItem::new_string(id));
                                             this.toast("Copied", cx);
                                         }),
-                                        MenuItem::new("Settings", |this: &mut Self, _, cx| this.open_settings(Section::General, cx)),
-                                    ],
+                                        MenuItem::new("Change ID", |this: &mut Self, window, cx| this.open_change_id(window, cx)),
+                                    ]
+                                    .into_iter()
+                                    .chain((!this.core.cfg().settings_hidden()).then(|| MenuItem::new("Settings", |this: &mut Self, _, cx| this.open_settings(Section::General, cx))))
+                                    .collect(),
                                 });
                                 cx.notify();
                             }))),
@@ -461,7 +899,7 @@ impl MainWindow {
                     .child(
                         div()
                             .id("my-id")
-                            .text_size(px(22.))
+                            .text_size(px(font::TITLE_LARGE))
                             .text_color(c(t.text))
                             .cursor_pointer()
                             .child(id_text)
@@ -495,10 +933,10 @@ impl MainWindow {
                                 div()
                                     .id("my-otp")
                                     .flex_1()
-                                    .text_size(px(15.))
+                                    .text_size(px(font::TITLE_MEDIUM))
                                     .text_color(c(t.text))
                                     .cursor_pointer()
-                                    .child(if cfg.accept == Accept::Click { "-".to_string() } else { otp })
+                                    .child(if cfg.accept_mode() == Accept::Click || otp.is_empty() { "-".to_string() } else { otp })
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(otp_copy.clone()));
                                         this.toast("Password copied", cx);
@@ -521,8 +959,18 @@ impl MainWindow {
             .bg(c(t.pane))
             .flex()
             .flex_col()
-            // Logo spot (the plain name until there is a logo).
-            .child(div().pt(px(26.)).pl(px(20.)).text_size(px(26.)).font_weight(FontWeight::BOLD).text_color(c(ACCENT)).child("tether"))
+            // Logo spot: a custom client's logo, else its name.
+            .child(match brand::logo() {
+                Some(logo) => div().pt(px(22.)).pl(px(20.)).pr(px(16.)).child(gpui::img(logo).max_w(px(164.)).max_h(px(48.)).object_fit(gpui::ObjectFit::Contain)),
+                None => div()
+                    .pt(px(26.))
+                    .pl(px(20.))
+                    .pr(px(12.))
+                    .text_size(px(if brand::custom() { 22. } else { 28. }))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(c(t.accent))
+                    .child(if brand::custom() { brand::name() } else { "tether".into() }),
+            })
             .child(
                 div()
                     .pl(px(20.))
@@ -532,11 +980,15 @@ impl MainWindow {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(div().text_size(px(19.)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child("Your Desktop"))
-                    .child(div().text_size(px(12.)).text_color(c(t.muted)).child("Your desktop can be accessed with this ID and password.")),
+                    .child(div().text_size(px(font::TITLE_LARGE)).text_color(c(t.text)).child("Your Desktop"))
+                    .child(div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child(if self.core.host_mode {
+                        "Your desktop can be accessed with this ID and password."
+                    } else {
+                        "Another Tether process (the service or tether host) shares this desktop. Connect with its permanent password."
+                    })),
             )
             .child(id_board)
-            .child(pw_board)
+            .when(self.core.host_mode, |d| d.child(pw_board))
             .when(cfg.permanent.is_some(), |d| {
                 d.child(
                     div()
@@ -547,9 +999,56 @@ impl MainWindow {
                         .text_size(px(12.))
                         .text_color(c(t.muted))
                         .child(icon("lock", 12., t.muted))
-                        .child(div().flex_1().min_w_0().child("A permanent password is set")),
+                        .child(div().flex_1().min_w_0().child(if cfg.permanent_managed {
+                            "Your organization set a permanent password"
+                        } else {
+                            "A permanent password is set"
+                        })),
                 )
             })
+            .when(!cfg.incoming_allowed(), |d| {
+                d.child(
+                    div()
+                        .mx(px(20.))
+                        .mt_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(12.))
+                        .text_color(c(t.err))
+                        .child(icon("shield-check", 12., t.err))
+                        .child(div().flex_1().min_w_0().child("Incoming sessions are turned off by your organization")),
+                )
+            })
+            .child(div().flex_1())
+            // Who this computer is logged in as on the server (or a way to log in).
+            .child(
+                div()
+                    .id("account-chip")
+                    .mx(px(12.))
+                    .mb(px(12.))
+                    .px(px(8.))
+                    .h(px(40.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(t.hover))
+                    .child(icon("user-round", 22., if account.is_some() { t.accent } else { t.muted }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(font::LABEL_LARGE))
+                            .text_color(c(if account.is_some() { t.text } else { t.muted }))
+                            .child(account.clone().unwrap_or_else(|| "Not logged in".into())),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_settings(Section::Account, cx))),
+            )
     }
 
     fn connect_box(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
@@ -558,9 +1057,9 @@ impl MainWindow {
             .pt(px(24.))
             .px(px(20.))
             .pb(px(22.))
-            .rounded(px(13.))
-            .border_1()
-            .border_color(c(t.pane))
+            .rounded(px(shape::MEDIUM))
+            .bg(c(t.surface_low))
+            .shadow(elevation::level(1))
             .flex()
             .flex_col()
             .child(
@@ -569,7 +1068,7 @@ impl MainWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_size(px(19.)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child("Control Remote Desktop")),
+                    .child(div().text_size(px(font::TITLE_LARGE)).text_color(c(t.text)).child("Control Remote Desktop")),
             )
             .child(self.connect_id.clone())
             .child(
@@ -583,18 +1082,8 @@ impl MainWindow {
                         this.connect(SessionKind::Control, cx)
                     })))
                     .child(
-                        div()
-                            .id("connect-more")
-                            .size(px(28.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(c(t.border))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(c(t.hover)))
-                            .child(icon("ellipsis", 16., t.muted))
+                        icon_button(t, "connect-more", "ellipsis", 16.)
+                            .variant(IconButtonVariant::Outlined)
                             .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
                                 this.menu = Some(Menu {
                                     at: ev.position(),
@@ -680,10 +1169,20 @@ impl MainWindow {
             PeerTab::Recent => cfg.recent.iter().map(|id| (id.clone(), cfg.peers.get(id).cloned().unwrap_or_default())).collect(),
             PeerTab::Favorites => cfg.peers.iter().filter(|(_, p)| p.favorite).map(|(i, p)| (i.clone(), p.clone())).collect(),
             PeerTab::Discovered => self.discovered.clone(),
-            PeerTab::AddressBook => cfg
-                .book
-                .iter()
-                .map(|id| (id.clone(), cfg.peers.get(id).cloned().unwrap_or_default()))
+            PeerTab::AddressBook => self
+                .shown_book()
+                .1
+                .entries
+                .into_iter()
+                .map(|e| {
+                    // What this computer knows of it (name, OS), with the book's name and tags.
+                    let mut p = cfg.peers.get(&e.id).cloned().unwrap_or_default();
+                    if !e.alias.is_empty() {
+                        p.alias = e.alias;
+                    }
+                    p.tags = e.tags;
+                    (e.id, p)
+                })
                 .filter(|(_, p)| self.tag_filter.is_empty() || p.tags.iter().any(|t| self.tag_filter.contains(t)))
                 .collect(),
         };
@@ -717,7 +1216,7 @@ impl MainWindow {
                     move |_, _, cx| super::open_session(cx, id.clone(), String::new(), SessionKind::Tunnel)
                 }),
                 MenuItem::new("Rename", move |this: &mut Self, window, cx| {
-                    let alias = this.core.cfg().peers.get(&d).map(|p| p.alias.clone()).unwrap_or_default();
+                    let alias = this.alias_of(&d);
                     this.rename.update(cx, |f, cx| {
                         f.set(alias, cx);
                         f.select_all(cx);
@@ -735,15 +1234,26 @@ impl MainWindow {
                 MenuItem::new("Remove", move |this: &mut Self, _, _| this.dialog = Some(Dialog::Remove(f.clone()))).danger(),
             ],
         });
+        let (w, book, writable) = self.shown_book();
+        let book_label = if w == Which::Local { "Add to address book".to_string() } else { format!("Add to \"{}\"", self.book_name(w)) };
         let items = &mut self.menu.as_mut().unwrap().items;
         let (g, h) = (id.clone(), id.clone());
         if self.peer_tab == PeerTab::AddressBook {
             // Address book: tags, and Remove takes it out of the book only.
-            items.insert(5, MenuItem::new("Edit tags", move |this: &mut Self, _, cx| this.open_tags(g.clone(), cx)));
+            // A book shared read-only can't be changed here.
             items.pop();
-            items.push(MenuItem::new("Remove from address book", move |this: &mut Self, _, _| this.dialog = Some(Dialog::Unbook(h.clone()))).danger());
-        } else if !cfg.book.contains(&id) {
-            items.insert(5, MenuItem::new("Add to address book", move |this: &mut Self, window, cx| this.open_add(Some(g.clone()), window, cx)));
+            if writable {
+                items.insert(5, MenuItem::new("Edit tags", move |this: &mut Self, _, cx| this.open_tags(g.clone(), cx)));
+                items.push(MenuItem::new("Remove from address book", move |this: &mut Self, _, _| this.dialog = Some(Dialog::Unbook(h.clone()))).danger());
+            } else {
+                // "Rename" names it in the book, which is read-only.
+                // (A divider goes above its item.)
+                items.remove(4);
+                let fav = items.remove(4);
+                items.insert(4, fav.divider());
+            }
+        } else if writable && book.entry(&id).is_none() {
+            items.insert(5, MenuItem::new(book_label, move |this: &mut Self, window, cx| this.open_add(Some(g.clone()), window, cx)));
         }
         if !known.macs.is_empty() {
             let name = Self::peer_label(&id, &known);
@@ -762,14 +1272,16 @@ impl MainWindow {
             tabs = tabs.child(
                 div()
                     .id(("peer-tab", n))
-                    .h(px(32.))
-                    .px(px(6.))
+                    .relative()
+                    .h(px(40.))
+                    .px(px(10.))
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .border_b_2()
-                    .border_color(if sel { c(ACCENT) } else { gpui::transparent_black() })
-                    .child(icon(ic, 18., if sel { ACCENT } else { t.muted }))
+                    .rounded_t(px(shape::SMALL))
+                    .hover(move |s| s.bg(t.hover))
+                    .child(icon(ic, 20., if sel { t.accent } else { t.muted }))
+                    .when(sel, |d| d.child(indicator(t)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.peer_tab = pt;
                         if pt == PeerTab::Discovered {
@@ -780,11 +1292,57 @@ impl MainWindow {
             );
         }
         let title = PEER_TABS.iter().find(|p| p.0 == self.peer_tab).map(|p| p.2).unwrap_or("");
+        let in_book = self.peer_tab == PeerTab::AddressBook;
+        let (shown, _, writable) = self.shown_book();
+        // Logged in: the title picks the book (this computer's or the server's).
+        let has_books = !self.core.state.lock().unwrap().books.list.is_empty();
+        let title_el = if in_book && has_books {
+            div()
+                .id("book-pick")
+                .ml_2()
+                .h(px(32.))
+                .pl(px(8.))
+                .pr(px(4.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(shape::SMALL))
+                .cursor_pointer()
+                .hover(move |d| d.bg(t.hover))
+                .child(div().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child(self.book_name(shown)))
+                .child(icon("chevron-down", 18., t.muted))
+                .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                    this.book_menu(ev.position());
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            div().ml_3().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child(title).into_any_element()
+        };
+        let read_only = in_book && !writable;
         let actions = div()
             .flex()
             .items_center()
             .gap_1()
-            .when(self.peer_tab == PeerTab::AddressBook, |d| {
+            .when(read_only, |d| {
+                d.child(
+                    div()
+                        .h(px(24.))
+                        .px_2()
+                        .mr_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded(px(shape::SMALL))
+                        .border_1()
+                        .border_color(c(t.border))
+                        .text_size(px(font::LABEL_MEDIUM))
+                        .text_color(c(t.muted))
+                        .child(icon("lock", 12., t.muted))
+                        .child("Read-only"),
+                )
+            })
+            .when(in_book && writable, |d| {
                 d.child(icon_button(t, "book-add", "plus", 16.).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_add(None, window, cx))))
             })
             .child(icon_button(t, "peers-refresh", "rotate-cw", 16.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -832,7 +1390,8 @@ impl MainWindow {
                 PeerTab::Discovered if self.scanning => "Looking for computers on this network…",
                 PeerTab::Discovered => "No tether computers answered on this network.",
                 PeerTab::AddressBook if !self.tag_filter.is_empty() => "No computers have these tags.",
-                PeerTab::AddressBook => "Your address book is empty. Add a computer with the + button.",
+                PeerTab::AddressBook if read_only => "Nothing in this shared address book yet.",
+                PeerTab::AddressBook => "This address book is empty. Add a computer with the + button.",
             };
             body = body.child(
                 div()
@@ -841,8 +1400,8 @@ impl MainWindow {
                     .flex_col()
                     .items_center()
                     .gap_2()
-                    .child(icon(PEER_TABS.iter().find(|p| p.0 == self.peer_tab).map(|p| p.1).unwrap_or("clock"), 40., t.hint))
-                    .child(div().text_size(px(13.)).text_color(c(t.hint)).child(msg)),
+                    .child(icon(PEER_TABS.iter().find(|p| p.0 == self.peer_tab).map(|p| p.1).unwrap_or("clock"), 48., t.hint))
+                    .child(div().text_size(px(font::BODY_MEDIUM)).text_color(c(t.muted)).child(msg)),
             );
         } else if self.grid {
             let mut wrap = div().flex().flex_wrap().gap(px(12.));
@@ -869,7 +1428,7 @@ impl MainWindow {
                     .items_center()
                     .pr(px(12.))
                     .child(tabs)
-                    .child(div().ml_2().text_size(px(13.)).text_color(c(t.muted)).child(title))
+                    .child(title_el)
                     .child(div().flex_1())
                     .when(self.searching, |d| d.child(div().w(px(200.)).mr_1().child(self.search.clone())))
                     .child(actions),
@@ -882,54 +1441,49 @@ impl MainWindow {
     }
 
     /// The address book's tag list: click to filter, menu to rename or delete.
-    fn tag_pane(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
-        let all_tags = self.core.cfg().tags;
+    fn tag_pane(&mut self, t: Theme, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let (_, book, writable) = self.shown_book();
+        let all_tags = book.tags;
         let mut wrap = div().flex().flex_wrap().gap(px(6.));
         for (n, tag) in all_tags.clone().into_iter().enumerate() {
             let on = self.tag_filter.contains(&tag);
             let (a, b) = (tag.clone(), tag.clone());
+            let color = tag_color(&tag, &all_tags);
             wrap = wrap.child(
                 div()
                     .id(("tag", n))
-                    .h(px(24.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded(px(12.))
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .when(on, |d| d.bg(c(ACCENT)).text_color(gpui::white()))
-                    .when(!on, |d| d.bg(c(t.pane)).text_color(c(t.text)).hover(move |s| s.bg(c(t.hover))))
-                    .child(div().size(px(8.)).rounded_full().bg(tag_color(&tag, &all_tags)))
-                    .child(tag)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(tag_chip(("tag-chip", n), tag, color, on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(i) = this.tag_filter.iter().position(|t| *t == a) {
                             this.tag_filter.remove(i);
                         } else {
                             this.tag_filter.push(a.clone());
                         }
                         cx.notify();
-                    }))
+                    })))
                     .on_mouse_down(
                         gpui::MouseButton::Right,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                            this.tag_menu(b.clone(), ev.position);
-                            cx.notify();
+                            if writable {
+                                this.tag_menu(b.clone(), ev.position);
+                                cx.notify();
+                            }
                         }),
                     ),
             );
         }
         let any = !self.tag_filter.is_empty();
         div()
+            .id("tag-pane")
             .w(px(180.))
             .flex_none()
+            .min_h_0()
+            .overflow_y_scroll()
             .mt_2()
+            .mb_3()
             .mr(px(12.))
-            .p_2()
-            .rounded(px(5.))
-            .border_1()
-            .border_color(c(t.border))
+            .p(px(12.))
+            .rounded(px(shape::MEDIUM))
+            .bg(c(t.surface_low))
             .flex()
             .flex_col()
             .gap_2()
@@ -937,22 +1491,27 @@ impl MainWindow {
                 div()
                     .flex()
                     .items_center()
-                    .child(div().flex_1().text_size(px(13.)).text_color(c(t.muted)).child("Tags"))
-                    .child(icon_button(t, "tags-menu", "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                        let mut items = vec![MenuItem::new("Add tag", |this: &mut Self, window, cx| {
-                            this.tag_name.update(cx, |f, cx| f.set("", cx));
-                            window.focus(&this.tag_name.read(cx).focus.clone(), cx);
-                            this.dialog = Some(Dialog::NewTag);
-                        })];
+                    .child(div().flex_1().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child("Tags"))
+                    .when(writable || any, |d| d.child(icon_button(t, "tags-menu", "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        let mut items = Vec::new();
+                        if writable {
+                            items.push(MenuItem::new("Add tag", |this: &mut Self, window, cx| {
+                                this.tag_name.update(cx, |f, cx| f.set("", cx));
+                                window.focus(&this.tag_name.read(cx).focus.clone(), cx);
+                                this.dialog = Some(Dialog::NewTag);
+                            }));
+                        }
                         if any {
                             items.push(MenuItem::new("Unselect all tags", |this: &mut Self, _, _| this.tag_filter.clear()));
                         }
-                        this.menu = Some(Menu { at: ev.position(), items });
+                        if !items.is_empty() {
+                            this.menu = Some(Menu { at: ev.position(), items });
+                        }
                         cx.notify();
-                    }))),
+                    })))),
             )
             .child(wrap)
-            .when(self.core.cfg().tags.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(c(t.hint)).child("No tags yet")))
+            .when(all_tags.is_empty(), |d| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child("No tags yet")))
     }
 
     fn peer_label(id: &str, p: &Peer) -> String {
@@ -974,20 +1533,20 @@ impl MainWindow {
             _ => String::new(),
         };
         let top = peer_color(&id, &p.os).opacity(0.5);
-        let all_tags = self.core.cfg().tags;
+        let all_tags = self.tag_order();
         let (cid, mid) = (id.clone(), id.clone());
         div()
             .id(("peer", n))
             .w(px(220.))
             .h(px(140.))
-            .rounded(px(5.))
+            .rounded(px(shape::MEDIUM))
             .overflow_hidden()
-            .border_1()
-            .border_color(c(t.border))
+            .bg(c(t.surface_low))
+            .shadow(elevation::level(1))
             .flex()
             .flex_col()
             .cursor_pointer()
-            .hover(|s| s.border_color(c(ACCENT)))
+            .hover(|s| s.shadow(elevation::level(2)))
             .on_click(cx.listener(move |_, ev: &ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
                     super::open_session(cx, cid.clone(), String::new(), SessionKind::Control);
@@ -1007,16 +1566,16 @@ impl MainWindow {
             )
             .child(
                 div()
-                    .h(px(36.))
-                    .px_2()
-                    .bg(c(t.pane))
+                    .h(px(40.))
+                    .pl(px(12.))
+                    .pr(px(4.))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { OK } else { t.hint })))
-                    .child(div().flex_1().overflow_hidden().text_size(px(14.)).text_color(c(t.text)).child(Self::peer_label(&id, &p)))
+                    .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { t.ok } else { t.hint })))
+                    .child(div().flex_1().overflow_hidden().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child(Self::peer_label(&id, &p)))
                     .children(p.tags.iter().take(4).map(|tag| div().size(px(8.)).rounded_full().bg(tag_color(tag, &all_tags))))
-                    .when(p.favorite, |d| d.child(icon("star", 12., WARN)))
+                    .when(p.favorite, |d| d.child(icon_filled("star", 16., t.warn)))
                     .child(icon_button(t, ("peer-menu", n), "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.peer_menu(mid.clone(), ev.position());
@@ -1027,45 +1586,45 @@ impl MainWindow {
 
     fn peer_row(&mut self, t: Theme, n: usize, id: String, p: Peer, cx: &mut Context<Self>) -> impl IntoElement {
         let who = if p.hostname.is_empty() { String::new() } else { format!("{}@{}", p.username, p.hostname) };
-        let all_tags = self.core.cfg().tags;
+        let all_tags = self.tag_order();
         let (cid, mid) = (id.clone(), id.clone());
         div()
             .id(("peer-row", n))
-            .h(px(46.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(c(t.border))
+            .h(px(48.))
+            .rounded(px(shape::MEDIUM))
+            .bg(c(t.surface_low))
             .flex()
             .items_center()
             .gap_3()
             .pr_1()
             .overflow_hidden()
             .cursor_pointer()
-            .hover(|s| s.border_color(c(ACCENT)))
+            .hover(move |s| s.bg(c(t.surface_high)))
             .on_click(cx.listener(move |_, ev: &ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
                     super::open_session(cx, cid.clone(), String::new(), SessionKind::Control);
                 }
             }))
-            .child(div().w(px(46.)).h_full().bg(peer_color(&id, &p.os).opacity(0.5)).flex().items_center().justify_center().child(icon(Self::os_icon(&p.os), 22., 0xffffff)))
-            .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { OK } else { t.hint })))
+            .child(div().w(px(48.)).h_full().bg(peer_color(&id, &p.os).opacity(0.5)).flex().items_center().justify_center().child(icon(Self::os_icon(&p.os), 22., 0xffffff)))
+            .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { t.ok } else { t.hint })))
             .child(div().w(px(160.)).text_size(px(14.)).text_color(c(t.text)).child(Self::peer_label(&id, &p)))
             .child(div().flex_1().text_size(px(12.)).text_color(c(t.muted)).child(who))
             .children(p.tags.iter().take(3).map(|tag| {
                 div()
-                    .h(px(20.))
+                    .h(px(24.))
                     .px_2()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .rounded(px(10.))
-                    .bg(c(t.pane))
-                    .text_size(px(11.))
-                    .text_color(c(t.text))
+                    .rounded(px(shape::SMALL))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .text_size(px(font::LABEL_MEDIUM))
+                    .text_color(c(t.muted))
                     .child(div().size(px(6.)).rounded_full().bg(tag_color(tag, &all_tags)))
                     .child(tag.clone())
             }))
-            .when(p.favorite, |d| d.child(icon("star", 12., WARN)))
+            .when(p.favorite, |d| d.child(icon_filled("star", 16., t.warn)))
             .child(icon_button(t, ("peer-row-menu", n), "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 this.peer_menu(mid.clone(), ev.position());
@@ -1076,21 +1635,21 @@ impl MainWindow {
     fn status_bar(&self, t: Theme) -> Div {
         let link = self.core.state.lock().unwrap().link.clone();
         let (dot, label) = match &link {
-            Link::Online => (OK, "Ready".to_string()),
-            Link::Connecting => (WARN, "Connecting to the server…".to_string()),
-            Link::Offline(e) => (ERR, format!("Not ready. Please check your connection ({e})")),
+            Link::Online => (t.ok, "Ready".to_string()),
+            Link::Connecting => (t.warn, "Connecting to the server…".to_string()),
+            Link::Offline(e) => (t.err, format!("Not ready. Please check your connection ({e})")),
         };
         div()
             .h(px(40.))
             .flex_none()
             .border_t_1()
-            .border_color(c(t.pane))
+            .border_color(c(t.border))
             .px(px(12.))
             .flex()
             .items_center()
             .gap(px(8.))
             .child(div().size(px(8.)).rounded_full().bg(c(dot)).flex_none())
-            .child(div().text_size(px(13.)).text_color(c(t.text)).overflow_hidden().child(label))
+            .child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
     }
 
     fn home(&mut self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1131,33 +1690,38 @@ impl MainWindow {
             .w_full()
             .max_w(px(560.))
             .p(px(16.))
-            .rounded(px(6.))
-            .bg(c(t.bg))
-            .border_1()
-            .border_color(c(t.border))
+            .rounded(px(shape::MEDIUM))
+            .bg(c(t.pane))
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c(t.text)).mb_1().child(title.to_string()))
+            .child(div().text_size(px(font::TITLE_MEDIUM)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).mb_1().child(title.to_string()))
     }
 
     fn settings(&mut self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut nav = div().w(px(200.)).flex_none().h_full().bg(c(t.pane)).pt_3().flex().flex_col();
+        let mut nav = div().w(px(200.)).flex_none().h_full().bg(c(t.pane)).pt_3().px(px(12.)).flex().flex_col().gap(px(2.));
         for (n, (s, ic, label)) in SECTIONS.into_iter().enumerate() {
             let sel = self.section == s;
             nav = nav.child(
                 div()
                     .id(("section", n))
-                    .h(px(40.))
-                    .px(px(20.))
+                    .h(px(48.))
+                    .px(px(16.))
                     .flex()
                     .items_center()
                     .gap_3()
+                    .rounded_full()
                     .cursor_pointer()
-                    .when(sel, |d| d.bg(c(t.bg)))
-                    .hover(move |d| d.bg(c(t.hover)))
-                    .child(icon(ic, 18., if sel { ACCENT } else { t.muted }))
-                    .child(div().text_size(px(14.)).text_color(c(if sel { ACCENT } else { t.text })).child(label))
+                    .when(sel, |d| d.bg(c(t.tonal)))
+                    .hover(move |d| d.bg(if sel { c(t.tonal).blend(t.hover) } else { t.hover }))
+                    .child(if sel { icon_filled(ic, 22., t.on_tonal) } else { icon(ic, 22., t.muted) })
+                    .child(
+                        div()
+                            .text_size(px(font::LABEL_LARGE))
+                            .font_weight(if sel { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                            .text_color(c(if sel { t.on_tonal } else { t.muted }))
+                            .child(label),
+                    )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.section = s;
                         cx.notify();
@@ -1165,20 +1729,174 @@ impl MainWindow {
             );
         }
         let cfg = self.core.cfg();
-        let mut body = div().id("settings-body").flex_1().min_w_0().h_full().overflow_y_scroll().bg(c(t.pane)).p(px(20.)).flex().flex_col().gap_4();
-        let muted = |s: String| div().text_size(px(12.)).text_color(c(t.muted)).child(s);
+        let mut body = div().id("settings-body").flex_1().min_w_0().h_full().overflow_y_scroll().bg(c(t.bg)).p(px(20.)).flex().flex_col().gap_4();
+        let muted = |s: String| div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child(s);
+        // Settings the server's strategy sets can't be changed here; with
+        // "lock settings" none of the ones below can.
+        let locked = cfg.locked();
+        let m = cfg.managed.clone();
+        let managed_note = |what: &str| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(font::BODY_SMALL))
+                .text_color(c(t.accent))
+                .child(icon("lock", 12., t.accent))
+                .child(format!("{what} managed by your organization"))
+        };
+        if cfg.is_managed() && self.section != Section::About {
+            let row = |k: &str, v: String| {
+                div()
+                    .flex()
+                    .gap_3()
+                    .text_size(px(font::BODY_SMALL))
+                    .child(div().w(px(200.)).flex_none().text_color(c(t.muted)).child(k.to_string()))
+                    .child(div().flex_1().text_color(c(t.text)).child(v))
+            };
+            let yes = |b: bool| if b { "Yes".to_string() } else { "No".to_string() };
+            let mut card = Self::card(t, "Managed by your organization").child(muted(
+                if locked {
+                    "Your organization's server sets these, and has locked this computer's settings."
+                } else {
+                    "Your organization's server sets these. The rest you can change here."
+                }
+                .into(),
+            ));
+            if let Some(v) = m.allow_incoming {
+                card = card.child(row("Incoming sessions", if v { "Allowed".into() } else { "Turned off".into() }));
+            }
+            if m.accept_mode.is_some() {
+                card = card.child(row("Accept sessions", match cfg.accept_mode() {
+                    Accept::Password => "With a password".into(),
+                    Accept::Click => "With a click".into(),
+                    Accept::Both => "With a password or a click".into(),
+                }));
+            }
+            if cfg.permanent_managed {
+                card = card.child(row("Permanent password", "Set by your organization".into()));
+            }
+            if let Some(n) = m.otp_length {
+                card = card.child(row("One-time password", if n == 0 { "Off".into() } else { format!("{n} characters") }));
+            }
+            if let Some(v) = m.require_login {
+                card = card.child(row("Only people logged in to the server", yes(v)));
+            }
+            if let Some(v) = m.allow_direct {
+                card = card.child(row("Direct IP access", if v { "Allowed".into() } else { "Off".into() }));
+            }
+            if let Some(v) = m.always_notify {
+                card = card.child(row("Always ask before letting someone in", yes(v)));
+            }
+            if let Some(v) = m.preauthorized {
+                card = card.child(row("Access rules skip the password", yes(v)));
+            }
+            if m.max_quality.is_some() || m.max_fps.is_some() {
+                let (q, f) = cfg.quality_cap();
+                card = card.child(row("Image", format!("At most {q}% quality, {f} frames a second")));
+            }
+            if let Some(p) = m.perms {
+                let off: Vec<&str> = p.fields().iter().filter(|f| !f.2).map(|f| f.1).collect();
+                card = card.child(row("Not allowed in sessions", if off.is_empty() { "Nothing is held back".into() } else { off.join(", ") }));
+            }
+            if let Some(v) = m.record_incoming {
+                card = card.child(row("Record incoming sessions", if v { "Yes, into the Recordings folder".into() } else { "No".into() }));
+            }
+            if let Some(v) = m.allow_privacy {
+                card = card.child(row("Privacy mode", if v { "Allowed".into() } else { "Not allowed".into() }));
+            }
+            if locked {
+                card = card.child(row("Settings", "Locked".into()));
+            }
+            body = body.child(card);
+        }
         match self.section {
             Section::General => {
                 let mut card = Self::card(t, "Theme");
                 for (n, (v, label)) in [(ThemePref::Light, "Light"), (ThemePref::Dark, "Dark"), (ThemePref::System, "Follow system")].into_iter().enumerate() {
-                    card = card.child(radio(t, ("theme", n), label, cfg.theme == v).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    card = card.child(radio(t, ("theme", n), label, cfg.theme == v).on_change(cx.listener(move |this, _: &bool, window, cx| {
                         this.core.update_cfg(|c| c.theme = v);
                         cx.set_global(Pref(v));
+                        super::theme::sync(cx);
                         cx.refresh_windows();
                         let _ = window;
                     })));
                 }
                 body = body.child(card);
+                if self.service.is_none() && !self.service_busy {
+                    self.service_busy = true;
+                    let job = self.core.rt.spawn_blocking(crate::service::status);
+                    cx.spawn(async move |this, cx| {
+                        let st = job.await.unwrap_or_default();
+                        let _ = this.update(cx, |this, cx| {
+                            this.service_busy = false;
+                            this.service = Some(st);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                let st = self.service.clone().unwrap_or_default();
+                let how = if cfg!(target_os = "linux") {
+                    "A systemd user service shares this screen whenever you're logged in, without this window. It shares the X11 session you log in to; Wayland and the login screen aren't supported."
+                } else if cfg!(target_os = "macos") {
+                    "A LaunchAgent shares this screen whenever you're logged in, without this window. macOS asks once for Screen Recording and Accessibility."
+                } else {
+                    "A Windows service shares this computer from the moment it starts, without this window. Windows asks for an administrator."
+                };
+                let state = if self.service_busy && self.service.is_some() {
+                    "Working…".to_string()
+                } else if !st.installed {
+                    "Not installed.".to_string()
+                } else if st.running {
+                    "Installed and running. While this window is open, the app shares the screen instead; the service takes over again when you close it.".to_string()
+                } else {
+                    "Installed, not running right now.".to_string()
+                };
+                let svc = Self::card(t, "Start with the system")
+                    .child(
+                        checkbox(t, "service", "Run as a service (unattended access)", st.installed)
+                            .disabled(self.service_busy || locked)
+                            .on_change(cx.listener(|this, on: &CheckboxState, _, cx| this.set_service(*on == CheckboxState::Checked, cx))),
+                    )
+                    .child(muted(how.into()))
+                    .child(muted(state))
+                    .when(!self.core.host_mode, |d| {
+                        d.child(muted("Another Tether process (the service or `tether host`) is sharing this computer right now, so this window only connects to others.".into()))
+                    })
+                    .when(cfg.permanent.is_none(), |d| d.child(muted("Set a permanent password (Security) to connect when nobody is here.".into())));
+                body = body.child(svc);
+                let rec_dir = crate::recording::dir();
+                let recs = Self::card(t, "Recordings")
+                    .child(muted("Sessions you record (the Record button in a session's toolbar) are saved here. Recordings play in Tether and export to an AVI video.".into()))
+                    .when(cfg.record_incoming(), |d| d.child(muted("Your organization asks this computer to record incoming sessions; they are saved here too.".into())))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(shape::SMALL))
+                            .bg(c(t.surface_highest))
+                            .text_size(px(font::BODY_SMALL))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(rec_dir.display().to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(button(t, "rec-open-folder", "Open folder", Btn::Outline).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if let Err(e) = crate::recording::open_folder(&crate::recording::dir()) {
+                                    this.toast(format!("{e:#}"), cx);
+                                }
+                            })))
+                            .child(button(t, "rec-show", "Show recordings", Btn::Primary).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                super::open_recordings(cx);
+                            }))),
+                    );
+                body = body.child(recs);
             }
             Section::Security => {
                 let mut approve = Self::card(t, "Accept incoming connections");
@@ -1190,13 +1908,28 @@ impl MainWindow {
                 .into_iter()
                 .enumerate()
                 {
-                    approve = approve.child(radio(t, ("accept", n), label, cfg.accept == mode).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.core.update_cfg(|c| c.accept = mode);
-                        cx.notify();
-                    })));
+                    approve = approve.child(
+                        radio(t, ("accept", n), label, cfg.accept_mode() == mode)
+                            .disabled(locked || m.accept_mode.is_some())
+                            .on_change(cx.listener(move |this, _: &bool, _, cx| {
+                                this.core.update_cfg(|c| c.accept = mode);
+                                cx.notify();
+                            })),
+                    );
                 }
                 approve = approve.child(muted("A computer shared without this window open only accepts passwords.".into()));
+                if locked || m.accept_mode.is_some() {
+                    approve = approve.child(managed_note("How sessions are accepted is"));
+                }
 
+                let pw_managed = Self::card(t, "Permanent password")
+                    .child(muted("Your organization set this computer's permanent password. It works alongside the one-time password.".into()))
+                    .child(managed_note("The permanent password is"));
+                let pw_locked = Self::card(t, "Permanent password")
+                    .child(muted(
+                        if cfg.permanent.is_some() { "A permanent password is set." } else { "No permanent password is set." }.into(),
+                    ))
+                    .child(managed_note("This setting is"));
                 let pw = Self::card(t, "Permanent password")
                     .child(muted(
                         if cfg.permanent.is_some() {
@@ -1235,7 +1968,21 @@ impl MainWindow {
                                 this.toast("Permanent password set", cx);
                             }))),
                     );
-                let otp = Self::card(t, "One-time password").child(muted("A new one-time password is made after every session.".into())).child(
+                let pw = if cfg.permanent_managed {
+                    pw_managed
+                } else if locked {
+                    pw_locked
+                } else {
+                    pw
+                };
+                let otp = Self::card(t, "One-time password").child(muted(
+                    if cfg.otp_length() == 0 {
+                        "Your organization turned one-time passwords off for this computer.".to_string()
+                    } else {
+                        format!("A new one-time password ({} characters) is made after every session.", cfg.otp_length())
+                    },
+                ))
+                .child(
                     div().flex().child(button(t, "otp-renew", "Make a new one now", Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.core.new_otp();
                         this.toast("New one-time password made", cx);
@@ -1247,7 +1994,8 @@ impl MainWindow {
                 let card = Self::card(t, "ID / Relay server")
                     .child(muted("Your own tetherd server. Leave it as it is unless you run a different one.".into()))
                     .child(self.server.clone())
-                    .child(div().flex().justify_end().child(button(t, "save-server", "Apply", Btn::Primary).on_click(cx.listener(
+                    .when(locked, |d| d.child(managed_note("The server is")))
+                    .child(div().flex().justify_end().child(button(t, "save-server", "Apply", Btn::Primary).disabled(locked).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             let s = this.server.read(cx).text.trim().to_string();
                             this.core.update_cfg(|c| c.server = s);
@@ -1256,9 +2004,10 @@ impl MainWindow {
                         },
                     ))));
                 let lan = Self::card(t, "Local network")
-                    .child(checkbox(t, "direct-access", "Enable direct IP access", cfg.direct_access).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.core.update_cfg(|c| c.direct_access = !c.direct_access);
+                    .child(checkbox(t, "direct-access", "Enable direct IP access", cfg.direct_on()).disabled(locked || m.allow_direct == Some(false) || !cfg.incoming_allowed()).on_change(cx.listener(
+                        |this, on: &CheckboxState, _, cx| {
+                            let on = *on == CheckboxState::Checked;
+                            this.core.update_cfg(|c| c.direct_access = on);
                             cx.notify();
                         },
                     )))
@@ -1266,9 +2015,11 @@ impl MainWindow {
                         "Computers on your network can connect by typing this computer's IP address, without the server. They still need the password or your Accept. Port {}.",
                         cfg.direct_port
                     )))
-                    .child(checkbox(t, "lan-discovery", "Let other computers on this network find this one", cfg.lan_discovery).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.core.update_cfg(|c| c.lan_discovery = !c.lan_discovery);
+                    .when(locked || m.allow_direct == Some(false) || !cfg.incoming_allowed(), |d| d.child(managed_note("Direct IP access is")))
+                    .child(checkbox(t, "lan-discovery", "Let other computers on this network find this one", cfg.lan_discovery).disabled(locked).on_change(
+                        cx.listener(|this, on: &CheckboxState, _, cx| {
+                            let on = *on == CheckboxState::Checked;
+                            this.core.update_cfg(|c| c.lan_discovery = on);
                             cx.notify();
                         }),
                     ))
@@ -1278,19 +2029,69 @@ impl MainWindow {
             Section::Display => {
                 let mut card = Self::card(t, "Default image quality");
                 for (n, q) in Quality::ALL.into_iter().enumerate() {
-                    card = card.child(radio(t, ("quality", n), q.label(), cfg.quality == q).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.core.update_cfg(|c| c.quality = q);
-                        cx.notify();
-                    })));
+                    card = card.child(radio(t, ("quality", n), q.label(), cfg.quality == q).disabled(locked).on_change(cx.listener(
+                        move |this, _: &bool, _, cx| {
+                            this.core.update_cfg(|c| c.quality = q);
+                            cx.notify();
+                        },
+                    )));
+                }
+                if m.max_quality.is_some() || m.max_fps.is_some() {
+                    let (q, f) = cfg.quality_cap();
+                    card = card.child(muted(format!("People connecting to this computer get at most {q}% quality and {f} frames a second.")));
+                }
+                if locked {
+                    card = card.child(managed_note("This setting is"));
                 }
                 body = body.child(card);
             }
             Section::Account => {
-                body = body.child(
-                    Self::card(t, "Account")
-                        .child(muted("Signing in to your tether server (including with GitHub) comes with the web console.".into()))
-                        .child(div().flex().child(button(t, "login", "Login", Btn::Primary).opacity(0.5))),
-                );
+                let (account, id, online) = {
+                    let st = self.core.state.lock().unwrap();
+                    (st.account.clone(), st.id.clone(), st.link == Link::Online)
+                };
+                let card = match account {
+                    Some(name) => Self::card(t, "Account")
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(icon("user-round", 40., t.accent))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child("Logged in as"))
+                                        .child(div().text_size(px(font::TITLE_MEDIUM)).font_weight(FontWeight::MEDIUM).child(name)),
+                                ),
+                        )
+                        .child(muted(
+                            "This computer is managed by your account on the server. Your name is shown to the people you connect to.".into(),
+                        ))
+                        .child(div().flex().justify_end().child(button(t, "logout", "Log out", Btn::Outline).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| this.logout(cx),
+                        )))),
+                    None => Self::card(t, "Account")
+                        .child(muted(
+                            "Log in with your account on the tether server. The computer then shows up under your devices in the web console, and your name is shown to the people you connect to.".into(),
+                        ))
+                        .child(div().flex().justify_end().child(button(t, "login", "Log in", Btn::Primary).disabled(!online).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| this.open_login(window, cx),
+                        )))),
+                };
+                let id_card = Self::card(t, "ID")
+                    .child(
+                        div()
+                            .text_size(px(font::TITLE_LARGE))
+                            .font_family(MONO)
+                            .child(id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| "...".into())),
+                    )
+                    .child(muted("Pick an easier ID to remember: 6 to 16 letters, digits, - or _.".into()))
+                    .child(div().flex().justify_end().child(button(t, "change-id", "Change ID", Btn::Outline).disabled(!online).on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.open_change_id(window, cx)),
+                    )));
+                body = body.child(card).child(id_card);
             }
             Section::About => {
                 let fp = tether_proto::crypto::fingerprint(&cfg.keypair.public);
@@ -1298,16 +2099,26 @@ impl MainWindow {
                     div()
                         .flex()
                         .gap_3()
-                        .text_size(px(13.))
+                        .text_size(px(font::BODY_MEDIUM))
                         .child(div().w(px(120.)).text_color(c(t.muted)).child(k.to_string()))
                         .child(div().flex_1().text_color(c(t.text)).child(v))
                 };
+                let provisioned = cfg.provision_key.as_deref().and_then(|k| hex::decode(k).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok());
+                if let Some(k) = provisioned {
+                    body = body.child(
+                        Self::card(t, &format!("{} settings", brand::name()))
+                            .child(row("Server", cfg.server.clone()).font_family(MONO))
+                            .child(row("Signed by", tether_proto::config::key_fingerprint(&k)).font_family(MONO))
+                            .child(row("Configuration", cfg.provision.client.clone().unwrap_or_default())),
+                    );
+                }
                 body = body.child(
                     Self::card(t, "About tether")
                         .child(row("Version", env!("CARGO_PKG_VERSION").into()))
                         .child(row("License", "MIT, free for any use".into()))
                         .child(row("Key fingerprint", fp).font_family(MONO))
-                        .child(row("Icons", "Lucide (ISC license)".into())),
+                        .child(row("Look", "Material 3 (gpui-kit-material, MIT)".into()))
+                        .child(row("Icons", "Material Symbols (Apache-2.0)".into())),
                 );
             }
         }
@@ -1316,42 +2127,26 @@ impl MainWindow {
 
     /// Tags to tick in the add and edit dialogs, with a field to make a new one.
     fn tag_picker(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
-        let all_tags = self.core.cfg().tags;
+        let all_tags = self.shown_book().1.tags;
         let mut wrap = div().flex().flex_wrap().gap(px(6.));
         for (n, tag) in all_tags.clone().into_iter().enumerate() {
             let on = self.pick_tags.contains(&tag);
             let a = tag.clone();
-            wrap = wrap.child(
-                div()
-                    .id(("pick-tag", n))
-                    .h(px(26.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded(px(13.))
-                    .border_1()
-                    .cursor_pointer()
-                    .text_size(px(13.))
-                    .when(on, |d| d.bg(c(ACCENT)).border_color(c(ACCENT)).text_color(gpui::white()))
-                    .when(!on, |d| d.border_color(c(t.border)).text_color(c(t.text)).hover(move |s| s.bg(c(t.hover))))
-                    .child(div().size(px(8.)).rounded_full().bg(tag_color(&tag, &all_tags)))
-                    .child(tag)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(i) = this.pick_tags.iter().position(|t| *t == a) {
-                            this.pick_tags.remove(i);
-                        } else {
-                            this.pick_tags.push(a.clone());
-                        }
-                        cx.notify();
-                    })),
-            );
+            let color = tag_color(&tag, &all_tags);
+            wrap = wrap.child(tag_chip(("pick-tag", n), tag, color, on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(i) = this.pick_tags.iter().position(|t| *t == a) {
+                    this.pick_tags.remove(i);
+                } else {
+                    this.pick_tags.push(a.clone());
+                }
+                cx.notify();
+            })));
         }
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_size(px(13.)).text_color(c(t.muted)).child("Tags"))
+            .child(div().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child("Tags"))
             .child(wrap)
             .child(
                 div()
@@ -1363,8 +2158,8 @@ impl MainWindow {
             )
     }
 
-    fn cancel_btn(t: Theme, id: &'static str, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        button(t, id, "Cancel", Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+    fn cancel_btn(t: Theme, id: &'static str, cx: &mut Context<Self>) -> MaterialButton {
+        button(t, id, "Cancel", Btn::Text).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
             this.dialog = None;
             cx.notify();
         }))
@@ -1374,9 +2169,11 @@ impl MainWindow {
         match self.dialog.as_ref()? {
             Dialog::AddToBook => {
                 let picker = self.tag_picker(t, cx);
+                let (w, _, _) = self.shown_book();
+                let title = if w == Which::Local { "Add to address book".to_string() } else { format!("Add to \"{}\"", self.book_name(w)) };
                 Some(dialog(
                     t,
-                    "Add to address book",
+                    title,
                     Some("book-user"),
                     div().flex().flex_col().gap_3().child(self.book_id.clone()).child(self.book_alias.clone()).child(picker),
                     div().flex().child(Self::cancel_btn(t, "add-cancel", cx)).child(
@@ -1411,7 +2208,7 @@ impl MainWindow {
             }
             Dialog::RemoveTag(tag) => {
                 let tag = tag.clone();
-                let n = self.core.cfg().peers.values().filter(|p| p.tags.contains(&tag)).count();
+                let n = self.shown_book().1.entries.iter().filter(|e| e.tags.contains(&tag)).count();
                 let text = match n {
                     0 => format!("Delete the tag \"{tag}\"?"),
                     1 => format!("Delete the tag \"{tag}\"? 1 computer has it. The computer stays in the address book."),
@@ -1424,8 +2221,9 @@ impl MainWindow {
                     div().child(text),
                     div().flex().child(Self::cancel_btn(t, "rmtag-cancel", cx)).child(button(t, "rmtag-ok", "Delete", Btn::Danger).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
-                            this.core.update_cfg(|c| c.tag_remove(&tag));
-                            this.tag_filter.retain(|t| *t != tag);
+                            if this.edit_book(vec![BookOp::RemoveTag(tag.clone())], cx) {
+                                this.tag_filter.retain(|t| *t != tag);
+                            }
                             this.dialog = None;
                             cx.notify();
                         },
@@ -1434,18 +2232,142 @@ impl MainWindow {
             }
             Dialog::Unbook(id) => {
                 let id = id.clone();
+                let (w, _, _) = self.shown_book();
+                let from = if w == Which::Local { "the address book".to_string() } else { format!("\"{}\"", self.book_name(w)) };
                 Some(dialog(
                     t,
                     "Remove from address book",
                     Some("trash"),
-                    div().child(format!("Remove {} from the address book?", tether_proto::id::pretty(&id))),
+                    div().child(format!("Remove {} from {from}?", tether_proto::id::pretty(&id))),
                     div().flex().child(Self::cancel_btn(t, "unbook-cancel", cx)).child(button(t, "unbook-ok", "Remove", Btn::Danger).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
-                            this.core.update_cfg(|c| c.book_remove(&id));
+                            this.edit_book(vec![BookOp::Remove(id.clone())], cx);
                             this.dialog = None;
                             cx.notify();
                         },
                     ))),
+                ))
+            }
+            Dialog::SsoWait => {
+                let begin = self.sso.clone()?;
+                let url = begin.url.clone();
+                let url2 = begin.url.clone();
+                Some(dialog(
+                    t,
+                    "Continue in your browser",
+                    Some("log-in"),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(muted_text(t, "Sign in on the page that opened. Check that it shows this code before you go on:"))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_center()
+                                .py(px(12.))
+                                .rounded(px(12.))
+                                .bg(c(t.surface_highest))
+                                .text_size(px(28.))
+                                .line_height(px(36.))
+                                .font_family("monospace")
+                                .child(begin.code.clone()),
+                        )
+                        .child(muted_text(t, "No page? Open the link yourself; it works for 5 minutes."))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(button(t, "sso-open", "Open again", Btn::Outline).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    if let Err(e) = crate::sso::open_browser(&url) {
+                                        this.toast(format!("{e:#}"), cx);
+                                    }
+                                })))
+                                .child(button(t, "sso-copy", "Copy link", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(url2.clone()));
+                                    this.toast("Link copied", cx);
+                                }))),
+                        ),
+                    div().flex().child(button(t, "sso-cancel", "Cancel", Btn::Text).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_sso(cx)))),
+                ))
+            }
+            Dialog::Login => {
+                let err = self.dialog_error.clone();
+                let busy = self.busy;
+                let need_code = self.need_code;
+                let email = self.email_to.clone();
+                let sso: Vec<_> = self.sso_buttons.clone();
+                Some(dialog(
+                    t,
+                    "Log in",
+                    Some("user-round"),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(self.login_user.clone())
+                        .child(self.login_pw.clone())
+                        .child(self.login_code.clone())
+                        .child(
+                            div()
+                                .text_size(px(font::BODY_SMALL))
+                                .text_color(c(t.muted))
+                                .child(if let Some(to) = &email {
+                                    format!("We emailed a code to {to}. Enter it above; it works once, for 10 minutes.")
+                                } else if need_code {
+                                    "Two-step verification is on: enter the code from your authenticator app (or a recovery code).".to_string()
+                                } else {
+                                    "Only if two-step verification is on (or the server emails you a code). A recovery code works too.".to_string()
+                                }),
+                        )
+                        .when_some(err, |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e)))
+                        .when(!sso.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .text_size(px(font::BODY_SMALL))
+                                    .text_color(c(t.muted))
+                                    .child(div().flex_1().h(px(1.)).bg(c(t.border)))
+                                    .child("or")
+                                    .child(div().flex_1().h(px(1.)).bg(c(t.border))),
+                            )
+                            .children(sso.into_iter().enumerate().map(|(i, b)| {
+                                let id = b.id.clone();
+                                div().flex().flex_col().child(
+                                    button(t, ("sso", i), b.label.clone(), Btn::Outline)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.start_sso(id.clone(), cx))),
+                                )
+                            }))
+                        }),
+                    div().flex().child(Self::cancel_btn(t, "login-cancel", cx)).child(
+                        button(t, "login-ok", if busy { "Logging in…" } else { "Log in" }, Btn::Primary)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.finish_login(cx))),
+                    ),
+                ))
+            }
+            Dialog::ChangeId => {
+                let err = self.dialog_error.clone();
+                let busy = self.busy;
+                Some(dialog(
+                    t,
+                    "Change ID",
+                    Some("id-card"),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(muted_text(t, "6 to 16 characters: letters, digits, - and _. People who have your old ID will need the new one."))
+                        .child(self.new_id.clone())
+                        .when_some(err, |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e))),
+                    div().flex().child(Self::cancel_btn(t, "id-cancel", cx)).child(
+                        button(t, "id-ok", if busy { "Changing…" } else { "OK" }, Btn::Primary)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.finish_change_id(cx))),
+                    ),
                 ))
             }
             Dialog::Rename(id) => Some(dialog(
@@ -1455,7 +2377,7 @@ impl MainWindow {
                 div().flex().flex_col().gap_2().child(format!("A name for {}", tether_proto::id::pretty(id))).child(self.rename.clone()),
                 div()
                     .flex()
-                    .child(button(t, "rename-cancel", "Cancel", Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(button(t, "rename-cancel", "Cancel", Btn::Text).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.dialog = None;
                         cx.notify();
                     })))
@@ -1470,7 +2392,7 @@ impl MainWindow {
                     div().child(format!("Remove {} from this list?", tether_proto::id::pretty(&id))),
                     div()
                         .flex()
-                        .child(button(t, "rm-cancel", "Cancel", Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(button(t, "rm-cancel", "Cancel", Btn::Text).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.dialog = None;
                             cx.notify();
                         })))
@@ -1487,6 +2409,11 @@ impl MainWindow {
             }
         }
     }
+}
+
+/// A line of small secondary text.
+fn muted_text(t: Theme, s: &'static str) -> Div {
+    div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child(s)
 }
 
 impl Render for MainWindow {
