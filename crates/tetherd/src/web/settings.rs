@@ -28,7 +28,7 @@ use axum::{
 use maud::{html, Markup};
 use std::collections::HashMap;
 
-fn admins(st: &Shared, c: &Console) -> Option<Response> {
+pub(super) fn admins(st: &Shared, c: &Console) -> Option<Response> {
     (!c.user.is_admin()).then(|| not_found(st, c, Nav::Settings, "Only admins can see this page."))
 }
 
@@ -36,10 +36,17 @@ fn audit(st: &Shared, c: &Console, action: &str, detail: String) {
     st.audit(NewAudit { category: "console", action: action.into(), user: c.user.name.clone(), ip: c.ip.clone(), detail, ..Default::default() });
 }
 
-const TABS: [(&str, &str, &str); 4] =
-    [("/settings", "General", "settings"), ("/settings/sso", "Single sign-on", "login"), ("/settings/ldap", "LDAP", "users"), ("/settings/email", "Email", "mail")];
+const TABS: [(&str, &str, &str); 7] = [
+    ("/settings", "General", "settings"),
+    ("/settings/sso", "Single sign-on", "login"),
+    ("/settings/ldap", "LDAP", "users"),
+    ("/settings/email", "Email", "mail"),
+    ("/settings/relays", "Relays", "swap"),
+    ("/settings/clients", "Custom clients", "download"),
+    ("/settings/web", "Web client", "desktop"),
+];
 
-fn tabs(on: &str) -> Markup {
+pub(super) fn tabs(on: &str) -> Markup {
     html! {
         nav.tabs {
             @for (href, label, ic) in TABS {
@@ -49,11 +56,11 @@ fn tabs(on: &str) -> Markup {
     }
 }
 
-fn on_off(on: bool) -> Markup {
+pub(super) fn on_off(on: bool) -> Markup {
     html! { @if on { span.chip.ok { "On" } } @else { span.chip { "Off" } } }
 }
 
-fn checked(f: &HashMap<String, String>, k: &str) -> bool {
+pub(super) fn checked(f: &HashMap<String, String>, k: &str) -> bool {
     !field(f, k).is_empty()
 }
 

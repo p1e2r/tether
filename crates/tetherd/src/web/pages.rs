@@ -35,7 +35,7 @@ pub(super) fn page(st: &Shared, c: &Console, nav: Nav, title: &str, actions: Opt
 }
 
 /// A page shown right after a POST (one-time secrets), with an extra banner.
-fn page_with(st: &Shared, c: &Console, nav: Nav, title: &str, flash: Flash, body: Markup) -> Response {
+pub(super) fn page_with(st: &Shared, c: &Console, nav: Nav, title: &str, flash: Flash, body: Markup) -> Response {
     let _ = st;
     let m = view::frame(
         Frame { user: &c.user.name, admin: c.user.is_admin(), csrf: &c.csrf, nav, title, flash: Some(flash), actions: None },
@@ -756,7 +756,11 @@ pub async fn sessions(State(st): State<Shared>, c: Console) -> Response {
                                 }
                                 td { @match &l.user { Some(u) => { span.chip.primary { (icon_small("person")) (u) } } None => { span.muted { "-" } } } }
                                 td.mono { (l.ip) }
-                                td { span.chip { (l.kind) } @if l.direct { " " span.chip { "LAN" } } }
+                                td {
+                                    span.chip { (l.kind) }
+                                    @if l.direct { " " span.chip { "LAN" } }
+                                    @else if !l.relay.is_empty() && l.relay != "This server" { " " span.chip title="Relay" { (icon_small("swap")) (l.relay) } }
+                                }
                                 td { span title=(datetime(l.started as i64)) { (duration((now - l.started) as i64)) } }
                                 td.actions {
                                     form.inline method="post" action={ "/sessions/" (l.session) "/kill" } data-confirm="Disconnect this session now?" {

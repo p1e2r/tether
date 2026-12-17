@@ -80,6 +80,8 @@ struct Asker {
     kind: SessionKind,
     /// Why access control let them in, for the audit log.
     why: String,
+    /// The relay the session was sent through.
+    relay: String,
 }
 
 struct Pending {
@@ -104,6 +106,8 @@ pub struct LiveSession {
     pub kind: String,
     /// Straight over the local network, not through this server's relay.
     pub direct: bool,
+    /// The relay it was sent through ("This server" or a relay node's name).
+    pub relay: String,
     pub started: u64,
 }
 
@@ -710,6 +714,7 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         controller: Controller { id: me.id.clone(), name: me.name.clone(), user: me.account.as_ref().map(|a| a.name.clone()), ip: ip.to_string() },
         kind,
         why: String::new(),
+        relay: String::new(),
     };
     let Some(target) = tether_proto::id::normalize(&target) else {
         let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::NotFound });
@@ -760,9 +765,13 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
     };
     let session = tether_proto::crypto::random_token();
     let now = crate::now();
-    let url = format!("{base}/ws/relay");
-    let host_relay = RelayInfo { url: url.clone(), token: relay_token::issue(&st.cfg.relay_secret, &format!("{session}:h"), now, RELAY_TTL) };
-    let ctl_relay = RelayInfo { url, token: relay_token::issue(&st.cfg.relay_secret, &format!("{session}:c"), now, RELAY_TTL) };
+    // The relay nearest the host (or the least busy), else this server's own.
+    let preferred = st.db.device_relay(&target).ok().flatten();
+    let relay = crate::relays::pick(st, base, &host.ip, ip, preferred);
+    let url = format!("{}/ws/relay", relay.base);
+    let host_relay = RelayInfo { url: url.clone(), token: relay_token::issue_for(&relay.secret, &relay.token_id, &format!("{session}:h"), now, RELAY_TTL) };
+    let ctl_relay = RelayInfo { url, token: relay_token::issue_for(&relay.secret, &relay.token_id, &format!("{session}:c"), now, RELAY_TTL) };
+    asker.relay = relay.name.clone();
     let _ = host.tx.send(FromServer::Incoming {
         session: session.clone(),
         relay: host_relay,
@@ -773,7 +782,7 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         controller_pubkey: me.pubkey.clone(),
     });
     drop(online);
-    info!("session {}: {:?} -> {target} ({kind:?})", &session[..8], me.id);
+    info!("session {}: {:?} -> {target} ({kind:?}) via relay {}", &session[..8], me.id, relay.name);
     st.hub.pending.lock().unwrap().insert(session.clone(), Pending { ctl: tx.clone(), req, relay: ctl_relay, host_id: target, asker });
     let st2 = st.clone();
     tokio::spawn(async move {
@@ -820,6 +829,7 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 ip: ip.clone(),
                 kind: kind_name(kind).into(),
                 direct,
+                relay: if direct { String::new() } else { asked.as_ref().map(|a| a.relay.clone()).unwrap_or_default() },
                 started: crate::now(),
             };
             {
@@ -836,7 +846,11 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 user: user.unwrap_or_default(),
                 ip,
                 session,
-                detail: format!("{}{}", kind_name(kind), if direct { ", direct (LAN)" } else { "" }),
+                detail: match (&asked, direct) {
+                    (_, true) => format!("{}, direct (LAN)", kind_name(kind)),
+                    (Some(a), false) if !a.relay.is_empty() && a.relay != "This server" => format!("{}, relay {}", kind_name(kind), a.relay),
+                    _ => kind_name(kind).to_string(),
+                },
                 ..Default::default()
             });
         }

@@ -10,6 +10,7 @@
 mod control;
 mod identity;
 mod pages;
+mod relays;
 mod settings;
 mod sso;
 pub mod view;
@@ -63,6 +64,10 @@ pub fn routes() -> Router<Shared> {
         .route("/settings/ldap/test", post(settings::ldap_test))
         .route("/settings/email", get(settings::email).post(settings::email_save))
         .route("/settings/email/test", post(settings::email_test))
+        .route("/settings/relays", get(relays::list).post(relays::create))
+        .route("/settings/relays/builtin", post(relays::builtin))
+        .route("/settings/relays/{id}", get(relays::edit).post(relays::save))
+        .route("/settings/relays/{id}/{action}", post(relays::action))
         .route("/logout", post(pages::logout))
         .route("/devices", get(pages::devices))
         .route("/devices/bulk", post(control::devices_bulk))

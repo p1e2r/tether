@@ -54,6 +54,11 @@ pub fn routes() -> Router<Shared> {
         .route("/api/books/{id}/entries/{peer}", axum::routing::delete(delete_entry))
         .route("/api/books/{id}/shares", get(book_shares).post(share_book))
         .route("/api/books/{id}/shares/{share}", axum::routing::delete(unshare_book))
+        .route("/api/relays", get(relays_list).post(relay_create))
+        .route("/api/relays/heartbeat", post(crate::relays::heartbeat))
+        .route("/api/relays/builtin", post(relay_builtin))
+        .route("/api/relays/{id}", get(relay_get).post(relay_update).delete(relay_delete))
+        .route("/api/relays/{id}/key", post(relay_key))
 }
 
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -856,6 +861,97 @@ async fn share_book(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, J
 async fn unshare_book(State(st): State<Shared>, u: ApiUser, Path((id, share)): Path<(i64, i64)>) -> Response {
     match policy::unshare_book(&st, &u.actor(), id, share) {
         Ok(()) => Json(json!({ "deleted": share })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+// --- round 6: relay nodes ----------------------------------------------------------
+
+async fn relays_list(State(st): State<Shared>, u: ApiUser) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    let nodes: Vec<Value> = st.db.relays().unwrap_or_default().iter().map(|r| crate::relays::node_json(&st, r)).collect();
+    Json(json!({ "builtin": crate::relays::builtin_status(&st), "relays": nodes })).into_response()
+}
+
+async fn relay_get(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    match st.db.relay(id) {
+        Ok(Some(r)) => Json(crate::relays::node_json(&st, &r)).into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "No such relay"),
+        Err(e) => internal_err(e),
+    }
+}
+
+/// Answer with the node and its key (shown once).
+fn with_key(st: &Shared, headers: &HeaderMap, r: &crate::relays::RelayNode) -> Response {
+    let mut v = crate::relays::node_json(st, r);
+    let main = crate::idp::public_url(st).unwrap_or_else(|| crate::idp::web_base(st, headers));
+    v["key"] = json!(r.key());
+    v["env"] = json!(crate::relays::node_env(r, &main));
+    Json(v).into_response()
+}
+
+async fn relay_create(State(st): State<Shared>, u: ApiUser, headers: HeaderMap, Json(b): Json<crate::relays::RelayInput>) -> Response {
+    match crate::relays::add(&st, &u.actor(), &b) {
+        Ok(r) => with_key(&st, &headers, &r),
+        Err(m) => refused(m),
+    }
+}
+
+#[derive(Deserialize)]
+struct RelayPatch {
+    name: Option<String>,
+    url: Option<String>,
+    region: Option<String>,
+    networks: Option<String>,
+    enabled: Option<bool>,
+}
+
+async fn relay_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<RelayPatch>) -> Response {
+    let old = match st.db.relay(id) {
+        Ok(Some(r)) => r,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "No such relay"),
+        Err(e) => return internal_err(e),
+    };
+    let i = crate::relays::RelayInput {
+        name: b.name.unwrap_or(old.name),
+        url: b.url.unwrap_or(old.url),
+        region: b.region.unwrap_or(old.region),
+        networks: b.networks.unwrap_or(old.networks),
+        enabled: b.enabled,
+    };
+    match crate::relays::edit(&st, &u.actor(), id, &i) {
+        Ok(()) => relay_get(State(st), u, Path(id)).await,
+        Err(m) => refused(m),
+    }
+}
+
+async fn relay_delete(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match crate::relays::remove(&st, &u.actor(), id) {
+        Ok(()) => Json(json!({ "deleted": id })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn relay_key(State(st): State<Shared>, u: ApiUser, headers: HeaderMap, Path(id): Path<i64>) -> Response {
+    match crate::relays::new_key(&st, &u.actor(), id) {
+        Ok(r) => with_key(&st, &headers, &r),
+        Err(m) => refused(m),
+    }
+}
+
+#[derive(Deserialize)]
+struct PoolBody {
+    in_pool: bool,
+}
+
+async fn relay_builtin(State(st): State<Shared>, u: ApiUser, Json(b): Json<PoolBody>) -> Response {
+    match crate::relays::set_pool(&st, &u.actor(), b.in_pool) {
+        Ok(()) => Json(crate::relays::builtin_status(&st)).into_response(),
         Err(m) => refused(m),
     }
 }
