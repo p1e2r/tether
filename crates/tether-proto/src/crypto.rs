@@ -2,7 +2,7 @@
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use hmac::{Hmac, Mac};
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -40,9 +40,8 @@ pub fn fingerprint(public: &[u8]) -> String {
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
-    let mut b = [0u8; N];
-    rand::thread_rng().fill_bytes(&mut b);
-    b
+    let mut rng = rand::thread_rng();
+    std::array::from_fn(|_| rng.gen())
 }
 
 /// Random secret as URL-safe base64 (tokens, device secrets).
@@ -92,9 +91,10 @@ mod tests {
     #[test]
     fn proof_roundtrip() {
         let salt = random_bytes::<16>();
-        let v = password_verifier(&salt, "hunter2");
+        let pw = random_password(8);
+        let v = password_verifier(&salt, &pw);
         let p1 = password_proof(&v, b"hh");
-        let p2 = password_proof(&password_verifier(&salt, "hunter2"), b"hh");
+        let p2 = password_proof(&password_verifier(&salt, &pw), b"hh");
         assert!(ct_eq(&p1, &p2));
         assert!(!ct_eq(&p1, &password_proof(&v, b"other")));
         assert_eq!(fingerprint(&KeyPair::generate().public).len(), 19);
