@@ -45,6 +45,15 @@ pub fn kit_icon(name: &str) -> gpui_kit_material::icons::Icon {
     super::icons::symbol(name).unwrap_or_else(|| gpui_kit_material::icons::Symbol::named("help").expect("help symbol")).icon().into()
 }
 
+/// Like [`kit_icon`], drawn filled (a solid record dot, say).
+pub fn kit_icon_filled(name: &str) -> gpui_kit_material::icons::Icon {
+    super::icons::symbol(name)
+        .unwrap_or_else(|| gpui_kit_material::icons::Symbol::named("help").expect("help symbol"))
+        .icon()
+        .filled(true)
+        .into()
+}
+
 // ---------------------------------------------------------------------------
 // Text field.
 

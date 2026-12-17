@@ -1,6 +1,6 @@
 [package]
 name = "tetherd"
-description = "Tether server: rendezvous, relay and (later) web console"
+description = "Tether server: rendezvous, relay, web console and API"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,5 +16,33 @@ tracing-subscriber.workspace = true
 futures-util.workspace = true
 sha2.workspace = true
 hex.workspace = true
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
+rand.workspace = true
+hmac.workspace = true
+base64.workspace = true
+# Password hashing (Argon2id).
+argon2 = "0.5"
+# TOTP (RFC 6238 uses HMAC-SHA1).
+sha1 = "0.10"
+# Server-rendered HTML for the web console.
+maud = "0.27"
+# QR code for two-step verification setup, as SVG.
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+# Outbound HTTPS for single sign-on (OIDC discovery, token exchange, GitHub API).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# ID token signatures (RS*, PS*, ES256/384, EdDSA); already used by rustls.
+ring = "0.17"
+# LDAP / Active Directory sign-in.
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
+# Email (login codes, address verification, password reset).
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "hostname", "tokio1", "tokio1-rustls-tls"] }
+# CA certificates in PEM for LDAPS / StartTLS.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+# Signs custom clients' provisioning files.
+ed25519-dalek = "3"
+# Custom client packages (zip, tar.gz).
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+tar = { version = "0.4.47", default-features = false }
+flate2 = "1.1.11"

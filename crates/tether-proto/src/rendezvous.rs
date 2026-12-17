@@ -2,7 +2,10 @@
 //! postcard encoded). TLS (wss) protects these on the wire; the server reads
 //! them. Session content never goes through here.
 
-use crate::msg::{Permissions, SessionKind};
+use crate::{
+    book::{BookOp, BookReply},
+    msg::{Permissions, SessionKind},
+};
 use serde::{Deserialize, Serialize};
 
 /// Settings an admin pushes to devices ("strategies" / centralized settings).
@@ -33,14 +36,24 @@ pub struct Strategy {
     /// Max JPEG quality / fps.
     pub max_quality: Option<u8>,
     pub max_fps: Option<u8>,
+    /// Let a controller that passed the server's access control in without
+    /// the device's password (`Incoming.preauthorized`). Off unless set.
+    pub preauthorized: Option<bool>,
+    /// Let controllers turn on privacy mode (blank this computer's screen).
+    pub allow_privacy: Option<bool>,
 }
 
 impl Strategy {
+    /// Nothing is set.
+    pub fn is_empty(&self) -> bool {
+        *self == Strategy { name: self.name.clone(), ..Default::default() }
+    }
+
     /// Layer `top` over `self` (top wins where set).
     pub fn merge(&self, top: &Strategy) -> Strategy {
         macro_rules! m { ($($f:ident),*) => { Strategy { $($f: top.$f.clone().or_else(|| self.$f.clone()),)* } } }
         m!(name, allow_incoming, accept_mode, perms, permanent_password, otp_length, require_login,
-           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps)
+           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, preauthorized, allow_privacy)
     }
 }
 
@@ -61,6 +74,13 @@ pub enum AuditEvent {
     Alarm { kind: String, detail: String },
     /// The controller opened a TCP tunnel to `host:port` as seen from the host.
     Tunnel { session: String, host: String, port: u16 },
+    /// A recording of a session started (`start`) or stopped, on the device
+    /// that reports it (host or controller). `file` is its file name.
+    Recording { session: String, file: String, seconds: u64, start: bool },
+    /// The controller locked, restarted or pressed Ctrl+Alt+Del on the host,
+    /// or turned privacy mode on or off (`action`: lock, restart,
+    /// ctrl_alt_del, privacy_on, privacy_off; `error` if it failed).
+    Action { session: String, action: String, error: Option<String> },
 }
 
 /// Device -> server.
@@ -94,8 +114,76 @@ pub enum ToServer {
     Audit(AuditEvent),
     /// The "change ID" feature (needs an account or admin strategy permitting it).
     ChangeId { new_id: String },
-    /// Update account token after login/logout on the device.
+    /// Update account token after login/logout on the device. `None` logs
+    /// out: the server unbinds the device and revokes the token it used.
     SetAccount { account_token: Option<String> },
+    /// Log in to an account on this server from the app. On success the
+    /// server answers `LoginResult::Ok` with a new device-login token and
+    /// binds this device to the account (registered devices only).
+    Login { req: u32, username: String, password: String, code: Option<String> },
+    /// The address books the logged-in account can read (answer: `BookReply::List`).
+    BookList { req: u32 },
+    /// One address book's tags and entries (answer: `BookReply::Book`).
+    BookGet { req: u32, book: i64 },
+    /// Change an address book the account may write to (answer: the
+    /// changed `BookReply::Book`, or `Failed`).
+    BookEdit { req: u32, book: i64, ops: Vec<BookOp> },
+    /// The single sign-on buttons this server offers (answer: `SsoProviders`).
+    SsoProviders { req: u32 },
+    /// Sign in with a provider through the browser (registered devices only;
+    /// answer: `SsoStarted`). The app opens the URL; the person checks that
+    /// the browser shows the same code, signs in at the provider, and the
+    /// app asks with `SsoPoll` until it's done.
+    SsoStart { req: u32, provider: String },
+    /// How is the browser sign-in going? (answer: `SsoPolled`).
+    SsoPoll { req: u32, poll: String },
+    /// The device started with a custom client's provisioning file: its
+    /// enrollment token, so the server files it under that client (device
+    /// group, strategy, relay). Registered devices only; sent after `Registered`.
+    Enroll { token: String },
+    /// Controller-only connection from the web client in a browser: `ticket`
+    /// comes with the `/web/` page (bound to the console session, or
+    /// anonymous where the admin allows it); `pubkey` is the browser's
+    /// session key, which the host checks in the Noise handshake.
+    WebHello { ticket: String, pubkey: Vec<u8> },
+}
+
+/// A single sign-on button.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SsoButton {
+    /// The provider's ID (for `SsoStart`).
+    pub id: String,
+    /// "Sign in with Google".
+    pub label: String,
+    /// `oidc` or `github`.
+    pub kind: String,
+}
+
+/// A browser sign-in the server started for this device.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SsoBegin {
+    /// The page to open in the browser.
+    pub url: String,
+    /// Shown in the app and on that page, to compare.
+    pub code: String,
+    /// For `SsoPoll`.
+    pub poll: String,
+    pub expires_in: u32,
+}
+
+/// Answer to `ToServer::Login`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum LoginResult {
+    /// Logged in. `token` is the device-login token to send as
+    /// `account_token` from now on.
+    Ok { token: String, account: String },
+    /// The password was right but the account has two-step verification:
+    /// send the same login again with `code` (an authenticator or recovery code).
+    NeedCode,
+    Failed(String),
+    /// The password was right and a code was emailed (to the masked address
+    /// `to`): send the same login again with that code.
+    NeedEmailCode { to: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,4 +246,20 @@ pub enum FromServer {
     Kill { session: String },
     IdChanged { id: String },
     Error(String),
+    /// Answer to `ToServer::Login`.
+    LoginResult { req: u32, result: LoginResult },
+    /// The account this device is bound to changed (log in or out, the token
+    /// was revoked, or an admin changed the owner from the console).
+    Account { account: Option<String> },
+    /// `ToServer::ChangeId` was refused.
+    ChangeIdFailed(String),
+    /// Answer to `BookList`, `BookGet` or `BookEdit`.
+    BookReply { req: u32, reply: BookReply },
+    /// An address book this account can read changed (`Some(id)`), or the
+    /// list of books did (`None`: one was shared, unshared, made or deleted).
+    BooksChanged { book: Option<i64> },
+    SsoProviders { req: u32, providers: Vec<SsoButton> },
+    SsoStarted { req: u32, result: Result<SsoBegin, String> },
+    /// `None`: still waiting for the browser.
+    SsoPolled { req: u32, result: Option<LoginResult> },
 }

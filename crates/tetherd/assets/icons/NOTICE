@@ -1,0 +1,7 @@
+The SVG icons in this folder are glyphs from Google's Material Symbols
+(Rounded style), extracted from the font shipped in the
+gpui-material-symbols-rounded crate.
+
+Material Symbols are licensed under the Apache License, Version 2.0:
+https://www.apache.org/licenses/LICENSE-2.0
+

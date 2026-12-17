@@ -2,18 +2,41 @@
 //!
 //! One HTTP port serves everything, so it works behind a reverse proxy or a
 //! Cloudflare tunnel:
-//! * `GET  /`               status page
+//! * `GET  /`               the web console (devices, users, sessions, audit log)
 //! * `GET  /api/health`     health check
+//! * `/api/...`             REST API (`Authorization: Bearer tth_...`), see README
 //! * `WS   /ws/rendezvous`  devices register and request sessions
 //! * `WS   /ws/relay?t=..`  relay for end-to-end encrypted session traffic
+//!
+//! `tetherd relay` (or `TETHER_MODE=relay`) runs a relay node instead: only
+//! `/ws/relay` and `/api/health`, see `relays`.
 
+mod access;
+mod actions;
+mod api;
+mod auth;
 mod db;
+mod idp;
+mod login;
+mod policy;
 mod relay;
+mod relays;
+mod custom;
 mod rendezvous;
+mod store;
+mod web;
+mod webclient;
 
-use axum::{routing::get, Router};
+use axum::{
+    extract::Request,
+    http::{header, HeaderValue},
+    middleware::Next,
+    response::Response,
+    routing::get,
+    Router,
+};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
-use tracing::info;
+use tracing::{error, info, warn};
 
 pub struct Config {
     pub bind: SocketAddr,
@@ -28,10 +51,49 @@ pub struct AppState {
     pub cfg: Config,
     pub db: db::Db,
     pub hub: rendezvous::Hub,
-    pub relay: relay::Relay,
+    pub relay: Arc<relay::Relay>,
+    /// Relay nodes' health (distributed relays).
+    pub relays: relays::Registry,
+    /// Failed logins, per user and per IP address.
+    pub limiter: auth::Limiter,
+    /// Small rate limits (ID changes, audit events, token creation).
+    pub throttle: auth::Throttle,
+    /// Sign-in providers: HTTP client and discovery cache.
+    pub idp: idp::Runtime,
+    /// Signs custom clients' provisioning files (`<data>/provision_key`).
+    pub provision_key: ed25519_dalek::SigningKey,
+    /// Tickets for the browser client at `/web/`.
+    pub web: webclient::Tickets,
+}
+
+impl AppState {
+    /// Write an audit record; a failure is logged, never fatal.
+    pub fn audit(&self, a: db::NewAudit) {
+        if let Err(e) = self.db.audit(a) {
+            error!("audit log: {e:#}");
+        }
+    }
 }
 
 pub type Shared = Arc<AppState>;
+
+/// A server state for unit tests: an in-memory database, a scratch data folder.
+#[cfg(test)]
+pub fn test_state() -> Shared {
+    let data_dir = std::env::temp_dir().join(format!("tetherd-test-{}", tether_proto::crypto::random_token()));
+    Arc::new(AppState {
+        cfg: Config { bind: SocketAddr::from(([127, 0, 0, 1], 0)), data_dir, public_url: None, relay_secret: "test".into() },
+        db: db::Db::open(std::path::Path::new(":memory:")).unwrap(),
+        hub: rendezvous::Hub::default(),
+        relay: Arc::new(relay::Relay::default()),
+        relays: relays::Registry::default(),
+        limiter: auth::Limiter::default(),
+        throttle: auth::Throttle::default(),
+        idp: idp::Runtime::default(),
+        provision_key: ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+        web: webclient::Tickets::default(),
+    })
+}
 
 fn load_config() -> anyhow::Result<Config> {
     let data_dir = PathBuf::from(std::env::var("TETHER_DATA").unwrap_or_else(|_| "./data".into()));
@@ -45,7 +107,7 @@ fn load_config() -> anyhow::Result<Config> {
                 Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
                 _ => {
                     let s = tether_proto::crypto::random_token();
-                    std::fs::write(&p, &s)?;
+                    write_private(&p, &s)?;
                     s
                 }
             }
@@ -59,15 +121,74 @@ fn load_config() -> anyhow::Result<Config> {
     })
 }
 
-async fn index(axum::extract::State(st): axum::extract::State<Shared>) -> axum::response::Html<String> {
-    let online = st.hub.online_count();
-    axum::response::Html(format!(
-        "<!doctype html><meta charset=utf-8><title>Tether server</title>\
-         <body style=\"font:15px system-ui;background:#111;color:#ddd;display:grid;place-items:center;height:90vh\">\
-         <div><h2 style=\"font-weight:600\">Tether server {}</h2><p>{online} device(s) online.</p>\
-         <p style=\"color:#888\">Point your Tether clients at this address.</p></div>",
-        env!("CARGO_PKG_VERSION")
-    ))
+/// Write a file only its owner can read (mode 0600 on Unix).
+fn write_private(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        f.write_all(contents.as_bytes())?;
+        // An existing file keeps its old mode with `open`; set it again.
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, contents)
+    }
+}
+
+pub const INITIAL_PASSWORD_FILE: &str = "initial_admin_password";
+
+/// First start: make the `admin` user. Its password comes from
+/// `TETHER_ADMIN_PASSWORD`, or is random and goes to the log once and to
+/// `<data>/initial_admin_password`. It must be changed at the first login.
+fn first_admin(st: &AppState) -> anyhow::Result<()> {
+    if st.db.user_count()? > 0 {
+        return Ok(());
+    }
+    let from_env = std::env::var("TETHER_ADMIN_PASSWORD").ok().filter(|p| !p.is_empty());
+    if let Some(p) = &from_env {
+        if let Some(problem) = auth::password_problem(p) {
+            anyhow::bail!("TETHER_ADMIN_PASSWORD: {problem}");
+        }
+    }
+    let password = from_env.clone().unwrap_or_else(auth::random_password);
+    st.db.create_user("admin", &auth::hash_password(&password), db::Role::Admin, true)?;
+    st.audit(db::NewAudit { category: "console", action: "user_create".into(), user: "admin".into(), detail: "first admin, made at first start".into(), ..Default::default() });
+    if from_env.is_some() {
+        info!("created the web console user \"admin\" with the password from TETHER_ADMIN_PASSWORD; it must be changed at the first login");
+    } else {
+        let path = st.cfg.data_dir.join(INITIAL_PASSWORD_FILE);
+        write_private(&path, &format!("{password}\n"))?;
+        warn!(
+            "created the web console user \"admin\" with the password {password} (also saved in {}). \
+             Log in at the server's address and change it; this is shown only once.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Security headers on every answer.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    let set = |h: &mut axum::http::HeaderMap, k: &'static str, v: &'static str| {
+        h.entry(k).or_insert(HeaderValue::from_static(v));
+    };
+    set(
+        h,
+        "content-security-policy",
+        "default-src 'none'; style-src 'self'; img-src 'self' data:; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    );
+    set(h, "x-frame-options", "DENY");
+    set(h, "x-content-type-options", "nosniff");
+    set(h, "referrer-policy", "same-origin");
+    set(h, "cross-origin-opener-policy", "same-origin");
+    if !h.contains_key(header::CACHE_CONTROL) {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
 }
 
 #[tokio::main]
@@ -75,22 +196,51 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
+    let mode = std::env::args().nth(1).or_else(|| std::env::var("TETHER_MODE").ok()).unwrap_or_default();
+    match mode.as_str() {
+        "relay" => return relays::run_node().await,
+        "" | "server" => {}
+        "-h" | "--help" | "help" => {
+            println!("tetherd {}\n\nUsage:\n  tetherd           the server (rendezvous, relay, web console, API)\n  tetherd relay     a relay node (needs TETHER_RELAY_KEY and TETHER_SERVER)\n\nSee the README for the environment variables.", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        other => anyhow::bail!("unknown mode {other:?}: use `tetherd` or `tetherd relay`"),
+    }
     let cfg = load_config()?;
     let db = db::Db::open(&cfg.data_dir.join("tether.db"))?;
+    // The database holds password hashes and session data: owner only.
+    #[cfg(unix)]
+    for f in ["tether.db", "tether.db-wal", "tether.db-shm"] {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(cfg.data_dir.join(f), std::fs::Permissions::from_mode(0o600));
+    }
     let bind = cfg.bind;
-    let st: Shared = Arc::new(AppState { cfg, db, hub: rendezvous::Hub::default(), relay: relay::Relay::default() });
+    let provision_key = custom::load_key(&cfg.data_dir)?;
+    let st: Shared = Arc::new(AppState {
+        cfg,
+        db,
+        hub: rendezvous::Hub::default(),
+        relay: Arc::new(relay::Relay::default()),
+        relays: relays::Registry::default(),
+        limiter: auth::Limiter::default(),
+        throttle: auth::Throttle::default(),
+        idp: idp::Runtime::default(),
+        provision_key,
+        web: webclient::Tickets::default(),
+    });
+    first_admin(&st)?;
     let app = Router::new()
-        .route("/", get(index))
         .route("/api/health", get(|| async { "ok" }))
         .route("/ws/rendezvous", get(rendezvous::ws_handler))
         .route("/ws/relay", get(relay::ws_handler))
+        .merge(api::routes())
+        .merge(web::routes())
+        .layer(axum::middleware::from_fn(security_headers))
         .with_state(st);
     info!("tetherd {} listening on {bind}", env!("CARGO_PKG_VERSION"));
     let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(relays::shutdown_signal())
         .await?;
     Ok(())
 }
@@ -110,17 +260,19 @@ pub fn client_ip(headers: &axum::http::HeaderMap, peer: SocketAddr) -> String {
     peer.ip().to_string()
 }
 
+/// The request came over HTTPS (directly or through a proxy that says so).
+pub fn is_https(headers: &axum::http::HeaderMap) -> bool {
+    headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).is_some_and(|p| p.eq_ignore_ascii_case("https"))
+        || headers.get("cf-visitor").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("https"))
+}
+
 /// Base URL (ws:// or wss://) for this request.
 pub fn base_url(st: &AppState, headers: &axum::http::HeaderMap) -> String {
     if let Some(u) = &st.cfg.public_url {
         return u.clone();
     }
     let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("localhost");
-    let https = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|p| p.eq_ignore_ascii_case("https"))
-        || headers.contains_key("cf-visitor");
+    let https = is_https(headers) || headers.contains_key("cf-visitor");
     format!("{}://{host}", if https { "wss" } else { "ws" })
 }
 
