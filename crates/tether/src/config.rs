@@ -386,7 +386,7 @@ impl Config {
 
     /// The LAN listener is on.
     pub fn direct_on(&self) -> bool {
-        self.incoming_allowed() && self.managed.allow_direct.unwrap_or(self.direct_access)
+        self.incoming_allowed() && self.direct_access && self.managed.allow_direct != Some(false)
     }
 
     pub fn require_login(&self) -> bool {
