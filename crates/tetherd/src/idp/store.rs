@@ -540,7 +540,12 @@ impl Db {
     /// How the user signs in: `local` or `ldap` (or a provider's source).
     pub fn set_user_source(&self, id: i64, source: &str) -> Result<()> {
         let c = self.0.lock().unwrap();
-        c.execute("UPDATE users SET source=?2 WHERE id=?1", params![id, source])?;
+        // The directory owns an LDAP user's password: a pending "change your
+        // password" from Tether could never be met.
+        c.execute(
+            "UPDATE users SET source=?2, must_change = CASE WHEN ?2 = 'ldap' THEN 0 ELSE must_change END WHERE id=?1",
+            params![id, source],
+        )?;
         Ok(())
     }
 

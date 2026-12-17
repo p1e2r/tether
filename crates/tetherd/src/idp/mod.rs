@@ -209,7 +209,7 @@ pub fn clean_username(s: &str) -> String {
 /// How long an emailed code works.
 pub const CODE_SECS: i64 = 10 * 60;
 
-/// Email a fresh code to `to`. Limited to 3 a user per 10 minutes and 30 an
+/// Email a fresh code to `to`. Limited to 5 a user per 10 minutes and 30 an
 /// address (IP) per hour. Audited.
 pub async fn send_code(st: &AppState, user: &crate::db::User, purpose: &'static str, to: &str, ip: &str) -> Result<(), String> {
     let cfg = smtp_config(st);
@@ -217,7 +217,7 @@ pub async fn send_code(st: &AppState, user: &crate::db::User, purpose: &'static 
         return Err("Email isn't set up on this server".into());
     }
     let now = crate::now();
-    if !st.throttle.allow(&format!("email:{}", user.id), 3, 600, now) || !st.throttle.allow(&format!("email-ip:{ip}"), 30, 3600, now) {
+    if !st.throttle.allow(&format!("email:{}", user.id), 5, 600, now) || !st.throttle.allow(&format!("email-ip:{ip}"), 30, 3600, now) {
         return Err("Too many codes were sent. Wait a few minutes and try again.".into());
     }
     let code = mail::new_code();

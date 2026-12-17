@@ -171,7 +171,12 @@ pub async fn callback(
     let mut r = match flow::callback(&st, &kind, &slug, &q, browser.as_deref()).await {
         Err(f) => {
             let pname = f.provider.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| slug.clone());
-            sso_failed(&st, &ip, &pname, "", &f.message, f.state.as_ref().map(|s| s.purpose.as_str()).unwrap_or("console"));
+            let place = match f.state.as_ref().map(|s| s.purpose.as_str()) {
+                Some("device") => "app",
+                Some("link") => "link",
+                _ => "console",
+            };
+            sso_failed(&st, &ip, &pname, "", &f.message, place);
             match f.state {
                 Some(s) if s.purpose == "device" => {
                     if let Some(h) = &s.device {

@@ -336,7 +336,8 @@ pub fn check_code(st: &AppState, user: &User, code: &str) -> bool {
 fn succeeded(st: &AppState, user: &User, ip: &str, via: &str) {
     st.limiter.clear(&format!("user:{}", user.name.to_ascii_lowercase()));
     let _ = st.db.touch_login(user.id);
-    st.audit(NewAudit { category: "console", action: "login".into(), user: user.name.clone(), ip: ip.into(), detail: via.into(), ..Default::default() });
+    let detail = if user.is_ldap() { format!("{via}, LDAP") } else { via.to_string() };
+    st.audit(NewAudit { category: "console", action: "login".into(), user: user.name.clone(), ip: ip.into(), detail, ..Default::default() });
 }
 
 /// Both steps at once (the API and the app send the code with the password).
