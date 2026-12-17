@@ -156,6 +156,7 @@ fn second_factor(st: &AppState, user: User, ip: &str, via: &str) -> Outcome {
 
 /// Check the password against the directory. Wrong passwords count like
 /// local ones; a directory that can't be reached doesn't.
+#[allow(clippy::result_large_err)] // The refusal is the login's own answer.
 fn ldap_check(st: &AppState, cfg: &idp::ldap::Config, username: &str, password: &str, ip: &str, via: &str) -> Result<idp::ldap::DirUser, Outcome> {
     let r = match tokio::runtime::Handle::try_current() {
         Ok(h) => h.block_on(idp::ldap::authenticate(cfg, username, password)),

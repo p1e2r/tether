@@ -102,13 +102,13 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new(state: Option<SsoState>, provider: Option<Provider>, message: impl Into<String>) -> Self {
-        Failure { state, provider, message: message.into() }
+    fn new(state: Option<SsoState>, provider: Option<Provider>, message: impl Into<String>) -> Box<Self> {
+        Box::new(Failure { state, provider, message: message.into() })
     }
 }
 
 /// Handle `/auth/<kind>/<slug>/callback?code=...&state=...`.
-pub async fn callback(st: &AppState, kind: &str, slug: &str, q: &HashMap<String, String>, browser: Option<&str>) -> Result<Answer, Failure> {
+pub async fn callback(st: &AppState, kind: &str, slug: &str, q: &HashMap<String, String>, browser: Option<&str>) -> Result<Answer, Box<Failure>> {
     let raw_state = q.get("state").map(String::as_str).unwrap_or("");
     let state = if raw_state.is_empty() || raw_state.len() > 200 {
         None
