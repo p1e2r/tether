@@ -5,13 +5,14 @@ use crate::config::Config;
 use anyhow::{anyhow, Result};
 use std::{
     collections::HashMap,
-    sync::{atomic::{AtomicU32, Ordering}, Arc, Mutex},
+    sync::{atomic::{AtomicBool, AtomicU32, Ordering}, Arc, Mutex},
     time::Duration,
 };
 use tether_proto::{
+    book::BookReply,
     crypto,
     msg::SessionKind,
-    rendezvous::{AuditEvent, ConnectResult, FromServer, LoginResult, ToServer},
+    rendezvous::{AuditEvent, ConnectResult, FromServer, LoginResult, Strategy, ToServer},
     transport::{self, FrameSink},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -119,18 +120,24 @@ pub struct State {
     pub failures: Vec<std::time::Instant>,
     /// The account the server says this device is logged in to.
     pub account: Option<String>,
+    /// The server's address books, while logged in.
+    pub books: crate::books::Books,
 }
 
 pub struct Core {
     pub state: Mutex<State>,
-    to_server: Mutex<Option<mpsc::UnboundedSender<ToServer>>>,
+    pub(crate) to_server: Mutex<Option<mpsc::UnboundedSender<ToServer>>>,
     pending: Mutex<HashMap<u32, oneshot::Sender<ConnectResult>>>,
     logins: Mutex<HashMap<u32, oneshot::Sender<LoginResult>>>,
     /// Waiting for the answer to a change of ID.
     id_change: Mutex<Option<oneshot::Sender<Result<String, String>>>>,
     /// Waiting for the answer to a log out.
     account_wait: Mutex<Option<oneshot::Sender<Option<String>>>>,
-    next_req: AtomicU32,
+    pub(crate) next_req: AtomicU32,
+    /// Address book requests waiting for the server.
+    pub(crate) book_reqs: Mutex<HashMap<u32, oneshot::Sender<BookReply>>>,
+    pub(crate) books_loading: AtomicBool,
+    pub(crate) books_again: AtomicBool,
     pub rt: tokio::runtime::Handle,
     /// Called when state changes (GUI repaint).
     pub notify: Mutex<Option<Box<dyn Fn() + Send>>>,
@@ -147,12 +154,13 @@ impl Core {
             state: Mutex::new(State {
                 id: cfg.last_id.clone(),
                 account: cfg.account.clone(),
-                cfg,
                 link: Link::Connecting,
-                otp: crypto::random_password(6),
+                otp: otp(cfg.otp_length()),
+                cfg,
                 incoming: Vec::new(),
                 asks: Vec::new(),
                 failures: Vec::new(),
+                books: Default::default(),
             }),
             to_server: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
@@ -160,6 +168,9 @@ impl Core {
             id_change: Mutex::new(None),
             account_wait: Mutex::new(None),
             next_req: AtomicU32::new(1),
+            book_reqs: Mutex::new(HashMap::new()),
+            books_loading: AtomicBool::new(false),
+            books_again: AtomicBool::new(false),
             rt: rt.clone(),
             notify: Mutex::new(None),
             reconnect: tokio::sync::Notify::new(),
@@ -206,7 +217,28 @@ impl Core {
     }
 
     pub fn new_otp(&self) {
-        self.state.lock().unwrap().otp = crypto::random_password(6);
+        let mut st = self.state.lock().unwrap();
+        st.otp = otp(st.cfg.otp_length());
+        drop(st);
+        self.changed();
+    }
+
+    /// Settings from the server's strategy (sent at registration and pushed
+    /// whenever an admin changes them).
+    fn apply_strategy(&self, s: Strategy) {
+        let mut st = self.state.lock().unwrap();
+        let old_len = st.cfg.otp_length();
+        if !st.cfg.apply_strategy(s) {
+            return;
+        }
+        info!("settings from the server: {}", if st.cfg.is_managed() { "managed by your organization" } else { "none" });
+        if let Err(e) = st.cfg.save() {
+            warn!("saving config: {e:#}");
+        }
+        if st.cfg.otp_length() != old_len {
+            st.otp = otp(st.cfg.otp_length());
+        }
+        drop(st);
         self.changed();
     }
 
@@ -240,7 +272,7 @@ impl Core {
 
     /// Log this device in to an account on the server. On success the
     /// device-login token is kept in the config and sent on every connect.
-    pub async fn login(&self, username: &str, password: &str, code: Option<&str>) -> Result<LoginResult> {
+    pub async fn login(self: &Arc<Self>, username: &str, password: &str, code: Option<&str>) -> Result<LoginResult> {
         let req = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.logins.lock().unwrap().insert(req, tx);
@@ -274,6 +306,9 @@ impl Core {
                 c.account = Some(account.clone());
             });
         }
+        if matches!(r, LoginResult::Ok { .. }) {
+            self.refresh_books();
+        }
         Ok(r)
     }
 
@@ -303,6 +338,7 @@ impl Core {
 
     fn forget_account(&self) {
         self.state.lock().unwrap().account = None;
+        self.clear_books();
         self.update_cfg(|c| {
             c.account_token = None;
             c.account = None;
@@ -360,9 +396,10 @@ impl Core {
         self.changed();
     }
 
-    fn set_account(&self, account: Option<String>) {
+    fn set_account(self: &Arc<Self>, account: Option<String>) {
         let mut st = self.state.lock().unwrap();
         let changed = st.account != account;
+        let logged_in = account.is_some();
         st.account = account.clone();
         if account.is_none() && st.cfg.account_token.is_some() {
             // The token was revoked or isn't valid on this server any more.
@@ -373,6 +410,11 @@ impl Core {
             let _ = st.cfg.save();
         }
         drop(st);
+        if logged_in {
+            self.refresh_books();
+        } else {
+            self.clear_books();
+        }
         if changed {
             self.changed();
         }
@@ -396,6 +438,7 @@ impl Core {
             for (_, tx) in self.pending.lock().unwrap().drain() {
                 let _ = tx.send(ConnectResult::Denied("lost the server connection".into()));
             }
+            self.book_reqs.lock().unwrap().clear();
             for (_, tx) in self.logins.lock().unwrap().drain() {
                 let _ = tx.send(LoginResult::Failed("lost the server connection".into()));
             }
@@ -463,7 +506,8 @@ impl Core {
                 Ok(Ok(Some(m))) => m,
             };
             match m {
-                FromServer::Registered { id, account, .. } => {
+                FromServer::Registered { id, account, strategy, .. } => {
+                    self.apply_strategy(strategy);
                     info!("online as {}", tether_proto::id::pretty(&id));
                     if let Some(a) = &account {
                         info!("logged in as {a}");
@@ -485,13 +529,16 @@ impl Core {
                         let _ = tx.send(result);
                     }
                 }
-                FromServer::Incoming { session, relay, controller, kind, perms, preauthorized: _, controller_pubkey } => {
+                FromServer::Incoming { session, relay, controller, kind, perms, preauthorized, controller_pubkey } => {
                     let core = self.clone();
                     let tx = tx.clone();
                     tokio::spawn(async move {
-                        crate::host::run(core, tx, session, relay, controller, kind, perms, controller_pubkey).await;
+                        crate::host::run(core, tx, session, relay, controller, kind, perms, preauthorized, controller_pubkey).await;
                     });
                 }
+                FromServer::StrategyUpdate(s) => self.apply_strategy(s),
+                FromServer::BookReply { req, reply } => self.book_reply(req, reply),
+                FromServer::BooksChanged { .. } => self.refresh_books(),
                 FromServer::Error(e) => {
                     warn!("server: {e}");
                     if e.contains("secret mismatch") || e.contains("replaced") {
@@ -529,10 +576,15 @@ impl Core {
                     }
                 }
                 FromServer::Kill { session } => self.kill(&session, &tx),
-                FromServer::HelloOk { .. } | FromServer::Pong(_) | FromServer::StrategyUpdate(_) => {}
+                FromServer::HelloOk { .. } | FromServer::Pong(_) => {}
             }
         };
         writer.abort();
         res
     }
+}
+
+/// A new one-time password (empty when they're turned off).
+fn otp(len: usize) -> String {
+    if len == 0 { String::new() } else { crypto::random_password(len) }
 }

@@ -15,6 +15,8 @@
 //! tether change-id <new id>      pick a new ID (6 to 16 letters, digits, - or _)
 //! tether book [add <id or IP> [--name n] [--tag t]... | remove <id> | tag <id> <t,t>]
 //!                                list or change the address book
+//! tether books [<book> [add <id> [--name n] [--tag t]... | remove <id>]]
+//!                                the server's address books (when logged in)
 //! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                [--forward local_port:host:port]...
@@ -23,6 +25,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod books;
 mod capture;
 mod clipboard;
 mod config;
@@ -64,6 +67,9 @@ fn main() -> Result<()> {
         Some("set-password") => {
             let mut c = config::Config::load()?;
             let pw = args.get(1).context("usage: tether set-password <password>")?;
+            if c.permanent_managed {
+                bail!("the permanent password is managed by your organization");
+            }
             c.set_permanent(Some(pw.as_str()).filter(|p| !p.is_empty()));
             c.save()?;
             println!("{}", if c.permanent.is_some() { "permanent password set" } else { "permanent password removed" });
@@ -71,6 +77,9 @@ fn main() -> Result<()> {
         }
         Some("direct-access") => {
             let mut c = config::Config::load()?;
+            if c.locked() || c.managed.allow_direct.is_some() {
+                bail!("direct access is managed by your organization");
+            }
             c.direct_access = match args.get(1).map(String::as_str) {
                 Some("on") => true,
                 Some("off") => false,
@@ -176,6 +185,10 @@ fn main() -> Result<()> {
             println!("address book saved ({} computers)", c.book.len());
             Ok(())
         }
+        Some("books") => {
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            rt.block_on(server_books(core, &args[1..]))
+        }
         Some("login") => {
             let usage = "usage: tether login <user> [--code 123456]";
             let user = args.get(1).filter(|a| !a.starts_with("--")).context(usage)?.clone();
@@ -243,7 +256,7 @@ fn main() -> Result<()> {
             rt.block_on(headless_connect(core, &args[1..]))
         }
         Some("-h" | "--help" | "help") => {
-            println!("{}", include_str!("main.rs").lines().skip(3).take(18).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
+            println!("{}", include_str!("main.rs").lines().skip(3).take(20).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
             Ok(())
         }
         Some(other) => bail!("unknown command {other:?}; try `tether help`"),
@@ -282,6 +295,64 @@ async fn wait_online(core: &core::CoreRef) -> Result<()> {
         core::Link::Offline(e) => bail!("can't reach the server: {e}"),
         _ => bail!("can't reach the server"),
     }
+}
+
+/// `tether books`: list, show and change the server's address books.
+async fn server_books(core: core::CoreRef, args: &[String]) -> Result<()> {
+    use tether_proto::book::{BookEntry, BookOp};
+    let usage = "usage: tether books [<book> [add <id> [--name n] [--tag t]... | remove <id>]]";
+    wait_online(&core).await?;
+    if core.state.lock().unwrap().account.is_none() {
+        bail!("log in first (`tether login <user>`)");
+    }
+    core.books_now().await?;
+    let books = core.state.lock().unwrap().books.clone();
+    if let Some(n) = &books.notice {
+        println!("{n}");
+    }
+    let Some(which) = args.first() else {
+        for b in &books.list {
+            let n = books.content.get(&b.id).map_or(0, |c| c.entries.len());
+            let whose = if b.personal { "yours".to_string() } else { format!("shared by {}", b.owner) };
+            println!("{:>4}  {:<28} {:<22} {:<10} {n} computer(s)", b.id, b.name, whose, if b.writable { "read-write" } else { "read-only" });
+        }
+        return Ok(());
+    };
+    let info = books
+        .list
+        .iter()
+        .find(|b| b.id.to_string() == *which || b.name.eq_ignore_ascii_case(which))
+        .with_context(|| format!("no address book {which:?}; `tether books` lists them"))?
+        .clone();
+    let peer = |s: Option<&String>| -> Result<String> {
+        let s = s.context(usage)?;
+        tether_proto::id::normalize(s).or_else(|| controller::parse_direct(s).map(|_| s.clone())).with_context(|| format!("{s:?} isn't an ID or an IP address"))
+    };
+    let book = match args.get(1).map(String::as_str) {
+        None => books.content.get(&info.id).cloned().unwrap_or_default(),
+        Some("add") => {
+            let id = peer(args.get(2))?;
+            let mut e = BookEntry { id, ..Default::default() };
+            let mut it = args[3..].iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--name" => e.alias = it.next().context(usage)?.clone(),
+                    "--tag" => e.tags.push(it.next().context(usage)?.trim().to_string()),
+                    _ => bail!(usage),
+                }
+            }
+            let mut ops: Vec<BookOp> = e.tags.iter().map(|t| BookOp::AddTag(t.clone())).collect();
+            ops.push(BookOp::Upsert(e));
+            core.book_edit_now(info.id, ops).await?
+        }
+        Some("remove") => core.book_edit_now(info.id, vec![BookOp::Remove(peer(args.get(2))?)]).await?,
+        _ => bail!(usage),
+    };
+    println!("{} ({}, {} computer(s))", info.name, if info.writable { "read-write" } else { "read-only" }, book.entries.len());
+    for e in &book.entries {
+        println!("  {:<16} {:<20} {:<24} {}", tether_proto::id::pretty(&e.id), e.alias, e.tags.join(", "), e.note);
+    }
+    Ok(())
 }
 
 /// Read one line from the terminal.
@@ -374,8 +445,17 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 }
             }
             controller::Event::Perms(p) => println!("permissions changed: {p:?}"),
-            controller::Event::Connected { displays, fingerprint, info, .. } => {
+            controller::Event::Connected { displays, fingerprint, info, perms, .. } => {
                 println!("connected; host key {fingerprint}; {} display(s); {:?}", displays.len(), info.map(|i| i.hostname));
+                let allowed: Vec<&str> = perms.fields().iter().filter(|f| f.2).map(|f| f.0).collect();
+                println!("allowed in this session: {}", if allowed.is_empty() { "nothing".to_string() } else { allowed.join(", ") });
+                // Send what was asked for anyway: the other computer must refuse it.
+                if (mv.is_some() || text.is_some()) && !perms.input {
+                    println!("note: mouse and keyboard aren't allowed; the other computer will ignore them");
+                }
+                if (ls.is_some() || get.is_some() || put.is_some()) && !perms.file_transfer {
+                    println!("note: file transfer isn't allowed; the other computer will refuse it");
+                }
                 for f in &forwards {
                     h.tunnels.send(controller::TunnelCmd::Add(f.clone()))?;
                 }
