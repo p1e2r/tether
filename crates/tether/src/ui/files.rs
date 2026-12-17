@@ -373,12 +373,27 @@ impl RemoteWindow {
             .items_center()
             .gap_2()
             .child(icon(if side == Side::Local { "laptop" } else { "monitor" }, 18., t.accent))
-            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(title));
+            .child(div().flex_1().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).child(title));
 
         let send_label = match side {
             Side::Local => "Send",
             Side::Remote => "Receive",
         };
+        let header = header
+            .child(
+                button(t, ("send", k), send_label, Btn::Primary)
+                    .icon(kit_icon(if side == Side::Remote { "arrow-left" } else { "arrow-right" }))
+                    .when(side == Side::Local, |b| b.icon_position(ButtonIconPosition::Trailing))
+                    .disabled(!has_sel)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(s) = this.tabs.get_mut(idx) {
+                            if let Some(f) = s.files.as_mut() {
+                                f.transfer(&s.handle, side);
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
         let tools = div()
             .px_2()
             .pb_2()
@@ -405,6 +420,8 @@ impl RemoteWindow {
                     .items_center()
                     .overflow_hidden()
                     .text_size(px(font::BODY_SMALL))
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .child(if pane.path.is_empty() { "…".to_string() } else { pane.path.clone() }),
             )
             .child(act(cx, "refresh", "rotate-cw", |f, h, s| f.refresh(h, s)))
@@ -433,21 +450,7 @@ impl RemoteWindow {
                     }
                 })
                 .into_any_element()
-            })
-            .child(
-                button(t, ("send", k), send_label, Btn::Primary)
-                    .icon(kit_icon(if side == Side::Remote { "arrow-left" } else { "arrow-right" }))
-                    .when(side == Side::Local, |b| b.icon_position(ButtonIconPosition::Trailing))
-                    .disabled(!has_sel)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(s) = this.tabs.get_mut(idx) {
-                            if let Some(f) = s.files.as_mut() {
-                                f.transfer(&s.handle, side);
-                            }
-                        }
-                        cx.notify();
-                    })),
-            );
+            });
 
         let naming = (f.naming == Some(side)).then(|| {
             div().px_2().pb_2().flex().gap_2().child(div().flex_1().child(f.name_input.clone())).child(

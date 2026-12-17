@@ -14,7 +14,6 @@ use std::sync::OnceLock;
 /// The app's colors, each from a Material color role, as `0xRRGGBB`.
 #[derive(Clone, Copy)]
 pub struct Theme {
-    pub dark: bool,
     /// Main background (right side of the home screen, dialogs): surface.
     pub bg: u32,
     /// Left pane, tab bar: surface container.
@@ -48,19 +47,16 @@ pub struct Theme {
     pub surface_low: u32,
     pub surface_high: u32,
     pub surface_highest: u32,
-    /// Error and on error.
+    /// Error.
     pub err: u32,
-    pub on_err: u32,
     pub err_box: u32,
     pub on_err_box: u32,
     /// Success and warning (the kit's status roles, harmonized with primary).
     pub ok: u32,
     pub warn: u32,
-    pub on_warn: u32,
     /// Inverse surface (snackbars) and its text.
     pub inverse: u32,
     pub on_inverse: u32,
-    pub inverse_accent: u32,
 }
 
 /// Material 3 shape scale (corner radii in px).
@@ -74,12 +70,10 @@ pub mod shape {
 
 /// Material 3 type scale (font sizes in px) used across the app.
 pub mod font {
-    pub const DISPLAY_SMALL: f32 = 36.;
     pub const HEADLINE_SMALL: f32 = 24.;
     pub const TITLE_LARGE: f32 = 22.;
     pub const TITLE_MEDIUM: f32 = 16.;
     pub const TITLE_SMALL: f32 = 14.;
-    pub const BODY_LARGE: f32 = 16.;
     pub const BODY_MEDIUM: f32 = 14.;
     pub const BODY_SMALL: f32 = 12.;
     pub const LABEL_LARGE: f32 = 14.;
@@ -101,7 +95,6 @@ fn build(dark: bool) -> Theme {
     let s = scheme(dark);
     let text = hex(&s, R::ON_SURFACE);
     Theme {
-        dark,
         bg: hex(&s, R::SURFACE),
         pane: hex(&s, R::SURFACE_CONTAINER),
         border: hex(&s, R::OUTLINE_VARIANT),
@@ -123,15 +116,12 @@ fn build(dark: bool) -> Theme {
         surface_high: hex(&s, R::SURFACE_CONTAINER_HIGH),
         surface_highest: hex(&s, R::SURFACE_CONTAINER_HIGHEST),
         err: hex(&s, R::ERROR),
-        on_err: hex(&s, R::ON_ERROR),
         err_box: hex(&s, R::ERROR_CONTAINER),
         on_err_box: hex(&s, R::ON_ERROR_CONTAINER),
         ok: hex(&s, R::SUCCESS),
         warn: hex(&s, R::WARNING),
-        on_warn: hex(&s, R::ON_WARNING),
         inverse: hex(&s, R::INVERSE_SURFACE),
         on_inverse: hex(&s, R::INVERSE_ON_SURFACE),
-        inverse_accent: hex(&s, R::INVERSE_PRIMARY),
     }
 }
 
@@ -215,6 +205,5 @@ mod tests {
         let (l, d) = (super::build(false), super::build(true));
         assert_eq!(l.accent, 0x6750a4);
         assert_eq!(d.accent, 0xd0bcff);
-        assert!(!l.dark && d.dark);
     }
 }

@@ -3,9 +3,10 @@
 
 use super::{
     remote::RemoteWindow,
-    theme::{Theme, c},
+    theme::{Theme, c, font, shape},
     widgets::{TextField, icon, icon_button},
 };
+use gpui_kit_material::components::IconButtonVariant;
 use crate::{controller::TunnelCmd, tunnel::Forward};
 use gpui::{ClickEvent, Context, Div, Entity, FontWeight, div, prelude::*, px};
 
@@ -82,12 +83,11 @@ impl RemoteWindow {
             .flex()
             .flex_row()
             .items_center()
-            .h(px(34.))
-            .bg(c(t.pane))
+            .h(px(40.))
             .border_b_1()
             .border_color(c(t.border))
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(font::LABEL_LARGE))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(c(t.muted))
             .child(cell(130.).child("Local Port"))
             .child(div().flex_1().px_3().child("Remote Host"))
@@ -98,7 +98,7 @@ impl RemoteWindow {
             .flex()
             .flex_row()
             .items_center()
-            .py_2()
+            .py_3()
             .border_b_1()
             .border_color(c(t.border))
             .child(cell(130.).child(field(&v.local)))
@@ -107,7 +107,8 @@ impl RemoteWindow {
             .child(
                 cell(70.).child(
                     icon_button(t, ("fwd-add", idx), "plus", 16.)
-                        .when(!connected, |d| d.opacity(0.4))
+                        .variant(IconButtonVariant::Filled)
+                        .disabled(!connected)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.add_forward(idx, cx))),
                 ),
             );
@@ -119,11 +120,13 @@ impl RemoteWindow {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .h(px(40.))
+                    .h(px(48.))
                     .border_b_1()
                     .border_color(c(t.border))
-                    .text_size(px(13.))
-                    .child(cell(130.).flex().flex_row().items_center().gap_2().child(div().size(px(7.)).rounded_full().bg(c(t.ok))).child(port.to_string()))
+                    .text_size(px(font::BODY_MEDIUM))
+                    .text_color(c(t.text))
+                    .hover(|d| d.bg(t.hover))
+                    .child(cell(130.).flex().flex_row().items_center().gap_2().child(div().size(px(8.)).rounded_full().bg(c(t.ok))).child(port.to_string()))
                     .child(div().flex_1().px_3().child(r.fwd.host.clone()))
                     .child(cell(130.).child(r.fwd.port.to_string()))
                     .child(cell(70.).child(icon_button(t, ("fwd-del", i), "trash", 15.).on_click(cx.listener(
@@ -147,8 +150,8 @@ impl RemoteWindow {
                     .flex_col()
                     .items_center()
                     .gap_2()
-                    .child(icon("cable", 28., t.hint))
-                    .child(div().text_size(px(12.)).text_color(c(t.hint)).child("No ports forwarded yet")),
+                    .child(icon("cable", 48., t.hint))
+                    .child(div().text_size(px(font::BODY_MEDIUM)).text_color(c(t.muted)).child("No ports forwarded yet")),
             );
         }
         let hint = match (&v.error, v.rows.first()) {
@@ -170,9 +173,21 @@ impl RemoteWindow {
             .flex()
             .flex_col()
             .bg(c(t.bg))
-            .child(header)
-            .child(add_row)
-            .child(list)
+            .p_3()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(shape::MEDIUM))
+                    .bg(c(t.surface_low))
+                    .overflow_hidden()
+                    .child(header)
+                    .child(add_row)
+                    .child(list),
+            )
             .child(
                 div()
                     .flex()
@@ -180,12 +195,11 @@ impl RemoteWindow {
                     .items_center()
                     .justify_between()
                     .gap_4()
-                    .px_3()
-                    .h(px(34.))
-                    .border_t_1()
-                    .border_color(c(t.border))
-                    .bg(c(t.pane))
-                    .text_size(px(12.))
+                    .px_4()
+                    .h(px(40.))
+                    .rounded_full()
+                    .bg(c(t.surface_high))
+                    .text_size(px(font::BODY_SMALL))
                     .text_color(c(t.muted))
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(hint))
                     .child(div().flex_none().child(conns)),
