@@ -228,6 +228,8 @@ pub fn systemd_unit(exe: &std::path::Path, config_dir: Option<&std::path::Path>,
         s.push_str(&format!("Environment={}\n", systemd_quote(&format!("HOME={}", u.home.display()))));
         s.push_str(&format!("Environment={}\n", systemd_quote(&format!("DISPLAY={}", u.display))));
         s.push_str(&format!("Environment={}\n", systemd_quote(&format!("XAUTHORITY={}", u.home.join(".Xauthority").display()))));
+        // The user's sound server (for sending sound); %U is that user's id.
+        s.push_str("Environment=XDG_RUNTIME_DIR=/run/user/%U\n");
     }
     if let Some(d) = config_dir {
         s.push_str(&format!("Environment={}\n", systemd_quote(&format!("TETHER_CONFIG_DIR={}", d.display()))));
@@ -729,7 +731,7 @@ mod tests {
         assert!(u.contains("WantedBy=default.target") && !u.contains("User="));
         let su = SystemUser { name: "ann".into(), home: "/home/ann".into(), display: ":0".into() };
         let s = systemd_unit(exe, Some(std::path::Path::new("/srv/te%ther")), Some(&su));
-        assert!(s.contains("User=ann\n") && s.contains("Environment=\"XAUTHORITY=/home/ann/.Xauthority\"") && s.contains("WantedBy=graphical.target"));
+        assert!(s.contains("User=ann\n") && s.contains("Environment=\"XAUTHORITY=/home/ann/.Xauthority\"") && s.contains("XDG_RUNTIME_DIR=/run/user/%U") && s.contains("WantedBy=graphical.target"));
         assert!(s.contains("Environment=\"TETHER_CONFIG_DIR=/srv/te%%ther\""), "% is escaped for systemd");
         let p = launchd_plist(std::path::Path::new("/Applications/A&B.app/Contents/MacOS/tether"), None, std::path::Path::new("/tmp/logs"));
         assert!(p.contains("<string>/Applications/A&amp;B.app/Contents/MacOS/tether</string>"));

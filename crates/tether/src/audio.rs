@@ -123,6 +123,38 @@ impl FromStereo48 {
 
 // --- host: capture --------------------------------------------------------------
 
+/// Point the sound library at the user's sound server when the session's
+/// usual variable is missing (a service started without a login session).
+/// Call before any thread starts.
+#[cfg(target_os = "linux")]
+pub fn find_sound_server() {
+    use std::os::unix::fs::MetadataExt;
+    if std::env::var_os("PULSE_SERVER").is_some() {
+        return;
+    }
+    if std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| std::path::Path::new(&d).join("pulse/native").exists()) {
+        return;
+    }
+    let Ok(uid) = std::fs::metadata("/proc/self").map(|m| m.uid()) else { return };
+    let run = std::path::PathBuf::from(format!("/run/user/{uid}"));
+    let mut found = run.join("pulse/native").exists().then(|| run.join("pulse/native"));
+    // Without a runtime folder PulseAudio puts its socket in /tmp/pulse-*.
+    if found.is_none() {
+        if let Ok(d) = std::fs::read_dir(std::env::temp_dir()) {
+            found = d
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("pulse-"))
+                .filter(|e| e.metadata().is_ok_and(|m| m.uid() == uid))
+                .map(|e| e.path().join("native"))
+                .find(|p| p.exists());
+        }
+    }
+    if let Some(p) = found {
+        // Called from main before any other thread exists.
+        std::env::set_var("PULSE_SERVER", format!("unix:{}", p.display()));
+    }
+}
+
 /// The loopback device: what the speakers play.
 fn loopback_device() -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat)> {
     let host = cpal::default_host();

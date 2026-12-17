@@ -93,9 +93,14 @@ pub struct Recorder {
 impl Recorder {
     /// Start a recording in `dir`. `peer` names the other computer.
     pub fn create(dir: &Path, peer: &str, incoming: bool) -> Result<Recorder> {
+        Self::create_named(dir, peer, peer, incoming)
+    }
+
+    /// Like `create`, with the file named after `label` and `peer` kept inside.
+    pub fn create_named(dir: &Path, label: &str, peer: &str, incoming: bool) -> Result<Recorder> {
         std::fs::create_dir_all(dir).with_context(|| format!("can't make {}", dir.display()))?;
         let started = now_unix();
-        let name = format!("{} {} {}.{EXT}", stamp(started), if incoming { "from" } else { "to" }, safe_name(peer));
+        let name = format!("{} {} {}.{EXT}", stamp(started), if incoming { "from" } else { "to" }, safe_name(label));
         let path = dir.join(name);
         let f = File::options().write(true).create_new(true).open(&path).with_context(|| format!("can't write {}", path.display()))?;
         let mut out = BufWriter::with_capacity(256 * 1024, f);

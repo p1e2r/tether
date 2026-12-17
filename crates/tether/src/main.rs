@@ -60,12 +60,14 @@ use tether_proto::msg::{MouseButton, Msg, RemoteAction, SessionKind};
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu=warn,wgpu_core=warn,wgpu_hal=warn,naga=warn".into()))
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu=warn,wgpu_core=warn,wgpu_hal=warn,naga=warn,pulseaudio::client::reactor=off".into()))
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("host") {
         guess_display();
     }
+    #[cfg(target_os = "linux")]
+    audio::find_sound_server();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build()?;
     match args.first().map(String::as_str) {
         None => {
@@ -669,8 +671,10 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                     image::imageops::replace(c, &img, p.x as i64, p.y as i64);
                 }
                 println!("frame {frames}: {}x{} full={full} patches={} ({} KiB raw)", size.0, size.1, patches.len(), bytes / 1024);
-                // Wait a little for follow-up frames (e.g. the effect of test input).
-                finish_at = Some(tokio::time::Instant::now() + Duration::from_millis(1500 + wait * 1000));
+                // Wait a little for follow-up frames (e.g. the effect of test
+                // input), counted from the first one: a screen that keeps
+                // changing would otherwise never let the session end.
+                finish_at.get_or_insert(tokio::time::Instant::now() + Duration::from_millis(1500 + wait * 1000));
             }
             controller::Event::Cursor { .. } => {}
             controller::Event::Clipboard(t) => println!("remote clipboard: {t}"),

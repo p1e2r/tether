@@ -315,7 +315,9 @@ async fn serve(
     // This computer records the session itself when its strategy says so.
     let mut rec = None;
     if cfg.record_incoming() && perms.view {
-        match recording::Recorder::create(&recording::dir(), &who, true) {
+        // Named after the other computer's ID (or name), shown as `who` inside.
+        let label = from_id.clone().unwrap_or_else(|| name.clone());
+        match recording::Recorder::create_named(&recording::dir(), &label, &who, true) {
             Ok(r) => {
                 info!("recording the session with {who} to {}", r.path().display());
                 audit(AuditEvent::Recording { session: session.to_string(), file: r.file_name(), seconds: 0, start: true });

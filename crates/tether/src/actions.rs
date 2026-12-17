@@ -75,17 +75,19 @@ fn lock() -> Result<()> {
         ("dm-tool", vec!["lock"]),
         ("loginctl", vec!["lock-sessions"]),
     ];
-    let mut last = anyhow!("no way to lock the screen was found");
+    let mut first = None;
     for (p, a) in tries {
         match cmd(p, &a) {
             Ok(()) => {
                 info!("locked the screen with {p}");
                 return Ok(());
             }
-            Err(e) => last = e,
+            Err(e) => {
+                first.get_or_insert(e);
+            }
         }
     }
-    Err(last)
+    Err(anyhow!("can't lock the screen ({})", first.map(|e| e.to_string()).unwrap_or_default()))
 }
 
 #[cfg(target_os = "linux")]
