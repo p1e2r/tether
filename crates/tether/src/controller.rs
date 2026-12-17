@@ -245,6 +245,12 @@ async fn run(
                 let Some(m) = m? else { return Ok("the other side closed the session".into()) };
                 match m {
                     Msg::Frame { seq, width, height, full, tiles, .. } => {
+                        // The size comes from the other computer, so cap it before
+                        // the window allocates a buffer of width * height pixels.
+                        if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
+                            tx.send(&Msg::FrameAck { seq }).await?;
+                            continue;
+                        }
                         let patches = tokio::task::spawn_blocking(move || decode_tiles(tiles)).await?;
                         tx.send(&Msg::FrameAck { seq }).await?;
                         emit(Event::Frame { size: (width as usize, height as usize), full, patches });
@@ -301,6 +307,9 @@ async fn run(
         }
     }
 }
+
+/// Largest screen side we accept from a host (16K is above any real display).
+const MAX_SIDE: u32 = 16384;
 
 fn decode_tiles(tiles: Vec<tether_proto::msg::Tile>) -> Vec<Patch> {
     tiles
