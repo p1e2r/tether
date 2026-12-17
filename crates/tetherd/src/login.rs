@@ -140,12 +140,21 @@ fn succeeded(st: &AppState, user: &User, ip: &str, via: &str) {
 }
 
 /// Both steps at once (the API and the app send the code with the password).
+///
+/// A user who still has to change the password (a new user, or the first
+/// admin) does that in the web console first: no token is handed out before.
 pub fn full(st: &AppState, username: &str, pw: &str, code_in: Option<&str>, ip: &str, via: &str) -> Outcome {
-    match password(st, username, pw, ip, via) {
+    let done = match password(st, username, pw, ip, via) {
         Outcome::NeedCode(u) => match code_in.map(str::trim).filter(|c| !c.is_empty()) {
             Some(c) => code(st, &u, c, ip, via),
             None => Outcome::NeedCode(u),
         },
         other => other,
+    };
+    match done {
+        Outcome::Ok(u) if u.must_change => Outcome::Failed(MUST_CHANGE),
+        other => other,
     }
 }
+
+pub const MUST_CHANGE: &str = "Log in to the web console once and choose a new password first";
