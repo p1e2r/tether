@@ -28,6 +28,10 @@ pub struct Permissions {
     pub audio: bool,
     pub actions: bool,
     pub recording: bool,
+    /// Blank the host's own screen while the session goes on (privacy mode).
+    /// Added in round 6; settings saved before it read as off.
+    #[serde(default)]
+    pub privacy: bool,
 }
 
 impl Permissions {
@@ -41,6 +45,7 @@ impl Permissions {
         audio: true,
         actions: true,
         recording: true,
+        privacy: true,
     };
     pub const NONE: Permissions = Permissions {
         view: false,
@@ -52,6 +57,7 @@ impl Permissions {
         audio: false,
         actions: false,
         recording: false,
+        privacy: false,
     };
     pub fn intersect(self, o: Permissions) -> Permissions {
         Permissions {
@@ -64,6 +70,7 @@ impl Permissions {
             audio: self.audio && o.audio,
             actions: self.actions && o.actions,
             recording: self.recording && o.recording,
+            privacy: self.privacy && o.privacy,
         }
     }
     /// Everything either side allows.
@@ -78,10 +85,11 @@ impl Permissions {
             audio: self.audio || o.audio,
             actions: self.actions || o.actions,
             recording: self.recording || o.recording,
+            privacy: self.privacy || o.privacy,
         }
     }
     /// The permissions as (field name, label, value), in display order.
-    pub fn fields(self) -> [(&'static str, &'static str, bool); 9] {
+    pub fn fields(self) -> [(&'static str, &'static str, bool); 10] {
         [
             ("view", "See the screen", self.view),
             ("input", "Mouse and keyboard", self.input),
@@ -92,6 +100,7 @@ impl Permissions {
             ("audio", "Audio", self.audio),
             ("actions", "Ctrl+Alt+Del, lock, restart", self.actions),
             ("recording", "Recording", self.recording),
+            ("privacy", "Privacy mode (blank the screen)", self.privacy),
         ]
     }
     /// Set one permission by its field name (see `fields`); false if unknown.
@@ -106,6 +115,7 @@ impl Permissions {
             "audio" => &mut self.audio,
             "actions" => &mut self.actions,
             "recording" => &mut self.recording,
+            "privacy" => &mut self.privacy,
             _ => return false,
         };
         *f = on;
@@ -115,7 +125,7 @@ impl Permissions {
     pub fn for_kind(self, kind: SessionKind) -> Permissions {
         match kind {
             SessionKind::Control => self,
-            SessionKind::View => Permissions { input: false, clipboard: false, tunnel: false, actions: false, ..self },
+            SessionKind::View => Permissions { input: false, clipboard: false, tunnel: false, actions: false, privacy: false, ..self },
             SessionKind::FileTransfer => Permissions { file_transfer: self.file_transfer, chat: self.chat, ..Permissions::NONE },
             SessionKind::Tunnel => Permissions { tunnel: self.tunnel, ..Permissions::NONE },
         }
@@ -321,7 +331,32 @@ pub enum Msg {
     /// path ending in `/` is an empty folder. The receiver answers an upload
     /// with its own TransferDone once everything is written.
     TransferDone { xfer: u32, error: Option<String> },
+
+    // ---- round 6: sound, recording, privacy mode, actions ----
+    /// Host -> controller: one Opus packet of what the host is playing
+    /// (48 kHz, stereo, 20 ms).
+    Audio { seq: u32, data: Vec<u8> },
+    /// Controller -> host: send the sound, or stop (muted).
+    AudioOn(bool),
+    /// Host -> controller: the sound can't be sent, and why.
+    AudioUnavailable(String),
+    /// Controller -> host: the controller records this session (shown to
+    /// the person at the host).
+    Recording(bool),
+    /// Host -> controller: the host records this session itself (its
+    /// organization's strategy asks it to).
+    HostRecording(bool),
+    /// Host -> controller: privacy mode is on or off now, or why it couldn't
+    /// be turned on.
+    PrivacyState { on: bool, error: Option<String> },
+    /// Host -> controller: an action (lock, restart, Ctrl+Alt+Del) ran, or why not.
+    ActionDone { action: RemoteAction, error: Option<String> },
 }
+
+/// Sound in sessions: Opus at this rate, in frames of this many samples per channel.
+pub const AUDIO_RATE: u32 = 48_000;
+pub const AUDIO_CHANNELS: usize = 2;
+pub const AUDIO_FRAME: usize = 960;
 
 /// File chunk size used by both sides.
 pub const FILE_CHUNK: usize = 48 * 1024;

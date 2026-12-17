@@ -308,6 +308,9 @@ pub fn strategy_text(s: &Strategy) -> String {
     if let Some(x) = s.preauthorized {
         v.push(format!("preauthorized {}", b(x)));
     }
+    if let Some(x) = s.allow_privacy {
+        v.push(format!("privacy mode {}", b(x)));
+    }
     if v.is_empty() { "sets nothing".into() } else { v.join(", ") }
 }
 

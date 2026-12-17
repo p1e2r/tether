@@ -746,7 +746,10 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
     asker.why = why;
     // The device applies its strategy's permissions too; sending them
     // intersected keeps an old device honest.
-    let perms = role.intersect(strategy.perms.unwrap_or(Permissions::ALL));
+    let mut perms = role.intersect(strategy.perms.unwrap_or(Permissions::ALL));
+    if strategy.allow_privacy == Some(false) {
+        perms.privacy = false;
+    }
     let preauthorized = granted && facts.dev.managed() && me.account.is_some() && strategy.preauthorized == Some(true);
     let online = st.hub.online.lock().unwrap();
     let Some(host) = online.get(&target) else {
@@ -876,6 +879,36 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
         AuditEvent::Alarm { kind, detail } => {
             st.audit(NewAudit { category: "alarm", action: kind, device_id: host_id.into(), detail, ..Default::default() });
         }
+        AuditEvent::Recording { session, file, seconds, start } => {
+            let l = live(&session);
+            st.audit(NewAudit {
+                category: "conn",
+                action: if start { "recording_start" } else { "recording_end" }.into(),
+                device_id: host_id.into(),
+                peer_id: l.as_ref().map(|l| l.controller_id.clone().unwrap_or_else(|| l.controller_name.clone())).unwrap_or_default(),
+                user: l.as_ref().and_then(|l| l.user.clone()).unwrap_or_default(),
+                ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
+                session,
+                detail: cut(&file, 200),
+                seconds: (!start).then_some(seconds as i64),
+                ..Default::default()
+            });
+        }
+        AuditEvent::Action { session, action, error } => {
+            let l = live(&session);
+            let action: String = action.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(32).collect();
+            st.audit(NewAudit {
+                category: "conn",
+                action: if action.is_empty() { "action".into() } else { action },
+                device_id: host_id.into(),
+                peer_id: l.as_ref().map(|l| l.controller_id.clone().unwrap_or_else(|| l.controller_name.clone())).unwrap_or_default(),
+                user: l.as_ref().and_then(|l| l.user.clone()).unwrap_or_default(),
+                ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
+                session,
+                detail: error.map(|e| format!("failed: {}", cut(&e, 200))).unwrap_or_default(),
+                ..Default::default()
+            });
+        }
         AuditEvent::Tunnel { session, host, port } => {
             let l = live(&session);
             st.audit(NewAudit {
@@ -891,6 +924,10 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
             });
         }
     }
+}
+
+fn cut(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
 }
 
 /// Only the host the session was meant for can answer it.
