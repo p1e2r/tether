@@ -362,6 +362,6 @@ mod tests {
     async fn empty_password_is_refused_before_connecting() {
         // The address isn't reachable: an empty password must fail before any network use.
         let c = Config { url: "ldap://192.0.2.1:389".into(), base_dn: "dc=x".into(), ..Default::default() };
-        assert!(matches!(authenticate(&c, "alice", "").await, Err(Fail::Denied("empty password"))));
+        assert!(matches!(authenticate(&c, "alice", &String::new()).await, Err(Fail::Denied("empty password"))));
     }
 }

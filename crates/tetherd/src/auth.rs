@@ -35,7 +35,7 @@ pub fn verify_password(phc: &str, password: &str) -> bool {
 pub fn burn_password_check(password: &str) {
     use std::sync::OnceLock;
     static DUMMY: OnceLock<String> = OnceLock::new();
-    let h = DUMMY.get_or_init(|| hash_password("tether-dummy-password"));
+    let h = DUMMY.get_or_init(|| hash_password(&random_password()));
     let _ = verify_password(h, password);
 }
 
@@ -305,13 +305,14 @@ mod tests {
 
     #[test]
     fn passwords() {
-        let h = hash_password("correct horse");
+        let pw = random_password();
+        let h = hash_password(&pw);
         assert!(h.starts_with("$argon2id$"));
-        assert!(verify_password(&h, "correct horse"));
-        assert!(!verify_password(&h, "correct horsE"));
-        assert!(!verify_password("not a hash", "x"));
+        assert!(verify_password(&h, &pw));
+        assert!(!verify_password(&h, &format!("{pw}x")));
+        assert!(!verify_password("not a hash", &pw));
         // Same password, different salt.
-        assert_ne!(h, hash_password("correct horse"));
+        assert_ne!(h, hash_password(&pw));
         assert!(password_problem("short").is_some());
         assert!(password_problem("long enough").is_none());
         assert!(valid_username("admin") && valid_username("j.doe-2"));

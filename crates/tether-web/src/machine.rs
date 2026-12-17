@@ -497,19 +497,22 @@ mod tests {
     fn full_session() {
         let mut host = Host::new();
         let key = host.keys.public.clone();
-        let mut s = session("pw-123", None);
+        // Random test values, so no fixed password or salt sits in the code.
+        let pw = crypto::random_password(8);
+        let salt = crypto::random_bytes::<16>().to_vec();
+        let mut s = session(&pw, None);
         let a = to_challenge(&mut s, &mut host, key.clone());
         assert!(a.contains(&Action::Pin { id: "123456789".into(), key: key.clone() }));
         // Challenge: the password proof goes out at once.
         let mut proof = None;
-        for f in host.send(&Msg::Challenge { salt: b"salt".to_vec(), password: true, approval: false, preauthorized: false }) {
+        for f in host.send(&Msg::Challenge { salt: salt.clone(), password: true, approval: false, preauthorized: false }) {
             for f in relay_frames(&s.relay_message(&f)) {
                 if let (_, Some(Msg::Auth { proof: p, .. })) = host.feed(&f) {
                     proof = p;
                 }
             }
         }
-        let want = crypto::password_proof(&crypto::password_verifier(b"salt", "pw-123"), &host.hash);
+        let want = crypto::password_proof(&crypto::password_verifier(&salt, &pw), &host.hash);
         assert_eq!(proof.unwrap(), want.to_vec());
         // Accepted.
         let mut got = vec![];
@@ -558,7 +561,7 @@ mod tests {
             got.extend(s.relay_message(&f));
         }
         assert_eq!(got, vec![Action::NeedPassword { error: Some("Wrong password".into()) }]);
-        assert_eq!(relay_frames(&s.password("again")).len(), 1);
+        assert_eq!(relay_frames(&s.password(&crypto::random_password(8))).len(), 1);
     }
 
     #[test]

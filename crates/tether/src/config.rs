@@ -620,9 +620,10 @@ mod book_tests {
         let mut c = cfg();
         assert!(!c.is_managed() && c.accept_mode() == Accept::Both && c.otp_length() == 6);
         c.direct_access = true;
+        let strategy_pw = crypto::random_password(14);
         let s = Strategy {
             accept_mode: Some("approve".into()),
-            permanent_password: Some("hunter22hunter".into()),
+            permanent_password: Some(strategy_pw.clone()),
             allow_direct: Some(false),
             otp_length: Some(0),
             perms: Some(Permissions { file_transfer: false, ..Permissions::ALL }),
@@ -634,14 +635,14 @@ mod book_tests {
         assert_eq!(c.accept_mode(), Accept::Click);
         assert!(!c.direct_on() && c.otp_length() == 0 && !c.host_perms().file_transfer);
         assert!(c.managed.permanent_password.is_none(), "the password itself is not kept");
-        assert_eq!(c.permanent.as_deref(), Some(crypto::password_verifier(&c.salt, "hunter22hunter").as_slice()));
+        assert_eq!(c.permanent.as_deref(), Some(crypto::password_verifier(&c.salt, &strategy_pw).as_slice()));
         // Incoming off also closes the LAN listener.
         assert!(c.apply_strategy(Strategy { allow_incoming: Some(false), allow_direct: Some(true), ..Default::default() }));
         assert!(!c.direct_on() && !c.incoming_allowed());
         // The strategy's password goes when the strategy drops it.
         assert!(c.permanent.is_none() && !c.permanent_managed);
         // A password set here survives an empty strategy.
-        c.set_permanent(Some("mine-mine"));
+        c.set_permanent(Some(&crypto::random_password(12)));
         assert!(c.apply_strategy(Strategy::default()));
         assert!(c.permanent.is_some() && !c.is_managed() && c.direct_on());
     }
