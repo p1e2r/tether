@@ -86,7 +86,7 @@ fn main() -> Result<()> {
                     "{:<16} {:<14} {}@{} ({}){}",
                     f.ip,
                     f.id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| "-".into()),
-                    f.username,
+                    f.login,
                     f.hostname,
                     f.os,
                     if f.direct_port.is_some() { "  direct access on" } else { "" }

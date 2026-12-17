@@ -644,7 +644,7 @@ impl MainWindow {
                             Peer {
                                 alias: if saved.alias.is_empty() { f.hostname.clone() } else { saved.alias },
                                 hostname: f.hostname,
-                                username: f.username,
+                                username: f.login,
                                 os: f.os,
                                 favorite: saved.favorite,
                                 last: saved.last,

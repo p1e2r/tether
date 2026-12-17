@@ -17,7 +17,8 @@ pub struct Found {
     pub id: Option<String>,
     pub hostname: String,
     pub os: String,
-    pub username: String,
+    /// Login name on that computer, shown as login@hostname.
+    pub login: String,
     pub macs: Vec<String>,
     /// Set when that computer accepts direct connections.
     pub direct_port: Option<u16>,
@@ -140,7 +141,7 @@ pub async fn discover(core: &CoreRef, wait: Duration) -> Vec<Found> {
     let mut buf = [0u8; 2048];
     let deadline = tokio::time::Instant::now() + wait;
     while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await {
-        let Some(LanMsg::Pong { nonce: got, id, hostname, os, username, macs, direct_port, pubkey }) = lan::decode(&buf[..n]) else {
+        let Some(LanMsg::Pong { nonce: got, id, hostname, os, username: login, macs, direct_port, pubkey }) = lan::decode(&buf[..n]) else {
             continue;
         };
         if got != nonce || pubkey == me {
@@ -148,7 +149,7 @@ pub async fn discover(core: &CoreRef, wait: Duration) -> Vec<Found> {
         }
         found.insert(
             pubkey,
-            Found { ip: from.ip(), id, hostname, os, username, macs: macs.into_iter().map(lan::format_mac).collect(), direct_port },
+            Found { ip: from.ip(), id, hostname, os, login, macs: macs.into_iter().map(lan::format_mac).collect(), direct_port },
         );
     }
     let mut v: Vec<Found> = found.into_values().collect();
