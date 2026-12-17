@@ -1,0 +1,275 @@
+//! What the console and the REST API can change, with the permission checks
+//! and audit records in one place. Each action returns a message for the
+//! person (or API caller) when it is refused.
+
+use crate::{
+    auth,
+    db::{Device, NewAudit, Role, TokenKind, User},
+    AppState,
+};
+
+pub type Res<T = ()> = Result<T, String>;
+
+/// Who is acting, from where, and through what ("console" or "api").
+pub struct Actor<'a> {
+    pub user: &'a User,
+    pub ip: &'a str,
+    pub via: &'static str,
+}
+
+impl Actor<'_> {
+    pub(crate) fn audit(&self, st: &AppState, action: &str, device: &str, detail: String) {
+        st.audit(NewAudit {
+            category: "console",
+            action: action.into(),
+            device_id: device.into(),
+            user: self.user.name.clone(),
+            ip: self.ip.into(),
+            detail: if detail.is_empty() { self.via.to_string() } else { format!("{detail} ({})", self.via) },
+            ..Default::default()
+        });
+    }
+    pub(crate) fn admin(&self) -> Res {
+        if self.user.is_admin() {
+            Ok(())
+        } else {
+            Err("Only admins can do that".into())
+        }
+    }
+}
+
+pub(crate) fn internal(e: anyhow::Error) -> String {
+    tracing::error!("{e:#}");
+    "The server ran into a problem; see its log".into()
+}
+
+/// A device the actor may see and manage: admins see all, users their own.
+pub fn device(st: &AppState, a: &Actor, id: &str) -> Res<Device> {
+    match st.db.device(id).map_err(internal)? {
+        Some(d) if a.user.is_admin() || d.owner == Some(a.user.id) => Ok(d),
+        _ => Err("No such device".into()),
+    }
+}
+
+pub fn device_info(st: &AppState, a: &Actor, id: &str, alias: &str, note: &str) -> Res {
+    let d = device(st, a, id)?;
+    st.db.set_device_info(&d.id, alias.trim(), note.trim()).map_err(internal)?;
+    a.audit(st, "device_update", &d.id, format!("name \"{}\"", alias.trim()));
+    Ok(())
+}
+
+/// Give a device to a user (by name), or take it away (`None`). Admins only.
+pub fn device_owner(st: &AppState, a: &Actor, id: &str, owner: Option<&str>) -> Res {
+    a.admin()?;
+    let d = device(st, a, id)?;
+    let user = match owner.map(str::trim).filter(|o| !o.is_empty()) {
+        Some(name) => Some(st.db.user_by_name(name).map_err(internal)?.ok_or_else(|| format!("No user named {name}"))?),
+        None => None,
+    };
+    st.db.set_device_owner(&d.id, user.as_ref().map(|u| u.id)).map_err(internal)?;
+    a.audit(st, "device_owner", &d.id, match &user {
+        Some(u) => format!("owner set to {}", u.name),
+        None => "owner removed".into(),
+    });
+    // The owner's user group can bring a strategy.
+    crate::rendezvous::push_strategies(st);
+    Ok(())
+}
+
+pub fn device_change_id(st: &AppState, a: &Actor, id: &str, new_id: &str) -> Res<String> {
+    let d = device(st, a, id)?;
+    let new = auth::validate_new_id(new_id).map_err(str::to_string)?;
+    if new == d.id {
+        return Ok(new);
+    }
+    st.db.change_device_id(&d.id, &new).map_err(|e| if e.to_string().contains("taken") { "That ID is taken".to_string() } else { internal(e) })?;
+    st.hub.renamed(&d.id, &new);
+    a.audit(st, "id_change", &new, format!("{} → {new}", d.id));
+    Ok(new)
+}
+
+pub fn device_disabled(st: &AppState, a: &Actor, id: &str, disabled: bool) -> Res {
+    let d = device(st, a, id)?;
+    st.db.set_device_disabled(&d.id, disabled).map_err(internal)?;
+    if disabled {
+        st.hub.disconnect(&d.id, "this device was disabled on the server");
+    }
+    a.audit(st, if disabled { "device_disable" } else { "device_enable" }, &d.id, String::new());
+    Ok(())
+}
+
+/// Delete a device. If it's online it gets a new ID when it next registers.
+pub fn device_delete(st: &AppState, a: &Actor, id: &str) -> Res {
+    a.admin()?;
+    let d = device(st, a, id)?;
+    st.db.delete_device(&d.id).map_err(internal)?;
+    st.hub.disconnect(&d.id, "this device was removed from the server");
+    a.audit(st, "device_delete", &d.id, format!("{} ({})", d.hostname, d.os));
+    Ok(())
+}
+
+/// End a running session. Users may end sessions on their own devices or
+/// their own outgoing sessions.
+pub fn kill_session(st: &AppState, a: &Actor, session: &str) -> Res {
+    let l = st.hub.live_session(session).ok_or("That session has ended")?;
+    let mine = st.db.device(&l.host_id).ok().flatten().is_some_and(|d| d.owner == Some(a.user.id)) || l.user.as_deref() == Some(a.user.name.as_str());
+    if !a.user.is_admin() && !mine {
+        return Err("That session has ended".into());
+    }
+    if !st.hub.kill(session) {
+        return Err("The device isn't connected to the server, so it can't be told to disconnect".into());
+    }
+    st.audit(NewAudit {
+        category: "console",
+        action: "session_kill".into(),
+        device_id: l.host_id.clone(),
+        peer_id: l.controller_id.clone().unwrap_or(l.controller_name.clone()),
+        user: a.user.name.clone(),
+        ip: a.ip.into(),
+        session: session.into(),
+        detail: format!("disconnected a {} session ({})", l.kind, a.via),
+        ..Default::default()
+    });
+    Ok(())
+}
+
+// --- users (admins only) -------------------------------------------------------------
+
+pub fn create_user(st: &AppState, a: &Actor, name: &str, password: &str, role: Role) -> Res<i64> {
+    a.admin()?;
+    let name = name.trim();
+    if !auth::valid_username(name) {
+        return Err("A username is 1 to 32 letters, digits, '.', '_' or '-'".into());
+    }
+    if let Some(p) = auth::password_problem(password) {
+        return Err(p.into());
+    }
+    let h = auth::hash_password(password);
+    let id = st.db.create_user(name, &h, role, true).map_err(|e| if e.to_string().contains("taken") { "That username is taken".to_string() } else { internal(e) })?;
+    a.audit(st, "user_create", "", format!("{name} ({})", role.as_str()));
+    Ok(id)
+}
+
+fn target(st: &AppState, id: i64) -> Res<User> {
+    st.db.user(id).map_err(internal)?.ok_or_else(|| "No such user".to_string())
+}
+
+/// Refuse to leave the server without an enabled admin.
+fn keep_an_admin(st: &AppState, u: &User) -> Res {
+    if u.is_admin() && !u.disabled && st.db.other_admins(u.id).map_err(internal)? == 0 {
+        return Err("This is the only admin; make another admin first".into());
+    }
+    Ok(())
+}
+
+pub fn set_role(st: &AppState, a: &Actor, id: i64, role: Role) -> Res {
+    a.admin()?;
+    let u = target(st, id)?;
+    if u.role == role {
+        return Ok(());
+    }
+    if role != Role::Admin {
+        keep_an_admin(st, &u)?;
+    }
+    st.db.set_role(id, role).map_err(internal)?;
+    a.audit(st, "user_role", "", format!("{} is now {}", u.name, role.as_str()));
+    Ok(())
+}
+
+pub fn reset_password(st: &AppState, a: &Actor, id: i64, password: &str) -> Res {
+    a.admin()?;
+    let u = target(st, id)?;
+    if let Some(p) = auth::password_problem(password) {
+        return Err(p.into());
+    }
+    // They pick their own at the next login.
+    st.db.set_password(id, &auth::hash_password(password), true).map_err(internal)?;
+    st.db.delete_web_sessions(id, None).map_err(internal)?;
+    a.audit(st, "password_reset", "", u.name.clone());
+    Ok(())
+}
+
+pub fn set_user_disabled(st: &AppState, a: &Actor, id: i64, disabled: bool) -> Res {
+    a.admin()?;
+    let u = target(st, id)?;
+    if disabled {
+        if u.id == a.user.id {
+            return Err("You can't disable yourself".into());
+        }
+        keep_an_admin(st, &u)?;
+    }
+    st.db.set_user_disabled(id, disabled).map_err(internal)?;
+    if disabled {
+        st.hub.drop_account(id, None);
+    }
+    a.audit(st, if disabled { "user_disable" } else { "user_enable" }, "", u.name.clone());
+    Ok(())
+}
+
+pub fn delete_user(st: &AppState, a: &Actor, id: i64) -> Res {
+    a.admin()?;
+    let u = target(st, id)?;
+    if u.id == a.user.id {
+        return Err("You can't delete yourself".into());
+    }
+    keep_an_admin(st, &u)?;
+    st.db.delete_user(id).map_err(internal)?;
+    st.hub.drop_account(id, None);
+    a.audit(st, "user_delete", "", u.name.clone());
+    crate::rendezvous::push_strategies(st);
+    Ok(())
+}
+
+pub fn reset_2fa(st: &AppState, a: &Actor, id: i64) -> Res {
+    a.admin()?;
+    let u = target(st, id)?;
+    st.db.set_totp(id, None, 0, &[]).map_err(internal)?;
+    a.audit(st, "2fa_reset", "", u.name.clone());
+    Ok(())
+}
+
+// --- tokens ----------------------------------------------------------------------
+
+/// Make an API token for the actor. Returns the token (shown once).
+pub fn create_api_token(st: &AppState, a: &Actor, name: &str, days: Option<i64>) -> Res<String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err("Give the token a name (up to 64 characters)".into());
+    }
+    if !st.throttle.allow(&format!("token:{}", a.user.id), 20, 3600, crate::now()) {
+        return Err("Too many new tokens; try again later".into());
+    }
+    let expires = match days {
+        Some(d) if !(1..=3650).contains(&d) => return Err("Expiry is 1 to 3650 days".into()),
+        Some(d) => Some(crate::now() as i64 + d * 86_400),
+        None => None,
+    };
+    let (token, hash) = auth::new_token(auth::API_PREFIX);
+    let hint: String = token.chars().take(8).collect();
+    st.db.create_token(a.user.id, TokenKind::Api, name, &hash, &hint, expires, None).map_err(internal)?;
+    a.audit(st, "token_create", "", format!("API token \"{name}\""));
+    Ok(token)
+}
+
+/// Revoke one of the actor's tokens (API or signed-in device). Admins can
+/// revoke anyone's.
+pub fn revoke_token(st: &AppState, a: &Actor, id: i64) -> Res {
+    let t = st.db.token(id).map_err(internal)?.filter(|t| t.user_id == a.user.id || a.user.is_admin()).ok_or("No such token")?;
+    st.db.delete_token(id).map_err(internal)?;
+    if t.kind == TokenKind::Device {
+        // The device stops being managed by this account.
+        if let Some(dev) = &t.device_id {
+            if st.db.device(dev).ok().flatten().is_some_and(|d| d.owner == Some(t.user_id)) {
+                let _ = st.db.set_device_owner(dev, None);
+            }
+        }
+        st.hub.drop_account(t.user_id, Some(id));
+        crate::rendezvous::push_strategies(st);
+    }
+    let what = match t.kind {
+        TokenKind::Api => format!("API token \"{}\"", t.name),
+        TokenKind::Device => format!("signed-in device \"{}\"", t.name),
+    };
+    a.audit(st, "token_revoke", t.device_id.as_deref().unwrap_or(""), what);
+    Ok(())
+}

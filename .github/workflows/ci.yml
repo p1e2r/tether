@@ -1,5 +1,6 @@
 # Builds and tests every pull request on Linux, macOS and Windows,
-# and checks that the server's Docker image still builds.
+# builds the web client for WebAssembly, and checks that the server's Docker
+# image still builds.
 name: CI
 
 on:
@@ -19,7 +20,7 @@ env:
   CARGO_TERM_COLOR: always
   # What GPUI, screen capture, input and the clipboard need to build on Linux.
   LINUX_PACKAGES: >-
-    build-essential pkg-config clang libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shm0-dev libxcb-xkb-dev libxrandr-dev libxi-dev libxtst-dev libxdo-dev libegl-dev libgbm-dev libdbus-1-dev libpipewire-0.3-dev libfontconfig-dev libfreetype-dev libssl-dev libvulkan1
+    build-essential pkg-config clang libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shm0-dev libxcb-xkb-dev libxrandr-dev libxi-dev libxtst-dev libxdo-dev libegl-dev libgbm-dev libdbus-1-dev libpipewire-0.3-dev libfontconfig-dev libfreetype-dev libssl-dev libvulkan1 libasound2-dev cmake
 
 jobs:
   test:
@@ -38,6 +39,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
+
+  web:
+    name: Web client (WebAssembly)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p tether-web --locked
+      - run: sh packaging/web/build.sh "$PWD/target/web"
+        env:
+          CARGO_LOCKED: --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-client
+          path: target/web/*
 
   docker:
     name: Server image builds

@@ -45,32 +45,32 @@ which it gets from the server, and shows its fingerprint.
 - [x] TCP tunnels (port forwarding)
 - [x] Accept / deny prompt on the host (Settings: password, click to accept, or either)
 - [x] Recent sessions and local address book
-- [ ] Session recording
-- [ ] Ctrl+Alt+Del, lock screen, restart
-- [ ] Privacy mode (blank host screen)
-- [ ] Audio
-- [ ] Headless host mode and system service install (systemd, launchd, Windows service)
+- [x] Session recording
+- [x] Ctrl+Alt+Del, lock screen, restart
+- [x] Privacy mode (blank host screen)
+- [x] Audio
+- [x] Headless host mode and system service install (systemd, launchd, Windows service)
 
 ### Pro features (RustDesk paid plans, free here)
 
-- [ ] Web console
-- [ ] Login users (no limit) with 2FA (TOTP)
-- [ ] Managed devices (no limit)
-- [ ] Unlimited concurrent connections
-- [ ] Shared address books synced to clients
-- [ ] Audit log: connections, file transfers, alarms, console actions
-- [ ] Change ID
-- [ ] Access control: users, user groups, device groups, cross-group access
-- [ ] Control roles (what a technician can do in a session)
-- [ ] Centralized settings (strategies pushed to devices)
-- [ ] Distributed relay servers
-- [ ] OIDC single sign-on
-- [ ] GitHub sign-in
-- [ ] LDAP / Active Directory
-- [ ] Email login verification (SMTP)
-- [ ] API tokens and REST API
-- [ ] Custom client generator (branded, pre-configured clients)
-- [ ] Web client (control a computer from a browser tab)
+- [x] Web console
+- [x] Login users (no limit) with 2FA (TOTP)
+- [x] Managed devices (no limit)
+- [x] Unlimited concurrent connections
+- [x] Shared address books synced to clients
+- [x] Audit log: connections, file transfers, alarms, console actions
+- [x] Change ID
+- [x] Access control: users, user groups, device groups, cross-group access
+- [x] Control roles (what a technician can do in a session)
+- [x] Centralized settings (strategies pushed to devices)
+- [x] Distributed relay servers
+- [x] OIDC single sign-on
+- [x] GitHub sign-in
+- [x] LDAP / Active Directory
+- [x] Email login verification (SMTP)
+- [x] API tokens and REST API
+- [x] Custom client generator (branded, pre-configured clients)
+- [x] Web client (control a computer from a browser tab)
 - [x] WebSocket transport (built in from day one)
 
 ## Rounds
@@ -92,10 +92,14 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
       published Docker image for the server; a "Code signing policy" section
       with team roles and a privacy line, as SignPath Foundation asks. Signing
       itself starts once SignPath accepts the project (still to do).
-- [ ] **Round 3, accounts**: web console, users, 2FA, managed devices, audit log,
-      change ID, API tokens.
-- [ ] **Round 4, control**: user and device groups, access control, cross-group
-      access, control roles, strategies, shared address books.
-- [ ] **Round 5, identity**: OIDC, GitHub sign-in, LDAP, email verification.
-- [ ] **Round 6, scale and distribution**: distributed relays, custom client
+- [x] **Round 3, accounts**: web console, users, 2FA, managed devices, audit log,
+      change ID, API tokens. The app logs in to an account (Settings › Account
+      or `tether login`), and the console can disconnect live sessions.
+- [x] **Round 4, control**: user and device groups, access control, cross-group
+      access, control roles, strategies, shared address books. The server
+      checks every connection; the app applies the strategy it is sent.
+- [x] **Round 5, identity**: OpenID Connect and GitHub sign-in (console, app
+      and CLI through the browser), LDAP / Active Directory passwords, SMTP:
+      emailed login codes, confirmed email addresses, password reset by email.
+- [x] **Round 6, scale and distribution**: distributed relays, custom client
       generator, web client, recording, audio, privacy mode, service install.

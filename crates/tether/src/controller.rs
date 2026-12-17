@@ -15,7 +15,7 @@ use std::{
 };
 use tether_proto::{
     crypto,
-    msg::{DisplayInfo, HostInfo, Msg, Permissions, SessionKind},
+    msg::{DisplayInfo, HostInfo, Msg, Permissions, RemoteAction, SessionKind},
     rendezvous::ConnectResult,
     transport,
 };
@@ -53,6 +53,17 @@ pub enum Event {
     Forward { fwd: Forward, bound: Option<u16>, error: Option<String> },
     /// Connections open through tunnels right now.
     Tunnels(usize),
+    /// This side started or stopped recording (`file` is where it went),
+    /// or couldn't.
+    Recording { on: bool, file: Option<PathBuf>, error: Option<String> },
+    /// The other computer records this session itself.
+    HostRecording(bool),
+    /// The other computer's sound plays here now, or not (and why).
+    Sound { on: bool, error: Option<String> },
+    /// Privacy mode on the other computer is on or off now (or why not).
+    Privacy { on: bool, error: Option<String> },
+    /// An action (lock, restart, Ctrl+Alt+Del) ran over there, or why not.
+    ActionDone { action: RemoteAction, error: Option<String> },
     Closed(String),
 }
 
@@ -78,6 +89,8 @@ pub struct Handle {
     pub password: mpsc::UnboundedSender<String>,
     pub files: mpsc::UnboundedSender<FileCmd>,
     pub tunnels: mpsc::UnboundedSender<TunnelCmd>,
+    /// Start (true) or stop recording this session.
+    pub record: mpsc::UnboundedSender<bool>,
     pub events: std::sync::mpsc::Receiver<Event>,
 }
 
@@ -95,6 +108,7 @@ pub fn start(
     let (files, file_rx) = mpsc::unbounded_channel();
     let (tunnels, tun_rx) = mpsc::unbounded_channel();
     let (password_tx, pw_rx) = mpsc::unbounded_channel();
+    let (record, rec_rx) = mpsc::unbounded_channel();
     let (ev_tx, events) = std::sync::mpsc::channel();
     let rt = core.rt.clone();
     rt.spawn(async move {
@@ -102,13 +116,13 @@ pub fn start(
             let _ = ev_tx.send(e);
             repaint();
         };
-        let reason = match run(&core, &target, &password, kind, sync_clipboard, cmd_rx, file_rx, tun_rx, pw_rx, &emit).await {
+        let reason = match run(&core, &target, &password, kind, sync_clipboard, cmd_rx, file_rx, tun_rx, pw_rx, rec_rx, &emit).await {
             Ok(r) => r,
             Err(e) => format!("{e:#}"),
         };
         emit(Event::Closed(reason));
     });
-    Handle { to_host, password: password_tx, files, tunnels, events }
+    Handle { to_host, password: password_tx, files, tunnels, record, events }
 }
 
 async fn run(
@@ -121,6 +135,7 @@ async fn run(
     mut file_rx: mpsc::UnboundedReceiver<FileCmd>,
     mut tun_rx: mpsc::UnboundedReceiver<TunnelCmd>,
     mut pw_rx: mpsc::UnboundedReceiver<String>,
+    mut rec_rx: mpsc::UnboundedReceiver<bool>,
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<String> {
     let cfg = core.cfg();
@@ -160,13 +175,20 @@ async fn run(
         version: env!("CARGO_PKG_VERSION").into(),
     })
     .await?;
-    let Some(Msg::Challenge { salt, password: pw_ok, approval, .. }) = recv(&mut e.rx, 20).await? else {
-        bail!("the other side hung up")
+    let (salt, pw_ok, approval, preauthorized) = match recv(&mut e.rx, 20).await? {
+        Some(Msg::Challenge { salt, password, approval, preauthorized }) => (salt, password, approval, preauthorized),
+        // Refused before any password (its managed settings, say).
+        Some(Msg::AuthResult { ok: false, reason, .. }) => bail!("{}", reason.unwrap_or_else(|| "access denied".into())),
+        _ => bail!("the other side hung up"),
     };
     let hash = e.handshake_hash;
     let proof = |pw: &str| Msg::Auth { proof: Some(crypto::password_proof(&crypto::password_verifier(&salt, pw.trim()), &hash).to_vec()), ask_approval: false };
     let pw = password.trim();
-    if !pw.is_empty() && pw_ok {
+    if preauthorized {
+        // The server's access rules let this account in; the other computer
+        // either admits us now or asks the person there first.
+        emit(Event::Status("Let in by your organization's access rules…".into()));
+    } else if !pw.is_empty() && pw_ok {
         e.tx.send(&proof(pw)).await?;
     } else {
         if approval {
@@ -226,6 +248,25 @@ async fn run(
     let next_tunnel = Arc::new(AtomicU32::new(1));
     let mut listeners = Listeners::default();
     let mut tick = tokio::time::interval(Duration::from_millis(300));
+    let screen = matches!(kind, SessionKind::Control | SessionKind::View);
+    // Sound from the other computer: on unless muted.
+    let mut playback: Option<crate::audio::Playback> = None;
+    if screen && perms.audio {
+        tx.send(&Msg::AudioOn(true)).await?;
+        match tokio::task::spawn_blocking(crate::audio::Playback::start).await? {
+            Ok(p) => {
+                playback = Some(p);
+                emit(Event::Sound { on: true, error: None });
+            }
+            Err(err) => {
+                info!("can't play the other computer's sound: {err:#}");
+                tx.send(&Msg::AudioOn(false)).await?;
+                emit(Event::Sound { on: false, error: Some(format!("{err:#}")) });
+            }
+        }
+    }
+    let mut rec: Option<crate::recording::Recorder> = None;
+    let mut asked_full = std::time::Instant::now();
     let report = |xfer: u32, p: &Progress, done: bool, error: Option<String>| Event::Transfer {
         xfer,
         file: p.file.lock().unwrap().clone(),
@@ -241,6 +282,33 @@ async fn run(
                 }
             }
             Some(m) = up_rx.recv() => tx.send(&m).await?,
+            Some(on) = rec_rx.recv() => {
+                if on && rec.is_none() {
+                    let r = if !perms.recording {
+                        Err(anyhow!("recording isn't allowed in this session"))
+                    } else {
+                        crate::recording::Recorder::create(&crate::recording::dir(), &target, false)
+                    };
+                    match r {
+                        Ok(r) => {
+                            info!("recording to {}", r.path().display());
+                            tx.send(&Msg::Recording { on: true, file: r.file_name(), seconds: 0 }).await?;
+                            // The recording starts with a full picture.
+                            tx.send(&Msg::Refresh).await?;
+                            asked_full = std::time::Instant::now();
+                            emit(Event::Recording { on: true, file: Some(r.path().to_path_buf()), error: None });
+                            rec = Some(r);
+                        }
+                        Err(err) => emit(Event::Recording { on: false, file: None, error: Some(format!("{err:#}")) }),
+                    }
+                } else if !on {
+                    if let Some(r) = rec.take() {
+                        let (file, seconds) = stop_recording(r);
+                        tx.send(&Msg::Recording { on: false, file: file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), seconds }).await?;
+                        emit(Event::Recording { on: false, file: Some(file), error: None });
+                    }
+                }
+            }
             Some(c) = tun_rx.recv() => match c {
                 TunnelCmd::Add(fwd) => {
                     let r = if !perms.tunnel {
@@ -317,6 +385,13 @@ async fn run(
                             tx.send(&Msg::FrameAck { seq }).await?;
                             continue;
                         }
+                        if let Some(r) = rec.as_mut() {
+                            r.frame(width, height, full, &tiles);
+                            if r.wants_full() && asked_full.elapsed() > Duration::from_secs(5) {
+                                tx.send(&Msg::Refresh).await?;
+                                asked_full = std::time::Instant::now();
+                            }
+                        }
                         let patches = tokio::task::spawn_blocking(move || decode_tiles(tiles)).await?;
                         tx.send(&Msg::FrameAck { seq }).await?;
                         emit(Event::Frame { size: (width as usize, height as usize), full, patches });
@@ -362,16 +437,59 @@ async fn run(
                         tunnels.close(id);
                         emit(Event::Tunnels(tunnels.count()));
                     }
-                    Msg::Bye(r) => return Ok(r),
+                    Msg::Audio { data, .. } => {
+                        if let Some(r) = rec.as_mut() {
+                            r.audio(&data);
+                        }
+                        if let Some(p) = &playback {
+                            p.push(data);
+                        }
+                    }
+                    Msg::AudioUnavailable(why) => {
+                        playback = None;
+                        emit(Event::Sound { on: false, error: Some(why) });
+                    }
+                    Msg::HostRecording(on) => emit(Event::HostRecording(on)),
+                    Msg::PrivacyState { on, error } => emit(Event::Privacy { on, error }),
+                    Msg::ActionDone { action, error } => emit(Event::ActionDone { action, error }),
+                    Msg::Bye(r) => {
+                        if let Some(r) = rec.take() {
+                            let (file, _) = stop_recording(r);
+                            emit(Event::Recording { on: false, file: Some(file), error: None });
+                        }
+                        return Ok(r);
+                    }
                     Msg::Ping(n) => tx.send(&Msg::Pong(n)).await?,
                     _ => {}
                 }
             }
             c = cmd_rx.recv() => match c {
                 Some(Msg::Bye(r)) => {
+                    if let Some(rc) = rec.take() {
+                        let (file, seconds) = stop_recording(rc);
+                        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let _ = tx.send(&Msg::Recording { on: false, file: name, seconds }).await;
+                        emit(Event::Recording { on: false, file: Some(file), error: None });
+                    }
                     let _ = tx.send(&Msg::Bye(r)).await;
                     tx.close().await;
                     return Ok("disconnected".into());
+                }
+                Some(Msg::AudioOn(on)) => {
+                    if on && playback.is_none() {
+                        match tokio::task::spawn_blocking(crate::audio::Playback::start).await? {
+                            Ok(p) => {
+                                playback = Some(p);
+                                tx.send(&Msg::AudioOn(true)).await?;
+                                emit(Event::Sound { on: true, error: None });
+                            }
+                            Err(err) => emit(Event::Sound { on: false, error: Some(format!("{err:#}")) }),
+                        }
+                    } else if !on {
+                        playback = None;
+                        tx.send(&Msg::AudioOn(false)).await?;
+                        emit(Event::Sound { on: false, error: None });
+                    }
                 }
                 Some(m) => tx.send(&m).await?,
                 None => {
@@ -381,6 +499,13 @@ async fn run(
             }
         }
     }
+}
+
+/// Close a recording; returns its file and length in seconds.
+fn stop_recording(r: crate::recording::Recorder) -> (PathBuf, u64) {
+    let (file, took) = r.finish();
+    info!("recording saved: {} ({} s)", file.display(), took.as_secs());
+    (file, took.as_secs())
 }
 
 /// Port forward listeners; they stop when the session ends.

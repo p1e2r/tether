@@ -4,7 +4,7 @@
 
 use super::{
     theme::{Theme, c, font, shape, theme},
-    widgets::{Btn, Submit, TextField, button, icon, indicator},
+    widgets::{Btn, Submit, TextField, button, icon, icon_filled, indicator},
 };
 use crate::core::{ChatLine, CoreRef};
 use gpui::{
@@ -26,12 +26,17 @@ pub struct CmWindow {
 struct Item {
     session: String,
     who: String,
+    /// The controller's account on the server, if its app is logged in.
+    user: Option<String>,
     kind: SessionKind,
     ask: bool,
     perms: Permissions,
     allowed: Permissions,
     secs: u64,
     chat: Vec<ChatLine>,
+    privacy: bool,
+    /// Recorded by the controller, by this computer.
+    recording: (bool, bool),
 }
 
 impl CmWindow {
@@ -67,23 +72,29 @@ impl CmWindow {
             .map(|a| Item {
                 session: a.session.clone(),
                 who: a.who.clone(),
+                user: a.user.clone(),
                 kind: a.kind,
                 ask: true,
                 perms: Permissions::NONE,
                 allowed: Permissions::NONE,
                 secs: 0,
                 chat: vec![],
+                privacy: false,
+                recording: (false, false),
             })
             .collect();
         v.extend(st.incoming.iter().map(|i| Item {
             session: i.session.clone(),
             who: i.who.clone(),
+            user: i.user.clone(),
             kind: i.kind,
             ask: false,
             perms: *i.perms.lock().unwrap(),
             allowed: i.allowed,
             secs: i.started.elapsed().as_secs(),
             chat: i.chat.clone(),
+            privacy: i.privacy,
+            recording: (i.recording, i.host_recording),
         }));
         v
     }
@@ -130,17 +141,60 @@ impl CmWindow {
                     .flex_col()
                     .gap(px(2.))
                     .child(div().text_size(px(font::TITLE_MEDIUM)).font_weight(FontWeight::MEDIUM).overflow_hidden().text_ellipsis().child(it.who.clone()))
-                    .child(div().text_size(px(font::BODY_SMALL)).child(what)),
+                    // The server vouches for this name: the controller's app is
+                    // logged in to that account.
+                    .when_some(it.user.clone(), |d, u| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(font::BODY_SMALL))
+                                .child(icon("shield-check", 14., t.on_accent_box))
+                                .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("Signed in as {u}"))),
+                        )
+                    })
+                    .child(div().text_size(px(font::BODY_SMALL)).child(what))
+                    .when(it.privacy || it.recording.0 || it.recording.1, |d| {
+                        let chip = |ic: &str, text: &str| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .px_2()
+                                .h(px(22.))
+                                .rounded_full()
+                                .bg(c(t.surface_low))
+                                .text_color(c(t.text))
+                                .text_size(px(font::LABEL_SMALL))
+                                .child(if ic == "record" { icon_filled(ic, 12., t.err) } else { icon(ic, 12., t.accent) })
+                                .child(text.to_string())
+                        };
+                        let mut row = div().mt_1().flex().flex_wrap().gap_1();
+                        if it.privacy {
+                            row = row.child(chip("eye-off", "Privacy mode: your screen is black"));
+                        }
+                        if it.recording.0 {
+                            row = row.child(chip("record", "They are recording"));
+                        }
+                        if it.recording.1 {
+                            row = row.child(chip("record", "Recorded here"));
+                        }
+                        d.child(row)
+                    }),
             )
     }
 
     fn perm_grid(&self, it: &Item, t: Theme, cx: &mut Context<Self>) -> Div {
         type Get = fn(&mut Permissions) -> &mut bool;
-        let rows: [(&str, &str, Get); 5] = [
+        let rows: [(&str, &str, Get); 8] = [
             ("keyboard", "Keyboard & mouse", |p| &mut p.input),
             ("clipboard", "Clipboard", |p| &mut p.clipboard),
+            ("volume-2", "Sound", |p| &mut p.audio),
             ("folder", "File transfer", |p| &mut p.file_transfer),
             ("cable", "TCP tunnel", |p| &mut p.tunnel),
+            ("record", "Recording", |p| &mut p.recording),
+            ("eye-off", "Privacy mode", |p| &mut p.privacy),
             ("power", "Remote restart", |p| &mut p.actions),
         ];
         let mut tiles = Vec::new();

@@ -7,7 +7,7 @@ use super::{
     tunnels::TunnelView,
     theme::{Theme, c, font, shape, theme},
     widgets::{
-        Btn, HasMenu, MAC, Menu, MenuItem, Submit, TextField, button, close_button, dialog, icon, icon_button, kit_icon, menu_layer, tab,
+        Btn, HasMenu, MAC, Menu, MenuItem, Submit, TextField, button, close_button, dialog, icon, icon_button, icon_filled, kit_icon_filled, kit_icon, menu_layer, tab,
         toast,
     },
 };
@@ -34,6 +34,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tether_proto::msg::{DisplayInfo, HostInfo, Key, MouseButton as RButton, Msg, Permissions, RemoteAction, SessionKind};
+
+/// How long to keep trying after the other computer restarts.
+const RESTART_WAIT: Duration = Duration::from_secs(600);
 
 pub struct NeedPassword {
     waiting: bool,
@@ -74,6 +77,21 @@ pub struct Session {
     chat_input: Entity<TextField>,
     pub(super) files: Option<FilesView>,
     pub(super) tunnel: Option<TunnelView>,
+    /// This side records the session: the file and when it started.
+    recording: Option<(std::path::PathBuf, Instant)>,
+    /// The other computer records the session itself.
+    host_recording: bool,
+    /// The other computer's sound plays here.
+    sound: bool,
+    privacy: bool,
+    /// The restart question is showing.
+    confirm_restart: bool,
+    /// Restart was asked for at this time (the session ending soon after is expected).
+    restart_asked: Option<Instant>,
+    /// The other computer is restarting: reconnecting since then.
+    restarting: Option<Instant>,
+    /// When to try connecting again while it restarts.
+    retry_at: Option<Instant>,
 }
 
 impl Drop for Session {
@@ -102,12 +120,19 @@ impl Session {
         if alias.is_empty() { tether_proto::id::pretty(&self.target) } else { alias }
     }
 
-    fn apply(&mut self, ev: Event) {
+    /// Apply an event. Returns a line to show briefly, if any.
+    fn apply(&mut self, ev: Event) -> Option<String> {
         match ev {
-            Event::Status(s) => self.status = s,
+            Event::Status(s) => {
+                if self.restarting.is_none() {
+                    self.status = s
+                }
+            }
             Event::NeedPassword { waiting, error } => self.need_pw = Some(NeedPassword { waiting, error }),
             Event::Perms(p) => self.perms = p,
             Event::Connected { displays, perms, info, key_changed, .. } => {
+                let back = self.restarting.take().is_some();
+                self.retry_at = None;
                 self.connected = true;
                 self.closed = None;
                 self.need_pw = None;
@@ -125,6 +150,9 @@ impl Session {
                     f.sep = if self.info.as_ref().is_some_and(|i| i.os == "windows") { "\\" } else { "/" };
                     let req = f.req();
                     let _ = self.handle.to_host.send(Msg::Roots { req });
+                }
+                if back {
+                    return Some("The computer is back".into());
                 }
             }
             Event::Frame { size, patches, .. } => {
@@ -188,12 +216,74 @@ impl Session {
                     self.unread += 1;
                 }
             }
+            Event::Recording { on, file, error } => {
+                if let Some(e) = error {
+                    return Some(capitalize(&e));
+                }
+                if on {
+                    self.recording = file.map(|f| (f, Instant::now()));
+                } else {
+                    self.recording = None;
+                    if let Some(f) = file.filter(|f| f.exists()) {
+                        return Some(format!("Recording saved: {}", f.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+                    }
+                }
+            }
+            Event::HostRecording(on) => self.host_recording = on,
+            Event::Sound { on, error } => {
+                self.sound = on;
+                if let Some(e) = error {
+                    return Some(format!("No sound: {e}"));
+                }
+            }
+            Event::Privacy { on, error } => {
+                self.privacy = on;
+                if let Some(e) = error {
+                    return Some(capitalize(&e));
+                }
+                return Some(if on { "Privacy mode on: the other screen is black" } else { "Privacy mode off" }.into());
+            }
+            Event::ActionDone { action, error } => match (action, error) {
+                (_, Some(e)) => {
+                    if action == RemoteAction::Restart {
+                        self.restart_asked = None;
+                    }
+                    return Some(capitalize(&e));
+                }
+                (RemoteAction::Restart, None) => {
+                    self.restart_asked = Some(Instant::now());
+                    return Some("The other computer is restarting".into());
+                }
+                (RemoteAction::LockScreen, None) => return Some("Locked the other computer".into()),
+                (RemoteAction::LogOut, None) => return Some("Logged out on the other computer".into()),
+                _ => {}
+            },
             Event::Closed(r) => {
+                let was = self.connected;
                 self.connected = false;
                 self.need_pw = None;
+                self.recording = None;
+                self.sound = false;
+                self.privacy = false;
+                // Expected after a restart: wait for the computer to come back.
+                if self.restart_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(120)) && was {
+                    self.restart_asked = None;
+                    self.restarting = Some(Instant::now());
+                }
+                if let Some(since) = self.restarting {
+                    if since.elapsed() < RESTART_WAIT {
+                        self.retry_at = Some(Instant::now() + Duration::from_secs(if was { 15 } else { 5 }));
+                        self.status = "Waiting for the computer to come back…".into();
+                        return None;
+                    }
+                    self.restarting = None;
+                    self.closed = Some("the computer didn't come back after restarting".into());
+                    return None;
+                }
                 self.closed = Some(r);
             }
         }
+        None
     }
 
     /// Turn the pixel buffer into a GPU image when it changed. Old images are
@@ -358,19 +448,78 @@ impl RemoteWindow {
         let (wake, rx) = mpsc::unbounded();
         super::spawn_wake(rx, cx, Self::poll);
         super::prepare_window(window, cx);
+        // Tick once a second while something shows a running clock.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.tabs.iter().any(|t| t.recording.is_some() || t.restarting.is_some()) {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         RemoteWindow { core, files_mode, wake, tabs: vec![], active: 0, next_sid: 0, toolbar_open: true, menu: None, toast: None }
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
+        let mut notes = Vec::new();
         for t in &mut self.tabs {
             while let Ok(ev) = t.handle.events.try_recv() {
-                t.apply(ev);
+                if let Some(n) = t.apply(ev) {
+                    notes.push(n);
+                }
             }
         }
+        if let Some(n) = notes.pop() {
+            self.toast(n, cx);
+        }
+        self.retry_restarted(cx);
         cx.notify();
     }
 
-    #[allow(dead_code)]
+    /// While a computer restarts, connect to it again every few seconds.
+    fn retry_restarted(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        for i in 0..self.tabs.len() {
+            let Some(at) = self.tabs[i].retry_at else { continue };
+            if at <= now {
+                self.tabs[i].retry_at = None;
+                self.redial(i);
+            } else {
+                next = Some(next.map_or(at, |n| n.min(at)));
+            }
+        }
+        if let Some(at) = next {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(at.saturating_duration_since(Instant::now()) + Duration::from_millis(50)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.retry_restarted(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Start the tab's session again in place (after a restart).
+    fn redial(&mut self, i: usize) {
+        let wake = self.wake.clone();
+        let t = &mut self.tabs[i];
+        let _ = t.handle.to_host.send(Msg::Bye("closed".into()));
+        t.handle = controller::start(self.core.clone(), t.target.clone(), t.password.clone(), t.kind, true, move || {
+            let _ = wake.unbounded_send(());
+        });
+        t.closed = None;
+        t.connected = false;
+        t.need_pw = None;
+    }
+
     fn toast(&mut self, s: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.toast = Some((s.into(), Instant::now()));
         cx.spawn(async move |this, cx| {
@@ -462,6 +611,14 @@ impl RemoteWindow {
             chat_input,
             files,
             tunnel,
+            recording: None,
+            host_recording: false,
+            sound: false,
+            privacy: false,
+            confirm_restart: false,
+            restart_asked: None,
+            restarting: None,
+            retry_at: None,
         };
         let focus = s.focus.clone();
         let idx = match at {
@@ -561,8 +718,20 @@ impl RemoteWindow {
     /// error one, for disconnect).
     fn tool(id: impl Into<gpui::ElementId>, ic: &str, danger: bool) -> IconButton {
         let label = ic.replace('-', " ");
-        let b = IconButton::new(id, kit_icon(ic), label).button_size(ButtonSize::ExtraSmall);
+        let glyph = if ic == "record" { kit_icon_filled(ic) } else { kit_icon(ic) };
+        let b = IconButton::new(id, glyph, label).button_size(ButtonSize::ExtraSmall);
         if danger { b.variant(IconButtonVariant::Filled).tone(ButtonTone::Danger) } else { b.variant(IconButtonVariant::Tonal) }
+    }
+
+    /// A toolbar button that shows a state: filled while on (red for
+    /// `danger`, like a recording in progress).
+    fn tool_on(id: impl Into<gpui::ElementId>, ic: &str, on: bool, danger: bool) -> IconButton {
+        let b = Self::tool(id, ic, false);
+        match (on, danger) {
+            (false, _) => b,
+            (true, false) => b.variant(IconButtonVariant::Filled),
+            (true, true) => b.variant(IconButtonVariant::Filled).tone(ButtonTone::Danger),
+        }
     }
 
     /// A small badge over a toolbar button.
@@ -657,20 +826,64 @@ impl RemoteWindow {
             this.menu = Some(Menu { at: ev.position(), items });
             cx.notify();
         })));
-        // Keyboard and actions.
-        if s.perms.input {
-            bar = bar.child(Self::tool("tb-keyboard", "keyboard", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        // Sound.
+        if s.perms.audio {
+            let on = s.sound;
+            bar = bar.child(Self::tool_on("tb-sound", if on { "volume-2" } else { "volume-x" }, false, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(t) = this.tabs.get_mut(idx) {
+                    t.send(Msg::AudioOn(!t.sound));
+                    // Shown at once; the session confirms or says why not.
+                    t.sound = !t.sound;
+                }
+                cx.notify();
+            })));
+        }
+        // Record.
+        if s.perms.recording {
+            let on = s.recording.is_some();
+            bar = bar.child(Self::tool_on("tb-record", if on { "square" } else { "record" }, on, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(t) = this.tabs.get(idx) {
+                    let _ = t.handle.record.send(t.recording.is_none());
+                }
+                cx.notify();
+            })));
+        }
+        // Privacy mode.
+        if s.perms.privacy && s.kind == SessionKind::Control {
+            let on = s.privacy;
+            bar = bar.child(Self::tool_on("tb-privacy", if on { "eye-off" } else { "eye" }, on, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(t) = this.tabs.get(idx) {
+                    t.send(Msg::Action(if t.privacy { RemoteAction::PrivacyOff } else { RemoteAction::PrivacyOn }));
+                }
+                cx.notify();
+            })));
+        }
+        // Ctrl+Alt+Del, lock, log out, restart.
+        if s.kind == SessionKind::Control && (s.perms.input || s.perms.actions) {
+            bar = bar.child(Self::tool("tb-actions", "power", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 let Some(s) = this.tabs.get(idx) else { return };
                 let act = |label: &'static str, a: RemoteAction| {
                     MenuItem::new(label, move |this: &mut Self, _, _| {
                         if let Some(t) = this.tabs.get(idx) {
-                            t.send(Msg::Action(a.clone()));
+                            t.send(Msg::Action(a));
                         }
                     })
                 };
-                let mut items = vec![act("Insert Ctrl + Alt + Del", RemoteAction::CtrlAltDel), act("Insert Lock", RemoteAction::LockScreen)];
+                let mut items = Vec::new();
+                if s.perms.input {
+                    items.push(act("Insert Ctrl + Alt + Del", RemoteAction::CtrlAltDel));
+                }
+                items.push(act("Lock the screen", RemoteAction::LockScreen));
                 if s.perms.actions {
-                    items.push(act("Restart remote device", RemoteAction::Restart).divider().danger());
+                    items.push(act("Log out", RemoteAction::LogOut).divider());
+                    items.push(
+                        MenuItem::new("Restart the computer…", move |this: &mut Self, _, _| {
+                            if let Some(t) = this.tabs.get_mut(idx) {
+                                t.confirm_restart = true;
+                            }
+                        })
+                        .danger(),
+                    );
                 }
                 this.menu = Some(Menu { at: ev.position(), items });
                 cx.notify();
@@ -727,6 +940,42 @@ impl RemoteWindow {
                         })),
                 ),
         )
+    }
+
+    /// Recording and privacy mode, shown over the screen's top left corner.
+    fn status_pills(&self, idx: usize, t: Theme) -> Option<Div> {
+        let s = &self.tabs[idx];
+        let pill = |ic: &str, text: String, color: u32| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px_3()
+                .h(px(28.))
+                .rounded_full()
+                .bg(c(t.surface_high))
+                .shadow(elevation::level(2))
+                .text_size(px(font::LABEL_MEDIUM))
+                .text_color(c(t.text))
+                .child(if ic == "record" { icon_filled(ic, 14., color) } else { icon(ic, 14., color) })
+                .child(text)
+        };
+        let mut col = div().absolute().top(px(12.)).left(px(12.)).flex().flex_col().items_start().gap_2();
+        let mut any = false;
+        if let Some((_, at)) = &s.recording {
+            let secs = at.elapsed().as_secs();
+            col = col.child(pill("record", format!("Recording  {}", crate::recording::clock(secs as u32 * 1000)), t.err));
+            any = true;
+        }
+        if s.host_recording {
+            col = col.child(pill("record", "Recorded by the other computer".into(), t.err));
+            any = true;
+        }
+        if s.privacy {
+            col = col.child(pill("eye-off", "Privacy mode on".into(), t.accent));
+            any = true;
+        }
+        any.then_some(col)
     }
 
     fn chat_box(&self, idx: usize, t: Theme, cx: &mut Context<Self>) -> Div {
@@ -788,6 +1037,36 @@ impl RemoteWindow {
     fn tab_dialog(&mut self, idx: usize, t: Theme, cx: &mut Context<Self>) -> Option<Div> {
         let s = &self.tabs[idx];
         let sid = s.sid;
+        if s.confirm_restart && s.connected {
+            let name = s.info.as_ref().map(|i| i.hostname.clone()).filter(|h| !h.is_empty()).unwrap_or_else(|| s.label(&self.core));
+            return Some(dialog(
+                t,
+                "Restart the remote computer?",
+                Some("rotate-ccw"),
+                div().flex().flex_col().gap_2().child(format!("{name} restarts now. Anything unsaved there is lost.")).child(
+                    div()
+                        .text_size(px(font::BODY_SMALL))
+                        .text_color(c(t.muted))
+                        .child("This session waits and connects again when the computer is back. That works when Tether runs there as a service."),
+                ),
+                div()
+                    .flex()
+                    .child(button(t, "restart-cancel", "Cancel", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                            t.confirm_restart = false;
+                        }
+                        cx.notify();
+                    })))
+                    .child(button(t, "restart-ok", "Restart", Btn::Danger).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                            t.confirm_restart = false;
+                            t.restart_asked = Some(Instant::now());
+                            t.send(Msg::Action(RemoteAction::Restart));
+                        }
+                        cx.notify();
+                    }))),
+            ));
+        }
         if let Some(r) = &s.closed {
             let title = if s.connected { "Disconnected" } else { "Connection Error" };
             return Some(dialog(
@@ -853,6 +1132,26 @@ impl RemoteWindow {
                         }
                     })))
                     .child(button(t, "pw-ok", "OK", Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.submit_password(sid, cx)))),
+            ));
+        }
+        if let Some(since) = s.restarting {
+            let secs = since.elapsed().as_secs();
+            return Some(dialog(
+                t,
+                "Restarting…",
+                None,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_color(c(t.muted))
+                    .child("Waiting for the computer to come back. This session connects again on its own.")
+                    .child(div().text_size(px(font::BODY_SMALL)).child(format!("Waiting {:02}:{:02}", secs / 60, secs % 60))),
+                div().flex().child(button(t, "restart-wait-cancel", "Stop waiting", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    if let Some(i) = this.tabs.iter().position(|t| t.sid == sid) {
+                        this.close_tab(i, window, cx);
+                    }
+                }))),
             ));
         }
         Some(dialog(
@@ -1000,6 +1299,9 @@ impl Render for RemoteWindow {
                     }
                     if self.tabs[idx].chat_open {
                         body = body.child(self.chat_box(idx, t, cx));
+                    }
+                    if let Some(p) = self.status_pills(idx, t) {
+                        body = body.child(p);
                     }
                 }
             }
