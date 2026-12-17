@@ -606,7 +606,7 @@ impl MainWindow {
                 }
             }
             (true, None) => {
-                let (w, h) = (320., 520.);
+                let (w, h) = (320., 600.);
                 let bounds = match cx.primary_display() {
                     Some(d) => {
                         let b = d.bounds();

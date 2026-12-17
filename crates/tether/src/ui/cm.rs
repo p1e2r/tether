@@ -4,7 +4,7 @@
 
 use super::{
     theme::{Theme, c, font, shape, theme},
-    widgets::{Btn, Submit, TextField, button, icon, indicator},
+    widgets::{Btn, Submit, TextField, button, icon, icon_filled, indicator},
 };
 use crate::core::{ChatLine, CoreRef};
 use gpui::{
@@ -167,7 +167,7 @@ impl CmWindow {
                                 .bg(c(t.surface_low))
                                 .text_color(c(t.text))
                                 .text_size(px(font::LABEL_SMALL))
-                                .child(icon(ic, 12., if ic == "record" { t.err } else { t.accent }))
+                                .child(if ic == "record" { icon_filled(ic, 12., t.err) } else { icon(ic, 12., t.accent) })
                                 .child(text.to_string())
                         };
                         let mut row = div().mt_1().flex().flex_wrap().gap_1();

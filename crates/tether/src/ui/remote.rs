@@ -7,7 +7,7 @@ use super::{
     tunnels::TunnelView,
     theme::{Theme, c, font, shape, theme},
     widgets::{
-        Btn, HasMenu, MAC, Menu, MenuItem, Submit, TextField, button, close_button, dialog, icon, icon_button, kit_icon, menu_layer, tab,
+        Btn, HasMenu, MAC, Menu, MenuItem, Submit, TextField, button, close_button, dialog, icon, icon_button, icon_filled, kit_icon_filled, kit_icon, menu_layer, tab,
         toast,
     },
 };
@@ -718,7 +718,8 @@ impl RemoteWindow {
     /// error one, for disconnect).
     fn tool(id: impl Into<gpui::ElementId>, ic: &str, danger: bool) -> IconButton {
         let label = ic.replace('-', " ");
-        let b = IconButton::new(id, kit_icon(ic), label).button_size(ButtonSize::ExtraSmall);
+        let glyph = if ic == "record" { kit_icon_filled(ic) } else { kit_icon(ic) };
+        let b = IconButton::new(id, glyph, label).button_size(ButtonSize::ExtraSmall);
         if danger { b.variant(IconButtonVariant::Filled).tone(ButtonTone::Danger) } else { b.variant(IconButtonVariant::Tonal) }
     }
 
@@ -956,7 +957,7 @@ impl RemoteWindow {
                 .shadow(elevation::level(2))
                 .text_size(px(font::LABEL_MEDIUM))
                 .text_color(c(t.text))
-                .child(icon(ic, 14., color))
+                .child(if ic == "record" { icon_filled(ic, 14., color) } else { icon(ic, 14., color) })
                 .child(text)
         };
         let mut col = div().absolute().top(px(12.)).left(px(12.)).flex().flex_col().items_start().gap_2();
