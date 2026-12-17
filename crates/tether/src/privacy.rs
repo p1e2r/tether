@@ -13,7 +13,7 @@
 //!
 //! The mode stays on while any session holds a [`Guard`].
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
@@ -23,7 +23,8 @@ use tracing::info;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<Option<(usize, imp::Overlay)>> = Mutex::new(None);
 
-/// Privacy mode is on (some session holds it).
+/// Privacy mode is on (some session holds it). Only the X11 capture asks.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
@@ -99,12 +100,12 @@ mod imp {
     impl Overlay {
         pub fn open() -> Result<Overlay> {
             if std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland") || std::env::var_os("DISPLAY").is_none() {
-                bail!("privacy mode needs an X11 desktop on Linux (Wayland isn't supported yet)");
+                anyhow::bail!("privacy mode needs an X11 desktop on Linux (Wayland isn't supported yet)");
             }
             let (conn, screen) = x11rb::connect(None).map_err(|e| anyhow!("can't open the display: {e}"))?;
             for ext in [composite::X11_EXTENSION_NAME, xfixes::X11_EXTENSION_NAME, shape::X11_EXTENSION_NAME] {
                 if x11rb::connection::RequestConnection::extension_information(&conn, ext).ok().flatten().is_none() {
-                    bail!("privacy mode needs the X server's {ext} extension");
+                    anyhow::bail!("privacy mode needs the X server's {ext} extension");
                 }
             }
             conn.composite_query_version(0, 4)?.reply()?;
@@ -407,7 +408,7 @@ app.run;
                     use std::io::Read;
                     let _ = e.read_to_string(&mut err);
                 }
-                bail!("the privacy window closed at once ({status}): {}", err.trim());
+                anyhow::bail!("the privacy window closed at once ({status}): {}", err.trim());
             }
             Ok(Overlay { child })
         }
@@ -425,7 +426,7 @@ mod imp {
     pub struct Overlay;
     impl Overlay {
         pub fn open() -> Result<Overlay> {
-            bail!("privacy mode isn't supported on this system")
+            anyhow::bail!("privacy mode isn't supported on this system")
         }
         pub fn close(self) {}
     }

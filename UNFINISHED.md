@@ -12,7 +12,8 @@ full feature list and rounds.
 - Multiple monitors: the screen picker is built but was only seen with one
   display.
 - Quality presets (Fast, Balanced, Best): built, not tuned on a real network.
-- Ctrl+Alt+Del button: sends the keys, not tested against a real login screen.
+- Ctrl+Alt+Del: sends the keys, or the real secure attention sequence from the
+  Windows service; not tested against a real login screen.
 - HTTPS / `wss://` behind a reverse proxy or Cloudflare tunnel: supported by
   `TETHER_PUBLIC_URL`, not tested end to end.
 
@@ -359,17 +360,94 @@ Gaps:
 - The protocol gained messages (`SsoProviders`, `SsoStart`, `SsoPoll`,
   `NeedEmailCode`): older apps can't use single sign-on or emailed codes.
 
+## Round 6, host features
+
+Built (first half of round 6; distributed relays, the custom client generator
+and the web client come next):
+
+- [x] Headless host and system service: `tether service install|uninstall|
+      start|stop|status` and Settings › General › "Run as a service". Linux
+      systemd user unit (or `--system --user <name>` for an X11 auto-login
+      computer), macOS LaunchAgent, Windows service (LocalSystem) that starts
+      `tether host --service` in the console session and again when it
+      changes. One host at a time through a lock file: the service steps
+      aside while the app is open. The Windows installer has a checkbox for
+      it and the uninstaller removes it.
+- [x] Session recording: a record button in the toolbar saves picture (JPEG
+      tiles, a full frame every 30 s) and sound (Opus) to a `.tether-rec`
+      file in the Recordings folder. The other side sees "They are
+      recording". A strategy can make hosts record every incoming session
+      (`record_incoming`), saved on the host. Recordings start and end in the
+      audit log with their length. A Recordings window lists, plays, seeks
+      and exports to AVI (Motion JPEG); `tether recordings [export]` does the
+      same from the command line.
+- [x] Sound: the host's output (loopback) goes to the controller as Opus,
+      48 kHz stereo, 20 ms frames, 96 kbit/s; a toolbar button mutes it.
+- [x] Privacy mode: a new `privacy` permission (last in Permissions; old
+      records read it from the Remote restart permission), a strategy switch
+      (`allow_privacy`: allowed / not allowed / no change), a toolbar
+      button, a "Privacy mode: your screen is black" chip in the host's
+      connection window and an audit record.
+- [x] Ctrl+Alt+Del, lock, log out and restart from a power menu in the
+      toolbar. Restart asks first, then shows "Restarting…" and reconnects
+      when the computer is back (up to 10 minutes). Results go back to the
+      controller and to the audit log. `TETHER_TEST_NO_REBOOT=1` makes restart
+      and log out only log what they would do.
+
+Tested on Linux only (cloud machine, Xvfb X11 with Composite, PulseAudio,
+a local tetherd, no systemd running):
+
+- Sound end to end: a 440 Hz tone played into a PulseAudio null sink on the
+  host came out at the controller (written to a WAV with
+  `TETHER_AUDIO_DUMP`) at the right pitch and level for 35 s.
+- Recording on the controller and, through a strategy, on the host; listed,
+  played and seeked in the Recordings window, exported to AVI and decoded
+  with ffmpeg (frames match the session's clock).
+- Privacy mode: the host's real screen (read with xwd) was black with the
+  message while the controller saw the desktop; off again after the session.
+- Restart with `TETHER_TEST_NO_REBOOT=1`, then the host killed and started
+  again: the controller waited and reconnected by itself. Lock failed here
+  (no logind) and the error reached the controller and the audit log.
+- Service files: the user and system units pass `systemd-analyze verify`;
+  the LaunchAgent plist parses with Python's plistlib. Nothing was installed
+  on this machine.
+
+Not done or not tested, by system:
+
+- Windows: built with `cargo check` for x86_64-pc-windows-gnu only, never
+  run. The service doesn't switch to the login or lock screen's secure
+  desktop yet, so the login screen isn't shared. Ctrl+Alt+Del is the real
+  secure attention sequence only when the host runs as the service (SendSAS,
+  allowed by the SoftwareSASGeneration policy the install sets); otherwise the keys
+  are sent, which Windows ignores. Privacy mode uses
+  `WDA_EXCLUDEFROMCAPTURE` (Windows 10 2004 or later).
+- macOS: never built or run here. Privacy mode is a black window that screen
+  capture skips (sharing type none), made by a small JavaScript for
+  Automation script through `osascript`; macOS 15 and later may capture it
+  anyway or refuse. Sound capture needs macOS 14.6 or later (CoreAudio
+  process tap) and asks for permission once. Lock is the Ctrl+Cmd+Q
+  shortcut through System Events, which needs the Accessibility permission.
+- Linux: privacy mode needs X11 with the Composite, XFixes and Shape
+  extensions; it covers the screen but doesn't block the local keyboard and
+  mouse, and it doesn't work on Wayland. Sound needs a PulseAudio server
+  (or PipeWire's pipewire-pulse); plain ALSA isn't captured. Lock needs
+  logind, xdg-screensaver or dm-tool. A system unit only works for a
+  computer that logs in to X11 by itself.
+- Recordings play and export picture only: the player and the AVI have no
+  sound yet, though the file holds it. Recordings stay on the computer that
+  made them (no upload to the server, no viewing in the web console).
+- Sound is one way (host to controller); no microphone from the controller.
+- Multiple monitors and the quality settings were not re-tested this round.
+
 ## Later rounds (not started)
 
-- Round 6, scale and distribution: distributed relays, custom client
-  generator, web client, session recording, audio, privacy mode, system
-  service install.
+- Round 6, second half: distributed relays, custom client generator, web
+  client.
 
 ## Known gaps
 
 - The Docker image isn't published to a registry yet; `docker compose up
   --build` builds it locally.
-- The host can't run as a system service yet (no login-screen access).
 - File manager: no rename button yet (the protocol supports it), no "show
   hidden files" switch (dot files are hidden), no drag and drop, no resume of
   a broken transfer, and it doesn't ask before overwriting (it keeps both by
@@ -398,7 +476,6 @@ Gaps:
 - Settings → Account is a placeholder until round 3 (accounts).
 - "Remember password" for a computer isn't there yet; you type it each time
   unless the other side clicks Accept.
-- The audio and recording permissions exist in the protocol but do nothing yet.
 
 ## Material 3 look
 
@@ -450,5 +527,6 @@ Still open:
   `tetherd` package to public under the GitHub profile's Packages tab.
 - Linux ships as a tar.gz only (no .deb, AppImage or Flatpak).
 - The installer is made with Inno Setup, a free build tool (not Rust, and not
-  shipped inside the app). It doesn't install a background service yet; that
-  is round 6.
+  shipped inside the app). Since round 6 it can install the Tether service
+  (an unticked checkbox, for installs for all users) and removes it on
+  uninstall.

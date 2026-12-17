@@ -45,11 +45,11 @@ which it gets from the server, and shows its fingerprint.
 - [x] TCP tunnels (port forwarding)
 - [x] Accept / deny prompt on the host (Settings: password, click to accept, or either)
 - [x] Recent sessions and local address book
-- [ ] Session recording
-- [ ] Ctrl+Alt+Del, lock screen, restart
-- [ ] Privacy mode (blank host screen)
-- [ ] Audio
-- [ ] Headless host mode and system service install (systemd, launchd, Windows service)
+- [x] Session recording
+- [x] Ctrl+Alt+Del, lock screen, restart
+- [x] Privacy mode (blank host screen)
+- [x] Audio
+- [x] Headless host mode and system service install (systemd, launchd, Windows service)
 
 ### Pro features (RustDesk paid plans, free here)
 

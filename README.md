@@ -280,9 +280,9 @@ devices and records).
 | `GET/POST /api/device-groups`, `GET/POST/DELETE /api/device-groups/{id}` | device groups; `name`, `note`, `strategy` (admins) |
 | `POST /api/device-groups/{id}/members` | `{"devices": ["123456789", ...]}` |
 | `POST /api/devices/{id}` | also takes `group` and `strategy` (`null` for none; admins) |
-| `GET/POST /api/roles`, `GET/POST/DELETE /api/roles/{id}` | control roles; `name`, `perms` (`{"view": true, "input": false, ...}`: view, input, clipboard, file_transfer, tunnel, chat, audio, actions, recording) |
+| `GET/POST /api/roles`, `GET/POST/DELETE /api/roles/{id}` | control roles; `name`, `perms` (`{"view": true, "input": false, ...}`: view, input, clipboard, file_transfer, tunnel, chat, audio, actions, recording, privacy) |
 | `GET/POST /api/rules`, `DELETE /api/rules/{id}` | access rules; `user_group`, then `device_group` or `target_user_group`, and `role` |
-| `GET/POST /api/strategies`, `GET/POST/DELETE /api/strategies/{id}` | strategies; `name`, `settings` (`allow_incoming`, `accept_mode` password/approve/both, `perms`, `permanent_password`, `otp_length` 0 or 4-16, `require_login`, `allow_direct`, `always_notify`, `lock_settings`, `max_quality`, `max_fps`, `preauthorized`, `record_incoming`). Posting settings replaces them all; leave `permanent_password` out to keep it, `null` to clear it. It is never returned. |
+| `GET/POST /api/strategies`, `GET/POST/DELETE /api/strategies/{id}` | strategies; `name`, `settings` (`allow_incoming`, `accept_mode` password/approve/both, `perms`, `permanent_password`, `otp_length` 0 or 4-16, `require_login`, `allow_direct`, `always_notify`, `lock_settings`, `max_quality`, `max_fps`, `preauthorized`, `record_incoming`, `allow_privacy`). Posting settings replaces them all; leave `permanent_password` out to keep it, `null` to clear it. It is never returned. |
 | `GET/POST /api/strategies/default` | `{"strategy": id or null}`, the server's default |
 | `GET/POST /api/books`, `GET/POST/DELETE /api/books/{id}` | address books you can see; `{"name"}` makes or renames one |
 | `GET/POST /api/books/{id}/entries`, `DELETE /api/books/{id}/entries/{peer}` | entries: `id`, `alias`, `tags`, `note` (needs write access) |
@@ -306,7 +306,8 @@ Linux build packages (Debian/Ubuntu):
 ```sh
 sudo apt install build-essential pkg-config clang libxkbcommon-dev libxkbcommon-x11-dev \
   libwayland-dev libx11-dev libxcb1-dev libxrandr-dev libxi-dev libxtst-dev \
-  libvulkan1 libegl-dev libgbm-dev libdbus-1-dev libpipewire-0.3-dev
+  libvulkan1 libegl-dev libgbm-dev libdbus-1-dev libpipewire-0.3-dev \
+  libasound2-dev cmake
 ```
 
 macOS: the first time you share your screen, allow Tether under System Settings
@@ -346,6 +347,12 @@ tether logout                  log out (the server revokes this computer's login
 tether whoami                  server, this computer's ID and the account
 tether change-id <new id>      pick a new ID
 tether books [<book> [add <id> [--name n] [--tag t] | remove <id>]]   the server's address books
+tether service install [--system [--user <name>]] [--print] | uninstall | start | stop | status
+                               start the host with the system (see below)
+tether connect <id> --password <pw> [--record] [--privacy] [--wait seconds]
+               [--action lock|restart|log-out|ctrl-alt-del]
+tether recordings              list session recordings
+tether recordings export <file.tether-rec> [out.avi] [--fps n]   turn one into a video
 ```
 
 When the server's admin manages this computer with a strategy, Settings shows
@@ -357,6 +364,69 @@ this computer's address book into "My address book" once.
 
 Run `login`, `logout` and `change-id` while the app isn't open, or use
 Settings in the app: the command connects as this computer for a moment.
+
+### Unattended access (system service)
+
+Settings › General › "Run as a service", or `tether service install`, starts
+a host without a window whenever this computer is on, so you can connect when
+nobody is there. Set a permanent password first. The service and the app use
+the same settings and ID: while the app is open the service steps aside, and
+it takes over again when the app closes.
+
+- Linux: a systemd user unit (`~/.config/systemd/user/tether.service`) that
+  runs in your login session. `sudo tether service install --system --user
+  <name>` writes a system unit instead, for a computer that logs in to an X11
+  desktop by itself. Wayland and the login screen aren't supported yet.
+- macOS: a LaunchAgent (`~/Library/LaunchAgents/app.tether.host.plist`), so it
+  runs once you're logged in.
+- Windows: a Windows service ("Tether") that starts the host in the session at
+  the screen and again when that session changes. The installer has a
+  checkbox for it. It doesn't switch to the login or lock screen's secure
+  desktop yet.
+
+`tether service install --print` shows the file it would write and changes
+nothing. `status`, `start`, `stop` and `uninstall` do what they say.
+
+### Recording
+
+The record button in a session's toolbar saves the session (picture and
+sound) to the Recordings folder: `Videos/Tether` (or `~/Tether` without a
+Videos folder), or `TETHER_RECORDINGS_DIR`. Settings › General › Recordings
+opens the folder or the player, which plays, seeks and exports a recording
+to an AVI video (Motion JPEG, picture only). The other side sees that it is
+being recorded. A strategy on the server can have hosts record every incoming
+session on their own disk (`record_incoming`); the controller then sees
+"Recorded by the other computer". Recordings start and end in the audit log.
+Recording needs the Recording permission.
+
+### Sound
+
+Sessions carry the host's sound (what its speakers play) to the controller,
+as Opus at 48 kHz stereo, when the Sound permission is on. The speaker button
+in the toolbar mutes it. Linux captures the default PulseAudio or PipeWire
+(pipewire-pulse) output's monitor; Windows and macOS capture the default
+output device (macOS 14.6 or later, and it asks once for permission).
+
+### Privacy mode
+
+The eye button in the toolbar blacks out the host's screen while you work on
+it ("This computer is being used remotely."); you still see the real screen.
+It needs the Privacy mode permission, which the host can switch off in the
+connection window and the server can forbid with a strategy
+(`allow_privacy`). It works on Linux with X11 (Composite extension), Windows
+10 2004 or later, and macOS up to 14; Wayland isn't supported. It hides the
+screen, but on Linux it doesn't block the local keyboard and mouse.
+
+### Power actions
+
+The power button in the toolbar has Insert Ctrl+Alt+Del, Lock the screen, Log
+out and Restart the computer (with a confirmation). After a restart the
+session waits for the computer and connects again on its own, which works
+when Tether runs there as a service. Ctrl+Alt+Del opens the real secure
+screen only when Windows runs Tether as a service; otherwise it sends the
+keys. Restart and log out need the Remote restart permission; lock needs
+that or Keyboard & mouse. `TETHER_TEST_NO_REBOOT=1` makes restart and log out
+only log what they would do (for tests).
 
 ## Security
 
