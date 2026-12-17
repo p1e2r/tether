@@ -411,7 +411,7 @@ pub async fn device(State(st): State<Shared>, c: Console, Path(id): Path<String>
                 }
             }
         }
-        h3 { "Recent activity" }
+        h3.section { "Recent activity" }
         (audit_table("all", &recent))
     };
     page(&st, &c, Nav::Devices, &format!("Device {}", pretty_id(&d.id)), None, body)

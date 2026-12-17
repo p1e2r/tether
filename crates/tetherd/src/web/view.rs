@@ -92,8 +92,8 @@ pub fn head(title: &str) -> Markup {
             meta name="viewport" content="width=device-width, initial-scale=1";
             meta name="color-scheme" content="light dark";
             title { (title) " · Tether" }
-            link rel="stylesheet" href="/static/console.css";
-            script src="/static/console.js" defer {}
+            link rel="stylesheet" href=(asset_url("console.css", include_str!("../../assets/console.css")));
+            script src=(asset_url("console.js", include_str!("../../assets/console.js"))) defer {}
         }
     }
 }
@@ -306,4 +306,11 @@ mod tests {
         assert_eq!(size(1536), "1.5 KB");
         assert_eq!(duration(3725), "1 h 2 min");
     }
+}
+
+/// `/static/<name>?v=<hash>`: a new URL whenever the file changes, so browsers
+/// don't keep using an old copy after an upgrade (they may cache it a while).
+fn asset_url(name: &str, body: &str) -> String {
+    let h = crate::auth::hash_token(body);
+    format!("/static/{name}?v={}", &h[..10])
 }

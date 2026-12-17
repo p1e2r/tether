@@ -94,7 +94,11 @@ svg.i.s { width: 18px; height: 18px; }
 
 /* --- app frame: navigation rail + content ------------------------------------ */
 
-.app { display: flex; min-height: 100vh; }
+.app {
+  display: flex; min-height: 100vh;
+  /* The rail's colour runs the whole page height, also past a long page. */
+  background: linear-gradient(to right, var(--surface-container) 88px, var(--surface) 88px);
+}
 .rail {
   position: sticky; top: 0; height: 100vh;
   width: 88px; flex: none;
@@ -143,6 +147,7 @@ svg.i.s { width: 18px; height: 18px; }
 .card.elevated { background: var(--surface-container-low); box-shadow: var(--shadow-1); }
 .card.outlined { background: var(--surface); border: 1px solid var(--outline-variant); }
 .card h2 { font-size: 22px; line-height: 28px; margin-bottom: 4px; }
+h3.section { font-size: 16px; line-height: 24px; font-weight: 500; letter-spacing: .15px; margin: 24px 0 8px; }
 .card h3 { font-size: 16px; line-height: 24px; font-weight: 500; letter-spacing: .15px; margin-bottom: 8px; }
 .card p { margin: 4px 0 12px; }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; align-items: start; }
@@ -304,10 +309,11 @@ details.menu[open] > .pop {
 .login h1 { font-size: 24px; line-height: 32px; margin-bottom: 4px; }
 .login p.muted { margin: 0 0 24px; }
 .login .btn { margin-top: 8px; }
+.login p.foot { margin: 24px 0 0; }
 .foot { margin-top: 24px; text-align: center; }
 
 @media (max-width: 720px) {
-  .app { flex-direction: column; }
+  .app { flex-direction: column; background: var(--surface); }
   .rail { position: static; width: 100%; height: auto; flex-direction: row; padding: 8px; }
   .rail .logo { display: none; }
   .rail nav { flex-direction: row; }
