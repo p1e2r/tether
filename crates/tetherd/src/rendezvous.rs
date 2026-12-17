@@ -1,7 +1,15 @@
 //! Rendezvous: devices keep a WebSocket open here; controllers ask for a
 //! session and the server tells the host to meet them on the relay.
+//!
+//! The same connection carries the account features: logging the app in to
+//! an account (the device is then managed by that user), changing the
+//! device's ID, and the audit events the host reports.
 
-use crate::{db::RegisterOutcome, Shared};
+use crate::{
+    auth,
+    db::{NewAudit, RegisterOutcome, TokenKind},
+    login, Shared,
+};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -11,6 +19,7 @@ use axum::{
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -21,9 +30,9 @@ use std::{
     time::Duration,
 };
 use tether_proto::{
-    msg::Permissions,
+    msg::{Permissions, SessionKind},
     relay_token,
-    rendezvous::{ConnectResult, Controller, FromServer, RelayInfo, Strategy, ToServer},
+    rendezvous::{AuditEvent, ConnectResult, Controller, FromServer, LoginResult, RelayInfo, Strategy, ToServer},
 };
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -31,12 +40,39 @@ use tracing::{debug, info, warn};
 const RELAY_TTL: u64 = 120;
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The account a connection is logged in to (through a device-login token).
+#[derive(Debug, Clone)]
+pub struct Account {
+    pub user_id: i64,
+    pub name: String,
+    pub token_id: i64,
+}
+
+/// Things the console asks a device's connection to do.
+pub enum Ctl {
+    /// An admin gave the device a new ID.
+    Renamed(String),
+    /// The account changed (token revoked, user disabled or deleted).
+    Account(Option<Account>),
+    /// The device was disabled or deleted.
+    Disconnect(String),
+}
+
 struct Online {
     conn: u64,
     tx: mpsc::UnboundedSender<FromServer>,
+    ctl: mpsc::UnboundedSender<Ctl>,
     pubkey: Vec<u8>,
     direct_addrs: Vec<String>,
     ip: String,
+    account: Option<Account>,
+}
+
+/// Who asked for a session, kept until the host answers.
+#[derive(Clone)]
+struct Asker {
+    controller: Controller,
+    kind: SessionKind,
 }
 
 struct Pending {
@@ -44,18 +80,110 @@ struct Pending {
     req: u32,
     relay: RelayInfo,
     host_id: String,
+    asker: Asker,
+}
+
+/// A session that is running (the host reported its start).
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveSession {
+    pub session: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub controller_id: Option<String>,
+    pub controller_name: String,
+    /// The controller's account, if it was logged in.
+    pub user: Option<String>,
+    pub ip: String,
+    pub kind: String,
+    /// Straight over the local network, not through this server's relay.
+    pub direct: bool,
+    pub started: u64,
 }
 
 #[derive(Default)]
 pub struct Hub {
     online: Mutex<HashMap<String, Online>>,
     pending: Mutex<HashMap<String, Pending>>,
+    /// Sessions the host accepted, until it reports the start (or a while passes).
+    accepted: Mutex<HashMap<String, (Asker, u64)>>,
+    live: Mutex<HashMap<String, LiveSession>>,
     next_conn: AtomicU64,
+}
+
+pub fn kind_name(k: SessionKind) -> &'static str {
+    match k {
+        SessionKind::Control => "control",
+        SessionKind::View => "view",
+        SessionKind::FileTransfer => "file transfer",
+        SessionKind::Tunnel => "tunnel",
+    }
 }
 
 impl Hub {
     pub fn online_count(&self) -> usize {
         self.online.lock().unwrap().len()
+    }
+
+    pub fn is_online(&self, id: &str) -> bool {
+        self.online.lock().unwrap().contains_key(id)
+    }
+
+    /// The account each online device is logged in to.
+    pub fn online_accounts(&self) -> HashMap<String, Option<String>> {
+        self.online.lock().unwrap().iter().map(|(id, o)| (id.clone(), o.account.as_ref().map(|a| a.name.clone()))).collect()
+    }
+
+    pub fn live_sessions(&self) -> Vec<LiveSession> {
+        let mut v: Vec<LiveSession> = self.live.lock().unwrap().values().cloned().collect();
+        v.sort_by(|a, b| b.started.cmp(&a.started));
+        v
+    }
+
+    pub fn live_session(&self, session: &str) -> Option<LiveSession> {
+        self.live.lock().unwrap().get(session).cloned()
+    }
+
+    /// Ask the host to end a session. False if the host isn't connected.
+    pub fn kill(&self, session: &str) -> bool {
+        let Some(l) = self.live_session(session) else { return false };
+        let online = self.online.lock().unwrap();
+        match online.get(&l.host_id) {
+            Some(h) => h.tx.send(FromServer::Kill { session: session.to_string() }).is_ok(),
+            None => false,
+        }
+    }
+
+    /// A device got a new ID (from the console): move it and tell it.
+    pub fn renamed(&self, old: &str, new: &str) {
+        let mut online = self.online.lock().unwrap();
+        if let Some(o) = online.remove(old) {
+            let _ = o.ctl.send(Ctl::Renamed(new.to_string()));
+            online.insert(new.to_string(), o);
+        }
+        drop(online);
+        for l in self.live.lock().unwrap().values_mut() {
+            if l.host_id == old {
+                l.host_id = new.to_string();
+            }
+        }
+    }
+
+    pub fn disconnect(&self, id: &str, reason: &str) {
+        if let Some(o) = self.online.lock().unwrap().get(id) {
+            let _ = o.ctl.send(Ctl::Disconnect(reason.to_string()));
+        }
+    }
+
+    /// Log out devices using a token (it was revoked), or any token of a user
+    /// (`token` None: the user was disabled or deleted).
+    pub fn drop_account(&self, user_id: i64, token: Option<i64>) {
+        for o in self.online.lock().unwrap().values() {
+            if let Some(a) = &o.account {
+                if a.user_id == user_id && token.is_none_or(|t| t == a.token_id) {
+                    let _ = o.ctl.send(Ctl::Account(None));
+                }
+            }
+        }
     }
 }
 
@@ -79,12 +207,20 @@ struct Me {
     id: Option<String>,
     pubkey: Option<Vec<u8>>,
     name: String,
+    account: Option<Account>,
+}
+
+enum Flow {
+    Continue,
+    /// Close the connection (after the messages already queued).
+    Close,
 }
 
 async fn handle(st: Shared, sock: WebSocket, ip: String, base: String) -> anyhow::Result<()> {
     let conn = st.hub.next_conn.fetch_add(1, Ordering::Relaxed);
     let (mut sink, mut stream) = sock.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<FromServer>();
+    let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Ctl>();
     let writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
             let Ok(b) = tether_proto::encode(&m) else { continue };
@@ -95,13 +231,21 @@ async fn handle(st: Shared, sock: WebSocket, ip: String, base: String) -> anyhow
         let _ = sink.close().await;
     });
 
-    let mut me = Me { id: None, pubkey: None, name: String::new() };
+    let mut me = Me { id: None, pubkey: None, name: String::new(), account: None };
     let result = async {
         loop {
-            let msg = match tokio::time::timeout(Duration::from_secs(90), stream.next()).await {
-                Err(_) => anyhow::bail!("idle timeout"),
-                Ok(None) => break,
-                Ok(Some(m)) => m?,
+            let msg = tokio::select! {
+                m = tokio::time::timeout(Duration::from_secs(90), stream.next()) => match m {
+                    Err(_) => anyhow::bail!("idle timeout"),
+                    Ok(None) => break,
+                    Ok(Some(m)) => m?,
+                },
+                Some(c) = ctl_rx.recv() => {
+                    if let Flow::Close = on_ctl(&tx, &mut me, c) {
+                        break;
+                    }
+                    continue;
+                }
             };
             let bytes = match msg {
                 Message::Binary(b) => b,
@@ -115,7 +259,9 @@ async fn handle(st: Shared, sock: WebSocket, ip: String, base: String) -> anyhow
                     continue;
                 }
             };
-            on_message(&st, conn, &tx, &mut me, &ip, &base, m)?;
+            if let Flow::Close = on_message(&st, conn, &tx, &ctl_tx, &mut me, &ip, &base, m)? {
+                break;
+            }
         }
         Ok(())
     }
@@ -126,6 +272,10 @@ async fn handle(st: Shared, sock: WebSocket, ip: String, base: String) -> anyhow
         if online.get(id).is_some_and(|o| o.conn == conn) {
             online.remove(id);
             info!("device {id} offline");
+            drop(online);
+            // Sessions it hosted can't be reported or ended from here any more.
+            st.hub.live.lock().unwrap().retain(|_, l| l.host_id != *id);
+            let _ = st.db.touch_device(id);
         }
     }
     drop(tx);
@@ -133,34 +283,93 @@ async fn handle(st: Shared, sock: WebSocket, ip: String, base: String) -> anyhow
     result
 }
 
+fn on_ctl(tx: &mpsc::UnboundedSender<FromServer>, me: &mut Me, c: Ctl) -> Flow {
+    match c {
+        Ctl::Renamed(id) => {
+            me.id = Some(id.clone());
+            let _ = tx.send(FromServer::IdChanged { id });
+        }
+        Ctl::Account(a) => {
+            let account = a.as_ref().map(|a| a.name.clone());
+            me.account = a;
+            let _ = tx.send(FromServer::Account { account });
+        }
+        Ctl::Disconnect(reason) => {
+            let _ = tx.send(FromServer::Error(reason));
+            return Flow::Close;
+        }
+    }
+    Flow::Continue
+}
+
+/// Look up a device-login token and bind the device to its account.
+fn bind_account(st: &Shared, device_id: Option<&str>, token: &str) -> Option<Account> {
+    let (tok, user) = st.db.check_token(&auth::hash_token(token), TokenKind::Device).ok()??;
+    if let Some(dev) = device_id {
+        // A login belongs to the device it was made on.
+        if tok.device_id.as_deref().is_some_and(|d| d != dev) {
+            return None;
+        }
+        if tok.device_id.is_none() {
+            let _ = st.db.set_token_device(tok.id, dev);
+        }
+        let _ = st.db.set_device_owner(dev, Some(user.id));
+    }
+    Some(Account { user_id: user.id, name: user.name, token_id: tok.id })
+}
+
+fn set_online_account(st: &Shared, me: &Me) {
+    if let Some(id) = &me.id {
+        if let Some(o) = st.hub.online.lock().unwrap().get_mut(id) {
+            o.account = me.account.clone();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn on_message(
     st: &Shared,
     conn: u64,
     tx: &mpsc::UnboundedSender<FromServer>,
+    ctl: &mpsc::UnboundedSender<Ctl>,
     me: &mut Me,
     ip: &str,
     base: &str,
     m: ToServer,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Flow> {
     match m {
-        ToServer::Register { uuid, secret, pubkey, hostname, os, username, version, direct_addrs, account_token: _ } => {
+        ToServer::Register { uuid, secret, pubkey, hostname, os, username, version, direct_addrs, account_token } => {
             if uuid.is_empty() || uuid.len() > 64 || secret.len() < 16 || pubkey.len() != 32 {
                 let _ = tx.send(FromServer::Error("invalid registration".into()));
-                return Ok(());
+                return Ok(Flow::Close);
             }
             match st.db.register(&uuid, &secret, &pubkey, &hostname, &os, &username, &version, ip)? {
                 RegisterOutcome::BadSecret => {
                     warn!("register with wrong secret for uuid {uuid} from {ip}");
                     let _ = tx.send(FromServer::Error("device secret mismatch".into()));
                 }
+                RegisterOutcome::Ok(dev) if dev.disabled => {
+                    info!("disabled device {} tried to register from {ip}", dev.id);
+                    let _ = tx.send(FromServer::Error("this device is disabled on the server".into()));
+                    return Ok(Flow::Close);
+                }
                 RegisterOutcome::Ok(dev) => {
                     info!("device {} online ({hostname}, {os}) from {ip}", dev.id);
                     me.id = Some(dev.id.clone());
                     me.pubkey = Some(pubkey.clone());
                     me.name = hostname;
+                    me.account = account_token.as_deref().and_then(|t| bind_account(st, Some(&dev.id), t));
                     let old = st.hub.online.lock().unwrap().insert(
                         dev.id.clone(),
-                        Online { conn, tx: tx.clone(), pubkey, direct_addrs, ip: ip.to_string() },
+                        Online {
+                            conn,
+                            tx: tx.clone(),
+                            ctl: ctl.clone(),
+                            pubkey,
+                            direct_addrs,
+                            ip: ip.to_string(),
+                            account: me.account.clone(),
+                        },
                     );
                     if let Some(old) = old {
                         let _ = old.tx.send(FromServer::Error("replaced by a newer connection".into()));
@@ -168,68 +377,36 @@ fn on_message(
                     let _ = tx.send(FromServer::Registered {
                         id: dev.id,
                         strategy: Strategy::default(),
-                        account: None,
+                        account: me.account.as_ref().map(|a| a.name.clone()),
                         server_version: env!("CARGO_PKG_VERSION").into(),
                     });
                 }
             }
         }
-        ToServer::Hello { name, .. } => {
+        ToServer::Hello { name, account_token } => {
             me.name = name;
-            let _ = tx.send(FromServer::HelloOk { account: None });
+            me.account = account_token.as_deref().and_then(|t| bind_account(st, None, t));
+            let _ = tx.send(FromServer::HelloOk { account: me.account.as_ref().map(|a| a.name.clone()) });
         }
         ToServer::Ping(n) => {
             let _ = tx.send(FromServer::Pong(n));
         }
-        ToServer::Connect { req, target, kind } => {
-            let Some(target) = tether_proto::id::normalize(&target) else {
-                let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::NotFound });
-                return Ok(());
-            };
-            if me.id.as_deref() == Some(target.as_str()) {
-                let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::Denied("that is this device".into()) });
-                return Ok(());
-            }
-            let online = st.hub.online.lock().unwrap();
-            let Some(host) = online.get(&target) else {
-                drop(online);
-                let result = if st.db.exists(&target)? { ConnectResult::Offline } else { ConnectResult::NotFound };
-                let _ = tx.send(FromServer::ConnectResult { req, result });
-                return Ok(());
-            };
-            let session = tether_proto::crypto::random_token();
-            let now = crate::now();
-            let url = format!("{base}/ws/relay");
-            let host_relay =
-                RelayInfo { url: url.clone(), token: relay_token::issue(&st.cfg.relay_secret, &format!("{session}:h"), now, RELAY_TTL) };
-            let ctl_relay = RelayInfo { url, token: relay_token::issue(&st.cfg.relay_secret, &format!("{session}:c"), now, RELAY_TTL) };
-            let _ = host.tx.send(FromServer::Incoming {
-                session: session.clone(),
-                relay: host_relay,
-                controller: Controller { id: me.id.clone(), name: me.name.clone(), user: None, ip: ip.to_string() },
-                kind,
-                perms: Permissions::ALL,
-                preauthorized: false,
-                controller_pubkey: me.pubkey.clone(),
-            });
-            drop(online);
-            info!("session {}: {:?} -> {target} ({kind:?})", &session[..8], me.id);
-            st.hub.pending.lock().unwrap().insert(session.clone(), Pending { ctl: tx.clone(), req, relay: ctl_relay, host_id: target });
-            let st2 = st.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(ACCEPT_TIMEOUT).await;
-                if let Some(p) = st2.hub.pending.lock().unwrap().remove(&session) {
-                    let _ = p.ctl.send(FromServer::ConnectResult { req: p.req, result: ConnectResult::Denied("the device did not answer".into()) });
-                }
-            });
-        }
+        ToServer::Connect { req, target, kind } => connect(st, tx, me, ip, base, req, target, kind)?,
         ToServer::Accepted { session } => {
-            let Some(p) = take_pending(st, &session, me) else { return Ok(()) };
+            let Some(p) = take_pending(st, &session, me) else { return Ok(Flow::Continue) };
             let online = st.hub.online.lock().unwrap();
             let (pubkey, direct_addrs, host_ip) = match online.get(&p.host_id) {
                 Some(h) => (h.pubkey.clone(), h.direct_addrs.clone(), Some(h.ip.clone())),
-                None => return Ok(()),
+                None => return Ok(Flow::Continue),
             };
+            drop(online);
+            conn_audit(st, "accepted", &p.host_id, &p.asker, &session, "");
+            {
+                let now = crate::now();
+                let mut acc = st.hub.accepted.lock().unwrap();
+                acc.retain(|_, (_, t)| now.saturating_sub(*t) < 600);
+                acc.insert(session.clone(), (p.asker.clone(), now));
+            }
             let _ = p.ctl.send(FromServer::ConnectResult {
                 req: p.req,
                 result: ConnectResult::Ok { session, relay: p.relay, pubkey, direct_addrs, host_public_ip: host_ip },
@@ -237,17 +414,307 @@ fn on_message(
         }
         ToServer::Rejected { session, reason } => {
             if let Some(p) = take_pending(st, &session, me) {
+                conn_audit(st, "rejected", &p.host_id, &p.asker, &session, &reason);
                 let _ = p.ctl.send(FromServer::ConnectResult { req: p.req, result: ConnectResult::Denied(reason) });
             }
         }
         ToServer::Audit(ev) => {
-            debug!("audit from {:?}: {ev:?}", me.id);
+            let Some(id) = me.id.clone() else { return Ok(Flow::Continue) };
+            // A device can't flood the log.
+            if !st.throttle.allow(&format!("audit:{conn}"), 300, 60, crate::now()) {
+                debug!("audit from {id}: over the limit, dropped");
+                return Ok(Flow::Continue);
+            }
+            host_audit(st, &id, &me.name, ev);
         }
-        ToServer::ChangeId { .. } | ToServer::SetAccount { .. } => {
-            let _ = tx.send(FromServer::Error("not available yet".into()));
+        ToServer::ChangeId { new_id } => change_id(st, tx, me, ip, &new_id),
+        ToServer::SetAccount { account_token } => {
+            let Some(id) = me.id.clone() else {
+                let _ = tx.send(FromServer::Account { account: None });
+                return Ok(Flow::Continue);
+            };
+            match account_token {
+                Some(t) => {
+                    me.account = bind_account(st, Some(&id), &t);
+                }
+                None => {
+                    // Log out: forget the login token and let the device go.
+                    if let Some(a) = me.account.take() {
+                        let _ = st.db.delete_token(a.token_id);
+                        if st.db.device(&id).ok().flatten().is_some_and(|d| d.owner == Some(a.user_id)) {
+                            let _ = st.db.set_device_owner(&id, None);
+                        }
+                        st.audit(NewAudit { category: "console", action: "logout".into(), device_id: id.clone(), user: a.name, ip: ip.into(), detail: "app".into(), ..Default::default() });
+                    }
+                }
+            }
+            set_online_account(st, me);
+            let _ = tx.send(FromServer::Account { account: me.account.as_ref().map(|a| a.name.clone()) });
+        }
+        ToServer::Login { req, username, password, code } => {
+            let result = app_login(st, me, ip, &username, &password, code.as_deref());
+            set_online_account(st, me);
+            let _ = tx.send(FromServer::LoginResult { req, result });
         }
     }
+    Ok(Flow::Continue)
+}
+
+/// The app logs in to an account: on success the device is bound to it.
+fn app_login(st: &Shared, me: &mut Me, ip: &str, username: &str, password: &str, code: Option<&str>) -> LoginResult {
+    let Some(id) = me.id.clone() else { return LoginResult::Failed("this device isn't registered with the server yet".into()) };
+    if username.len() > 64 || password.len() > 256 {
+        return LoginResult::Failed(login::WRONG.into());
+    }
+    // Argon2 takes a moment of CPU: keep it off the async worker's hot path.
+    let outcome = tokio::task::block_in_place(|| login::full(st, username, password, code, ip, "app"));
+    match outcome {
+        login::Outcome::Ok(user) => {
+            // One login per device: an earlier one on this device is replaced.
+            let _ = st.db.delete_device_tokens(&id);
+            let (token, hash) = auth::new_token(auth::DEVICE_PREFIX);
+            let hint: String = token.chars().take(9).collect();
+            let name = if me.name.is_empty() { id.clone() } else { me.name.clone() };
+            let token_id = match st.db.create_token(user.id, TokenKind::Device, &name, &hash, &hint, None, Some(&id)) {
+                Ok(t) => t,
+                Err(e) => return LoginResult::Failed(format!("server error: {e}")),
+            };
+            let _ = st.db.set_device_owner(&id, Some(user.id));
+            me.account = Some(Account { user_id: user.id, name: user.name.clone(), token_id });
+            st.audit(NewAudit {
+                category: "console",
+                action: "device_login".into(),
+                device_id: id,
+                user: user.name.clone(),
+                ip: ip.into(),
+                detail: "the app logged in; device bound to the account".into(),
+                ..Default::default()
+            });
+            LoginResult::Ok { token, account: user.name }
+        }
+        login::Outcome::NeedCode(_) => LoginResult::NeedCode,
+        login::Outcome::Failed(m) => LoginResult::Failed(m.into()),
+        login::Outcome::Locked => LoginResult::Failed(login::LOCKED.into()),
+    }
+}
+
+fn change_id(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &mut Me, ip: &str, new_id: &str) {
+    let fail = |m: &str| {
+        let _ = tx.send(FromServer::ChangeIdFailed(m.into()));
+    };
+    let Some(old) = me.id.clone() else { return fail("this device isn't registered yet") };
+    let now = crate::now();
+    if !st.throttle.allow(&format!("changeid:{old}"), 5, 3600, now) || !st.throttle.allow(&format!("changeid-ip:{ip}"), 20, 3600, now) {
+        return fail("Too many ID changes. Try again in an hour.");
+    }
+    let new = match auth::validate_new_id(new_id) {
+        Ok(n) => n,
+        Err(e) => return fail(e),
+    };
+    if new == old {
+        let _ = tx.send(FromServer::IdChanged { id: new });
+        return;
+    }
+    if let Err(e) = st.db.change_device_id(&old, &new) {
+        let msg = e.to_string();
+        return fail(if msg.contains("taken") { "That ID is taken" } else { "The server couldn't change the ID" });
+    }
+    {
+        let mut online = st.hub.online.lock().unwrap();
+        if let Some(o) = online.remove(&old) {
+            online.insert(new.clone(), o);
+        }
+    }
+    for l in st.hub.live.lock().unwrap().values_mut() {
+        if l.host_id == old {
+            l.host_id = new.clone();
+        }
+    }
+    info!("device {old} is now {new}");
+    st.audit(NewAudit {
+        category: "console",
+        action: "id_change".into(),
+        device_id: new.clone(),
+        user: me.account.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+        ip: ip.into(),
+        detail: format!("{old} → {new} (from the device)"),
+        ..Default::default()
+    });
+    me.id = Some(new.clone());
+    let _ = tx.send(FromServer::IdChanged { id: new });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &str, base: &str, req: u32, target: String, kind: SessionKind) -> anyhow::Result<()> {
+    let asker = Asker {
+        controller: Controller { id: me.id.clone(), name: me.name.clone(), user: me.account.as_ref().map(|a| a.name.clone()), ip: ip.to_string() },
+        kind,
+    };
+    let Some(target) = tether_proto::id::normalize(&target) else {
+        let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::NotFound });
+        return Ok(());
+    };
+    let deny = |why: &str| {
+        conn_audit(st, "denied", &target, &asker, "", why);
+        let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::Denied(why.into()) });
+    };
+    if me.id.as_deref() == Some(target.as_str()) {
+        deny("that is this device");
+        return Ok(());
+    }
+    let online = st.hub.online.lock().unwrap();
+    let Some(host) = online.get(&target) else {
+        drop(online);
+        let result = match st.db.device(&target)? {
+            Some(d) if d.disabled => {
+                deny("that device is disabled");
+                return Ok(());
+            }
+            Some(_) => {
+                conn_audit(st, "offline", &target, &asker, "", "");
+                ConnectResult::Offline
+            }
+            None => ConnectResult::NotFound,
+        };
+        let _ = tx.send(FromServer::ConnectResult { req, result });
+        return Ok(());
+    };
+    let session = tether_proto::crypto::random_token();
+    let now = crate::now();
+    let url = format!("{base}/ws/relay");
+    let host_relay = RelayInfo { url: url.clone(), token: relay_token::issue(&st.cfg.relay_secret, &format!("{session}:h"), now, RELAY_TTL) };
+    let ctl_relay = RelayInfo { url, token: relay_token::issue(&st.cfg.relay_secret, &format!("{session}:c"), now, RELAY_TTL) };
+    let _ = host.tx.send(FromServer::Incoming {
+        session: session.clone(),
+        relay: host_relay,
+        controller: asker.controller.clone(),
+        kind,
+        perms: Permissions::ALL,
+        preauthorized: false,
+        controller_pubkey: me.pubkey.clone(),
+    });
+    drop(online);
+    info!("session {}: {:?} -> {target} ({kind:?})", &session[..8], me.id);
+    st.hub.pending.lock().unwrap().insert(session.clone(), Pending { ctl: tx.clone(), req, relay: ctl_relay, host_id: target, asker });
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(ACCEPT_TIMEOUT).await;
+        if let Some(p) = st2.hub.pending.lock().unwrap().remove(&session) {
+            conn_audit(&st2, "no_answer", &p.host_id, &p.asker, &session, "the device did not answer");
+            let _ = p.ctl.send(FromServer::ConnectResult { req: p.req, result: ConnectResult::Denied("the device did not answer".into()) });
+        }
+    });
     Ok(())
+}
+
+/// A connection event the server saw itself.
+fn conn_audit(st: &Shared, action: &str, host: &str, a: &Asker, session: &str, detail: &str) {
+    st.audit(NewAudit {
+        category: "conn",
+        action: action.into(),
+        device_id: host.into(),
+        peer_id: a.controller.id.clone().unwrap_or_else(|| a.controller.name.clone()),
+        user: a.controller.user.clone().unwrap_or_default(),
+        ip: a.controller.ip.clone(),
+        session: session.into(),
+        detail: if detail.is_empty() { kind_name(a.kind).to_string() } else { format!("{}: {detail}", kind_name(a.kind)) },
+        ..Default::default()
+    });
+}
+
+/// An event the host reported about one of its sessions.
+fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
+    let live = |session: &str| st.hub.live.lock().unwrap().get(session).filter(|l| l.host_id == host_id).cloned();
+    match ev {
+        AuditEvent::SessionStart { session, peer_id, peer_name, peer_user, kind, direct } => {
+            let asked = st.hub.accepted.lock().unwrap().remove(&session).map(|(a, _)| a);
+            let ip = asked.as_ref().map(|a| a.controller.ip.clone()).unwrap_or_else(|| if direct { peer_name.clone() } else { String::new() });
+            // The server's own record of who logged in wins over the host's report.
+            let user = asked.as_ref().and_then(|a| a.controller.user.clone()).or(peer_user);
+            let l = LiveSession {
+                session: session.clone(),
+                host_id: host_id.into(),
+                host_name: host_name.into(),
+                controller_id: peer_id.clone(),
+                controller_name: peer_name.clone(),
+                user: user.clone(),
+                ip: ip.clone(),
+                kind: kind_name(kind).into(),
+                direct,
+                started: crate::now(),
+            };
+            {
+                let mut live = st.hub.live.lock().unwrap();
+                if live.len() < 10_000 {
+                    live.insert(session.clone(), l);
+                }
+            }
+            st.audit(NewAudit {
+                category: "conn",
+                action: "start".into(),
+                device_id: host_id.into(),
+                peer_id: peer_id.unwrap_or_else(|| peer_name.clone()),
+                user: user.unwrap_or_default(),
+                ip,
+                session,
+                detail: format!("{}{}", kind_name(kind), if direct { ", direct (LAN)" } else { "" }),
+                ..Default::default()
+            });
+        }
+        AuditEvent::SessionEnd { session, seconds } => {
+            let l = {
+                let mut live = st.hub.live.lock().unwrap();
+                match live.get(&session) {
+                    Some(l) if l.host_id == host_id => live.remove(&session),
+                    _ => None,
+                }
+            };
+            st.audit(NewAudit {
+                category: "conn",
+                action: "end".into(),
+                device_id: host_id.into(),
+                peer_id: l.as_ref().map(|l| l.controller_id.clone().unwrap_or_else(|| l.controller_name.clone())).unwrap_or_default(),
+                user: l.as_ref().and_then(|l| l.user.clone()).unwrap_or_default(),
+                ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
+                detail: l.as_ref().map(|l| l.kind.clone()).unwrap_or_default(),
+                session,
+                seconds: Some(seconds as i64),
+                ..Default::default()
+            });
+        }
+        AuditEvent::File { session, path, size, upload } => {
+            let l = live(&session);
+            st.audit(NewAudit {
+                category: "file",
+                action: if upload { "upload" } else { "download" }.into(),
+                device_id: host_id.into(),
+                peer_id: l.as_ref().map(|l| l.controller_id.clone().unwrap_or_else(|| l.controller_name.clone())).unwrap_or_default(),
+                user: l.as_ref().and_then(|l| l.user.clone()).unwrap_or_default(),
+                ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
+                session,
+                detail: path,
+                size: Some(size as i64),
+                ..Default::default()
+            });
+        }
+        AuditEvent::Alarm { kind, detail } => {
+            st.audit(NewAudit { category: "alarm", action: kind, device_id: host_id.into(), detail, ..Default::default() });
+        }
+        AuditEvent::Tunnel { session, host, port } => {
+            let l = live(&session);
+            st.audit(NewAudit {
+                category: "tunnel",
+                action: "open".into(),
+                device_id: host_id.into(),
+                peer_id: l.as_ref().map(|l| l.controller_id.clone().unwrap_or_else(|| l.controller_name.clone())).unwrap_or_default(),
+                user: l.as_ref().and_then(|l| l.user.clone()).unwrap_or_default(),
+                ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
+                session,
+                detail: format!("{host}:{port}"),
+                ..Default::default()
+            });
+        }
+    }
 }
 
 /// Only the host the session was meant for can answer it.
