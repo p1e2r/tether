@@ -1,6 +1,6 @@
 [package]
 name = "tetherd"
-description = "Tether server: rendezvous, relay and (later) web console"
+description = "Tether server: rendezvous, relay, web console and API"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,3 +18,14 @@ sha2.workspace = true
 hex.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
+rand.workspace = true
+hmac.workspace = true
+base64.workspace = true
+# Password hashing (Argon2id).
+argon2 = "0.5"
+# TOTP (RFC 6238 uses HMAC-SHA1).
+sha1 = "0.10"
+# Server-rendered HTML for the web console.
+maud = "0.27"
+# QR code for two-step verification setup, as SVG.
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
