@@ -146,12 +146,21 @@ pub struct Core {
     reconnect: tokio::sync::Notify,
     /// A window is open, so someone can answer accept prompts.
     pub ui: std::sync::atomic::AtomicBool,
+    /// This process shares the screen (it holds the host lock). Otherwise
+    /// another one does (the service, say) and this one only connects out.
+    pub host_mode: bool,
 }
 
 pub type CoreRef = Arc<Core>;
 
 impl Core {
     pub fn start(cfg: Config, rt: tokio::runtime::Handle) -> CoreRef {
+        Self::start_as(cfg, rt, true)
+    }
+
+    /// `host`: register as this computer and answer incoming sessions; else
+    /// only connect out (another process on this computer is the host).
+    pub fn start_as(cfg: Config, rt: tokio::runtime::Handle, host: bool) -> CoreRef {
         let core = Arc::new(Core {
             state: Mutex::new(State {
                 id: cfg.last_id.clone(),
@@ -178,9 +187,13 @@ impl Core {
             notify: Mutex::new(None),
             reconnect: tokio::sync::Notify::new(),
             ui: std::sync::atomic::AtomicBool::new(false),
+            host_mode: host,
         });
         let c = core.clone();
         rt.spawn(async move { c.rendezvous_loop().await });
+        if !host {
+            return core;
+        }
         // Direct sessions report to the server whenever it is reachable.
         let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<ToServer>();
         let c = core.clone();
@@ -472,7 +485,9 @@ impl Core {
             r = transport::ws_connect(&url) => r?,
             _ = self.reconnect.notified() => return Ok(()),
         };
-        let reg = ToServer::Register {
+        let reg = if !self.host_mode {
+            ToServer::Hello { account_token: cfg.account_token.clone(), name: whoami::fallible::hostname().unwrap_or_else(|_| "computer".into()) }
+        } else { ToServer::Register {
             uuid: cfg.uuid.clone(),
             secret: cfg.secret.clone(),
             pubkey: cfg.keypair.public.clone(),
@@ -482,7 +497,7 @@ impl Core {
             version: env!("CARGO_PKG_VERSION").to_string(),
             direct_addrs: vec![],
             account_token: cfg.account_token.clone(),
-        };
+        } };
         transport::send_plain(&mut sink, &reg).await?;
 
         let (tx, mut rx) = mpsc::unbounded_channel::<ToServer>();
@@ -590,7 +605,11 @@ impl Core {
                     };
                     self.sso_answer(req, m);
                 }
-                FromServer::HelloOk { .. } | FromServer::Pong(_) => {}
+                FromServer::HelloOk { account } => {
+                    self.set_account(account);
+                    self.set_link(Link::Online);
+                }
+                FromServer::Pong(_) => {}
             }
         };
         writer.abort();

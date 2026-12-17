@@ -2,7 +2,11 @@
 //!
 //! ```text
 //! tether                         open the app
-//! tether host                    share this computer without a window (unattended)
+//! tether host [--service]       share this computer without a window (unattended);
+//!                                --service: step aside while the app is open
+//! tether service install [--system [--user <name>]] [--print] | uninstall | start | stop | status
+//!                                start the host with the system (systemd, launchd,
+//!                                Windows service)
 //! tether set-server <url>        e.g. wss://remote.example.com or ws://192.168.1.10:21800
 //! tether set-password <pw>       permanent password for unattended access ("" clears it)
 //! tether direct-access on|off    let the local network connect by IP address (port 21801)
@@ -35,8 +39,10 @@ mod controller;
 mod files;
 mod core;
 mod host;
+mod hostlock;
 mod input;
 mod lan;
+mod service;
 mod sso;
 mod tunnel;
 mod ui;
@@ -50,16 +56,32 @@ fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wgpu=warn,wgpu_core=warn,wgpu_hal=warn,naga=warn".into()))
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("host") {
+        guess_display();
+    }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build()?;
     match args.first().map(String::as_str) {
         None => {
-            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
-            ui::run(core)
+            // Share this computer from the app, unless a host that can't
+            // step aside now (it's in a session) already does.
+            let lock = hostlock::take_over(Duration::from_secs(6));
+            if lock.is_none() {
+                tracing::info!("another Tether process shares this computer; this window only connects to others");
+            }
+            let core = core::Core::start_as(config::Config::load()?, rt.handle().clone(), lock.is_some());
+            let r = ui::run(core);
+            drop(lock);
+            r
         }
         Some("host") => {
+            let service = args.iter().any(|a| a == "--service");
+            let lock = hostlock::acquire_blocking(|| eprintln!("waiting: the Tether app (or another host) is sharing this computer"));
             let core = core::Core::start(config::Config::load()?, rt.handle().clone());
-            rt.block_on(headless_host(core))
+            let r = rt.block_on(headless_host(core, service));
+            drop(lock);
+            r
         }
+        Some("service") => service::cli(&args[1..]),
         Some("set-server") => {
             let mut c = config::Config::load()?;
             c.server = args.get(1).context("usage: tether set-server <url>")?.clone();
@@ -309,16 +331,29 @@ fn main() -> Result<()> {
             rt.block_on(headless_connect(core, &args[1..]))
         }
         Some("-h" | "--help" | "help") => {
-            println!("{}", include_str!("main.rs").lines().skip(3).take(20).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
+            println!("{}", include_str!("main.rs").lines().skip(3).take_while(|l| !l.contains("```")).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
             Ok(())
         }
         Some(other) => bail!("unknown command {other:?}; try `tether help`"),
     }
 }
 
-async fn headless_host(core: core::CoreRef) -> Result<()> {
+async fn headless_host(core: core::CoreRef, service: bool) -> Result<()> {
     let mut shown = (None, String::new());
+    let mut tick = 0u32;
     loop {
+        // Started by the service: the app opened, so it shares the screen
+        // now. Step aside between sessions; the service starts us again and
+        // we wait until the app is closed.
+        if service && hostlock::yield_requested() && core.state.lock().unwrap().incoming.is_empty() {
+            println!("the Tether app opened; it shares this computer until it is closed");
+            std::process::exit(0);
+        }
+        tick += 1;
+        if tick % 4 != 1 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
         let (id, otp, link) = {
             let st = core.state.lock().unwrap();
             (st.id.clone(), st.otp.clone(), st.link.clone())
@@ -332,7 +367,27 @@ async fn headless_host(core: core::CoreRef) -> Result<()> {
         if let core::Link::Offline(e) = link {
             eprintln!("offline: {e}");
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// A host started by systemd or at boot may not be told which X11 display
+/// to share: take the first one that has a socket.
+fn guess_display() {
+    #[cfg(target_os = "linux")]
+    {
+        let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        if set("DISPLAY") || set("WAYLAND_DISPLAY") {
+            return;
+        }
+        let mut n: Vec<u32> = std::fs::read_dir("/tmp/.X11-unix")
+            .map(|d| d.flatten().filter_map(|e| e.file_name().to_str()?.strip_prefix('X')?.parse().ok()).collect())
+            .unwrap_or_default();
+        n.sort();
+        if let Some(d) = n.first() {
+            std::env::set_var("DISPLAY", format!(":{d}"));
+            eprintln!("no DISPLAY given; sharing :{d}");
+        }
     }
 }
 

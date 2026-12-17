@@ -146,6 +146,10 @@ pub struct MainWindow {
     book: Which,
     /// The person picked it (else "My address book" once logged in).
     book_chosen: bool,
+    /// The system service, as last read (Settings › General).
+    service: Option<crate::service::Status>,
+    /// Installing or removing it.
+    service_busy: bool,
 }
 
 impl HasMenu for MainWindow {
@@ -222,7 +226,56 @@ impl MainWindow {
             sso_cancel: Default::default(),
             book: Which::Local,
             book_chosen: false,
+            service: None,
+            service_busy: false,
         }
+    }
+
+    // --- system service --------------------------------------------------------
+
+    fn refresh_service(&mut self, cx: &mut Context<Self>) {
+        let job = self.core.rt.spawn_blocking(crate::service::status);
+        cx.spawn(async move |this, cx| {
+            if let Ok(st) = job.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.service = Some(st);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_service(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.service_busy {
+            return;
+        }
+        self.service_busy = true;
+        let job = self.core.rt.spawn_blocking(move || -> anyhow::Result<String> {
+            #[cfg(windows)]
+            {
+                crate::service::run_elevated(if on { "install" } else { "uninstall" })?;
+                Ok(String::new())
+            }
+            #[cfg(not(windows))]
+            {
+                if on { crate::service::install() } else { crate::service::uninstall() }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.service_busy = false;
+                match r {
+                    Ok(Ok(_)) => this.toast(if on { "Tether now starts with the system" } else { "The service was removed" }, cx),
+                    Ok(Err(e)) => this.toast(format!("{e:#}"), cx),
+                    Err(_) => {}
+                }
+                this.refresh_service(cx);
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     // --- account and ID ------------------------------------------------------
@@ -912,10 +965,14 @@ impl MainWindow {
                     .flex_col()
                     .gap(px(10.))
                     .child(div().text_size(px(font::TITLE_LARGE)).text_color(c(t.text)).child("Your Desktop"))
-                    .child(div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child("Your desktop can be accessed with this ID and password.")),
+                    .child(div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child(if self.core.host_mode {
+                        "Your desktop can be accessed with this ID and password."
+                    } else {
+                        "Another Tether process (the service or tether host) shares this desktop. Connect with its permanent password."
+                    })),
             )
             .child(id_board)
-            .child(pw_board)
+            .when(self.core.host_mode, |d| d.child(pw_board))
             .when(cfg.permanent.is_some(), |d| {
                 d.child(
                     div()
@@ -1747,6 +1804,49 @@ impl MainWindow {
                     })));
                 }
                 body = body.child(card);
+                if self.service.is_none() && !self.service_busy {
+                    self.service_busy = true;
+                    let job = self.core.rt.spawn_blocking(crate::service::status);
+                    cx.spawn(async move |this, cx| {
+                        let st = job.await.unwrap_or_default();
+                        let _ = this.update(cx, |this, cx| {
+                            this.service_busy = false;
+                            this.service = Some(st);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                let st = self.service.clone().unwrap_or_default();
+                let how = if cfg!(target_os = "linux") {
+                    "A systemd user service shares this screen whenever you're logged in, without this window. It shares the X11 session you log in to; Wayland and the login screen aren't supported."
+                } else if cfg!(target_os = "macos") {
+                    "A LaunchAgent shares this screen whenever you're logged in, without this window. macOS asks once for Screen Recording and Accessibility."
+                } else {
+                    "A Windows service shares this computer from the moment it starts, without this window. Windows asks for an administrator."
+                };
+                let state = if self.service_busy && self.service.is_some() {
+                    "Working…".to_string()
+                } else if !st.installed {
+                    "Not installed.".to_string()
+                } else if st.running {
+                    "Installed and running. While this window is open, the app shares the screen instead; the service takes over again when you close it.".to_string()
+                } else {
+                    "Installed, not running right now.".to_string()
+                };
+                let svc = Self::card(t, "Start with the system")
+                    .child(
+                        checkbox(t, "service", "Run as a service (unattended access)", st.installed)
+                            .disabled(self.service_busy || locked)
+                            .on_change(cx.listener(|this, on: &CheckboxState, _, cx| this.set_service(*on == CheckboxState::Checked, cx))),
+                    )
+                    .child(muted(how.into()))
+                    .child(muted(state))
+                    .when(!self.core.host_mode, |d| {
+                        d.child(muted("Another Tether process (the service or `tether host`) is sharing this computer right now, so this window only connects to others.".into()))
+                    })
+                    .when(cfg.permanent.is_none(), |d| d.child(muted("Set a permanent password (Security) to connect when nobody is here.".into())));
+                body = body.child(svc);
             }
             Section::Security => {
                 let mut approve = Self::card(t, "Accept incoming connections");
