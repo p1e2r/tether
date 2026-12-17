@@ -35,7 +35,7 @@ use tether_proto::{
     book::BookReply,
     msg::{Permissions, SessionKind},
     relay_token,
-    rendezvous::{AuditEvent, ConnectResult, Controller, FromServer, LoginResult, RelayInfo, Strategy, ToServer},
+    rendezvous::{AuditEvent, ConnectResult, Controller, FromServer, LoginResult, RelayInfo, SsoBegin, SsoButton, Strategy, ToServer},
 };
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -502,6 +502,28 @@ fn on_message(
             let _ = tx.send(FromServer::LoginResult { req, result });
             push_strategies(st);
         }
+        ToServer::SsoProviders { req } => {
+            let _ = tx.send(FromServer::SsoProviders { req, providers: sso_buttons(st) });
+        }
+        ToServer::SsoStart { req, provider } => {
+            let result = match &me.id {
+                None => Err("Sign-in through the browser needs this device to be registered with the server".to_string()),
+                Some(id) => {
+                    let web = crate::idp::web_base_from_ws(st, base);
+                    crate::idp::flow::start_device(st, &provider, id, &me.name, &web)
+                        .map(|d| SsoBegin { url: d.url, code: d.code, poll: d.poll, expires_in: d.expires_in })
+                }
+            };
+            let _ = tx.send(FromServer::SsoStarted { req, result });
+        }
+        ToServer::SsoPoll { req, poll } => {
+            let result = sso_poll(st, me, ip, &poll);
+            if matches!(result, Some(LoginResult::Ok { .. })) {
+                set_online_account(st, me);
+                push_strategies(st);
+            }
+            let _ = tx.send(FromServer::SsoPolled { req, result });
+        }
         ToServer::BookList { req } => {
             let reply = match account_user(st, me) {
                 Err(e) => BookReply::Failed(e),
@@ -550,39 +572,89 @@ fn account_user(st: &Shared, me: &Me) -> Result<crate::db::User, String> {
 
 /// The app logs in to an account: on success the device is bound to it.
 fn app_login(st: &Shared, me: &mut Me, ip: &str, username: &str, password: &str, code: Option<&str>) -> LoginResult {
-    let Some(id) = me.id.clone() else { return LoginResult::Failed("this device isn't registered with the server yet".into()) };
+    if me.id.is_none() {
+        return LoginResult::Failed("this device isn't registered with the server yet".into());
+    }
     if username.len() > 64 || password.len() > 256 {
         return LoginResult::Failed(login::WRONG.into());
     }
     // Argon2 takes a moment of CPU: keep it off the async worker's hot path.
     let outcome = tokio::task::block_in_place(|| login::full(st, username, password, code, ip, "app"));
     match outcome {
-        login::Outcome::Ok(user) => {
-            // One login per device: an earlier one on this device is replaced.
-            let _ = st.db.delete_device_tokens(&id);
-            let (token, hash) = auth::new_token(auth::DEVICE_PREFIX);
-            let hint: String = token.chars().take(9).collect();
-            let name = if me.name.is_empty() { id.clone() } else { me.name.clone() };
-            let token_id = match st.db.create_token(user.id, TokenKind::Device, &name, &hash, &hint, None, Some(&id)) {
-                Ok(t) => t,
-                Err(e) => return LoginResult::Failed(format!("server error: {e}")),
-            };
-            let _ = st.db.set_device_owner(&id, Some(user.id));
-            me.account = Some(Account { user_id: user.id, name: user.name.clone(), token_id });
-            st.audit(NewAudit {
-                category: "console",
-                action: "device_login".into(),
-                device_id: id,
-                user: user.name.clone(),
-                ip: ip.into(),
-                detail: "the app logged in; device bound to the account".into(),
-                ..Default::default()
-            });
-            LoginResult::Ok { token, account: user.name }
-        }
+        login::Outcome::Ok(user) => device_bound(st, me, ip, &user, "the app logged in; device bound to the account"),
         login::Outcome::NeedCode(_) => LoginResult::NeedCode,
+        login::Outcome::NeedEmailCode(user) => {
+            let sent = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(crate::idp::send_code(st, &user, "login", &user.email, ip)));
+            match sent {
+                Ok(()) => LoginResult::NeedEmailCode { to: crate::idp::mail::mask(&user.email) },
+                Err(m) => LoginResult::Failed(m),
+            }
+        }
         login::Outcome::Failed(m) => LoginResult::Failed(m.into()),
         login::Outcome::Locked => LoginResult::Failed(login::LOCKED.into()),
+    }
+}
+
+/// A login on this device worked: make its device-login token and bind
+/// the device to the account.
+fn device_bound(st: &Shared, me: &mut Me, ip: &str, user: &crate::db::User, detail: &str) -> LoginResult {
+    let Some(id) = me.id.clone() else { return LoginResult::Failed("this device isn't registered with the server yet".into()) };
+    // One login per device: an earlier one on this device is replaced.
+    let _ = st.db.delete_device_tokens(&id);
+    let (token, hash) = auth::new_token(auth::DEVICE_PREFIX);
+    let hint: String = token.chars().take(9).collect();
+    let name = if me.name.is_empty() { id.clone() } else { me.name.clone() };
+    let token_id = match st.db.create_token(user.id, TokenKind::Device, &name, &hash, &hint, None, Some(&id)) {
+        Ok(t) => t,
+        Err(e) => return LoginResult::Failed(format!("server error: {e}")),
+    };
+    let _ = st.db.set_device_owner(&id, Some(user.id));
+    me.account = Some(Account { user_id: user.id, name: user.name.clone(), token_id });
+    st.audit(NewAudit {
+        category: "console",
+        action: "device_login".into(),
+        device_id: id,
+        user: user.name.clone(),
+        ip: ip.into(),
+        detail: detail.into(),
+        ..Default::default()
+    });
+    LoginResult::Ok { token, account: user.name.clone() }
+}
+
+/// The single sign-on buttons.
+fn sso_buttons(st: &Shared) -> Vec<SsoButton> {
+    st.db
+        .providers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.enabled)
+        .map(|p| SsoButton { id: p.slug.clone(), label: p.button(), kind: p.kind.as_str().into() })
+        .collect()
+}
+
+/// The browser sign-in this device started: still waiting, or its result.
+fn sso_poll(st: &Shared, me: &mut Me, ip: &str, poll: &str) -> Option<LoginResult> {
+    let Some(id) = me.id.clone() else { return Some(LoginResult::Failed("this device isn't registered with the server yet".into())) };
+    let d = match st.db.poll_device_login(&auth::hash_token(poll), &id) {
+        Ok(Some(d)) => d,
+        Ok(None) => return Some(LoginResult::Failed("This sign-in has ended. Start again.".into())),
+        Err(e) => return Some(LoginResult::Failed(format!("server error: {e}"))),
+    };
+    match d.status.as_str() {
+        "pending" => None,
+        "done" => {
+            // Checked again now: the account may have been disabled since.
+            let user = d.user_id.and_then(|u| st.db.user(u).ok().flatten());
+            match user {
+                Some(u) if !u.disabled => {
+                    let pname = st.db.provider(d.provider).ok().flatten().map(|p| p.name).unwrap_or_default();
+                    Some(device_bound(st, me, ip, &u, &format!("the app signed in with {pname} through the browser; device bound to the account")))
+                }
+                _ => Some(LoginResult::Failed("This account is disabled".into())),
+            }
+        }
+        _ => Some(LoginResult::Failed(if d.error.is_empty() { "The sign-in didn't work".into() } else { d.error })),
     }
 }
 

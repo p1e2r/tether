@@ -329,6 +329,21 @@ details.menu[open] > .pop {
 .login p.muted { margin: 0 0 24px; }
 .login .btn { margin-top: 8px; }
 .login p.foot { margin: 24px 0 0; }
+.login .forgot { margin: -8px 0 8px; text-align: right; font-size: 14px; }
+.login .or { display: flex; align-items: center; gap: 12px; margin: 20px 0 12px; color: var(--on-surface-variant); font-size: 14px; }
+.login .or::before, .login .or::after { content: ""; flex: 1; border-top: 1px solid var(--outline-variant); }
+.login .sso { display: flex; flex-direction: column; gap: 8px; }
+.login .sso .btn { margin-top: 0; }
+.login .resend .btn { margin-top: 4px; }
+.login dl.kv { grid-template-columns: 80px 1fr; margin-bottom: 16px; }
+.login .banner { text-align: left; }
+.devcode {
+  font-family: var(--mono); font-size: 32px; line-height: 40px; letter-spacing: 4px; text-align: center;
+  background: var(--surface-container-highest); border-radius: 12px; padding: 12px; margin: 4px 0 16px;
+}
+table.compact td { padding: 8px 8px 8px 0; white-space: normal; }
+table.compact td.actions { white-space: nowrap; }
+.card h3 .i { vertical-align: -6px; }
 .foot { margin-top: 24px; text-align: center; }
 
 @media (max-width: 720px) {
@@ -338,3 +353,9 @@ details.menu[open] > .pop {
   .rail nav { flex-direction: row; }
   .main { padding: 16px; }
 }
+.row.actions { margin: 4px 0 16px; }
+textarea.mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; font-size: 13px; line-height: 20px; }
+.row.bottom { align-items: flex-end; }
+.row.bottom > .field { margin-bottom: 0; }
+.row.bottom > .btn { margin-bottom: 8px; }
+form.gap { margin-top: 16px; }

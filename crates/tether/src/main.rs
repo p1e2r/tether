@@ -10,6 +10,8 @@
 //! tether wake <id or MAC>        send a Wake-on-LAN signal
 //! tether login <user> [--code n] log this computer in to an account on the server
 //!                                (password from TETHER_PASSWORD or a prompt)
+//! tether login --sso [provider]  ... with a single sign-on provider, through the browser
+//!                                (no provider: list them; --no-browser: just print the URL)
 //! tether logout                  log out of the account
 //! tether whoami                  show the server, this computer's ID and the account
 //! tether change-id <new id>      pick a new ID (6 to 16 letters, digits, - or _)
@@ -35,6 +37,7 @@ mod core;
 mod host;
 mod input;
 mod lan;
+mod sso;
 mod tunnel;
 mod ui;
 
@@ -189,8 +192,48 @@ fn main() -> Result<()> {
             let core = core::Core::start(config::Config::load()?, rt.handle().clone());
             rt.block_on(server_books(core, &args[1..]))
         }
+        Some("login") if args.iter().any(|a| a == "--sso") => {
+            // `tether login --sso [provider]`: sign in through the browser.
+            let provider = flag(&args, "--sso").filter(|p| !p.starts_with("--")).map(str::to_string);
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            rt.block_on(async {
+                wait_online(&core).await?;
+                use tether_proto::rendezvous::LoginResult;
+                let list = core.sso_providers().await?;
+                let Some(provider) = provider else {
+                    if list.is_empty() {
+                        bail!("this server has no single sign-on providers");
+                    }
+                    println!("Sign-in providers on this server:");
+                    for b in &list {
+                        println!("  {:<16} {}", b.id, b.label);
+                    }
+                    println!("Use: tether login --sso <provider>");
+                    return Ok(());
+                };
+                if !list.iter().any(|b| b.id == provider) {
+                    let ids: Vec<_> = list.iter().map(|b| b.id.as_str()).collect();
+                    bail!("no provider called {provider} (this server has: {})", if ids.is_empty() { "none".to_string() } else { ids.join(", ") });
+                }
+                let begin = core.sso_start(&provider).await?;
+                println!("Open this page in a browser and sign in:\n\n    {}\n", begin.url);
+                println!("Check that the page shows this code: {}\n", begin.code);
+                if !args.iter().any(|a| a == "--no-browser") {
+                    let _ = sso::open_browser(&begin.url);
+                }
+                println!("Waiting for the browser (up to {} minutes)...", begin.expires_in.div_ceil(60));
+                match core.sso_wait(&begin, || false).await? {
+                    LoginResult::Ok { account, .. } => {
+                        println!("logged in as {account}");
+                        Ok(())
+                    }
+                    LoginResult::Failed(e) => bail!("{e}"),
+                    _ => bail!("unexpected answer from the server"),
+                }
+            })
+        }
         Some("login") => {
-            let usage = "usage: tether login <user> [--code 123456]";
+            let usage = "usage: tether login <user> [--code 123456] | tether login --sso [provider]";
             let user = args.get(1).filter(|a| !a.starts_with("--")).context(usage)?.clone();
             let code = flag(&args, "--code").map(str::to_string);
             let password = match std::env::var("TETHER_PASSWORD") {
@@ -202,9 +245,18 @@ fn main() -> Result<()> {
                 wait_online(&core).await?;
                 use tether_proto::rendezvous::LoginResult;
                 let mut r = core.login(&user, &password, code.as_deref()).await?;
-                if matches!(r, LoginResult::NeedCode) && code.is_none() {
-                    let c = prompt("Two-step verification code: ")?;
-                    r = core.login(&user, &password, Some(&c)).await?;
+                if code.is_none() {
+                    match &r {
+                        LoginResult::NeedCode => {
+                            let c = prompt("Two-step verification code: ")?;
+                            r = core.login(&user, &password, Some(&c)).await?;
+                        }
+                        LoginResult::NeedEmailCode { to } => {
+                            let c = prompt(&format!("Code sent to {to}: "))?;
+                            r = core.login(&user, &password, Some(&c)).await?;
+                        }
+                        _ => {}
+                    }
                 }
                 match r {
                     LoginResult::Ok { account, .. } => {
@@ -212,6 +264,7 @@ fn main() -> Result<()> {
                         Ok(())
                     }
                     LoginResult::NeedCode => bail!("a two-step verification code is needed (--code)"),
+                    LoginResult::NeedEmailCode { to } => bail!("a code was emailed to {to}; run again with --code"),
                     LoginResult::Failed(e) => bail!("{e}"),
                 }
             })

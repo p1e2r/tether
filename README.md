@@ -84,8 +84,11 @@ Nobody can become admin just by opening the console first.
   login), change the role (admin or user), reset a password, turn off a
   user's two-step verification, disable or delete.
 - **Account**: change your password, set up two-step verification (any TOTP
-  authenticator app; 10 one-time recovery codes), API tokens, and the apps
-  logged in to your account.
+  authenticator app; 10 one-time recovery codes), your email address and
+  emailed login codes, linked sign-in methods (single sign-on accounts), API
+  tokens, and the apps logged in to your account.
+- **Settings** (admins): the public web address, single sign-on providers,
+  LDAP and email. See [Sign-in options](#sign-in-options).
 
 - **Groups** (admins): user groups and device groups. Every user is in one
   user group and every device in one device group ("Default" to start).
@@ -123,6 +126,128 @@ IP address too (20 tries); each lockout is logged as an alarm.
 The app logs in under Settings › Account (or `tether login`). The computer is
 then managed by that user: it shows up under their devices, and the people it
 connects to see the account name in their accept prompt.
+
+## Sign-in options
+
+Besides Tether's own usernames and passwords, the console (Settings, admins)
+can let people sign in with an OpenID Connect provider, with GitHub, with an
+LDAP or Active Directory password, and can email login codes and password
+reset links. Set the server's public web address first (Settings › General,
+or `TETHER_PUBLIC_URL`): the callback URLs and emailed links use it.
+
+### OpenID Connect (Google, Microsoft Entra ID, Okta, Keycloak, Authentik)
+
+Settings › Single sign-on › Add OpenID Connect. Pick an ID (it goes in the
+URLs, for example `google`); the page shows the callback URL to register at
+the provider, for example:
+
+```
+https://remote.example.com/auth/oidc/google/callback
+```
+
+Register Tether as a web application with that redirect URI, then paste the
+provider's issuer URL, client ID and client secret into Tether. The secret
+stays on the server and is never shown again.
+
+| Provider | Where to register | Issuer URL |
+| --- | --- | --- |
+| Google | Google Cloud console › APIs & Services › Credentials › Create OAuth client ID (Web application), "Authorized redirect URIs" | `https://accounts.google.com` |
+| Microsoft Entra ID | Entra admin center › App registrations › New registration, platform "Web", Redirect URI; Certificates & secrets › New client secret | `https://login.microsoftonline.com/<tenant-id>/v2.0` |
+| Okta | Admin console › Applications › Create App Integration › OIDC, Web Application, "Sign-in redirect URIs" | `https://<your-org>.okta.com` (or your custom authorization server, e.g. `.../oauth2/default`) |
+| Keycloak | Realm › Clients › Create client (OpenID Connect, client authentication on), "Valid redirect URIs" | `https://keycloak.example.com/realms/<realm>` |
+| Authentik | Applications › Providers › Create (OAuth2/OpenID), "Redirect URIs" | `https://authentik.example.com/application/o/<app-slug>/` |
+
+Options per provider: scopes (default `openid email profile`), allowed email
+domains (needs an email the provider marks verified), make a Tether user at
+the first sign-in, link to an existing user with the same confirmed email
+(only when the provider says the email is verified; off by default), and the
+user group for new users. People who already have a Tether account can link a
+provider under My account › Sign-in methods.
+
+Entra ID doesn't mark emails as verified: leave email linking and domain
+restrictions off and use Entra's "Assignment required" to choose who may
+sign in.
+
+### GitHub
+
+Settings › Single sign-on › Add GitHub. In GitHub: Settings › Developer
+settings › OAuth Apps › New OAuth App, with the callback URL Tether shows,
+for example `https://remote.example.com/auth/github/github/callback`. Paste
+the client ID and a client secret. Optionally list organizations: only their
+members get in (Tether then asks for `read:org`). People are recognized by
+their numeric GitHub ID. For GitHub Enterprise Server, set the GitHub
+address (`https://github.example.com`) and the API address
+(`https://github.example.com/api/v3`).
+
+### LDAP and Active Directory
+
+Settings › LDAP. Users then log in with their directory username and
+password in the normal login form, the app and the CLI; Tether's two-step
+verification still applies. Tether searches for the user as a service (bind)
+account and then checks the password by binding as the user. Use `ldaps://`
+or StartTLS so passwords aren't sent in the clear; paste your CA certificate
+if the directory's isn't publicly trusted. "Test connection" checks the
+settings without a password.
+
+OpenLDAP example:
+
+```
+Server address  ldaps://ldap.example.com:636
+Bind DN         cn=tether,ou=services,dc=example,dc=com
+Search base     ou=people,dc=example,dc=com
+Filter          (&(objectClass=inetOrgPerson)(uid={username}))
+Name / email    cn / mail
+Group base      ou=groups,dc=example,dc=com
+Admins group    cn=tether-admins,ou=groups,dc=example,dc=com
+Group mapping   cn=support,ou=groups,dc=example,dc=com = Support
+```
+
+Active Directory example:
+
+```
+Server address  ldaps://dc1.corp.example.com:636
+Bind DN         CN=svc-tether,OU=Service Accounts,DC=corp,DC=example,DC=com
+Search base     DC=corp,DC=example,DC=com
+Filter          (&(objectClass=user)(sAMAccountName={username}))
+Name / email    displayName / mail
+Group base      (empty: use the user's memberOf)
+Admins group    CN=Tether Admins,OU=Groups,DC=corp,DC=example,DC=com
+```
+
+`{username}` is escaped (RFC 4515). The admins group decides the role at
+every login; mapping lines put people in a Tether user group. Nested AD
+groups aren't followed. A local Tether user with the same name keeps their
+Tether password; an admin can switch them to LDAP on their user page.
+
+### Email (SMTP)
+
+Settings › Email: server, port, security (STARTTLS on 587, TLS on 465, or
+none for a local relay), username and password, and the From address. "Send
+a test email" checks them. With email working:
+
+- Users set an email address under My account and confirm it with a code.
+- Users can turn on a 6-digit code emailed after their password (10 minutes,
+  single use), or the admin requires it for everyone. An authenticator app,
+  when set up, is used instead. Keep one for the admins: if email stops
+  working while codes are required, people without an authenticator can't
+  log in with a password.
+- "Forgot password?" on the login page emails a single-use link (30 minutes)
+  to the user's confirmed address. It isn't offered to LDAP or single
+  sign-on users.
+
+### The app and the command line
+
+When the server has providers, the app's login dialog (Settings › Account ›
+Log in) shows a "Sign in with ..." button for each. The app opens the
+browser on a one-time page for this computer and shows a code; check that the
+page shows the same code, then sign in with the provider. The app is logged
+in once the browser is done (the link works for 5 minutes). On the command
+line:
+
+```sh
+tether login --sso              # list the providers
+tether login --sso google       # opens the browser; --no-browser just prints the link
+```
 
 ## API
 
@@ -162,7 +287,8 @@ devices and records).
 | `GET/POST /api/books`, `GET/POST/DELETE /api/books/{id}` | address books you can see; `{"name"}` makes or renames one |
 | `GET/POST /api/books/{id}/entries`, `DELETE /api/books/{id}/entries/{peer}` | entries: `id`, `alias`, `tags`, `note` (needs write access) |
 | `GET/POST /api/books/{id}/shares`, `DELETE /api/books/{id}/shares/{share}` | `{"user": name}` or `{"group": id}`, and `"write": true/false` (owner or admin) |
-| `POST /api/login` | `{"username", "password", "code"}` gives a device-login token (`tthd_`), the kind the app keeps after `tether login`; answers 401 with `"need_code": true` when the two-step code is missing |
+| `POST /api/login` | `{"username", "password", "code"}` gives a device-login token (`tthd_`), the kind the app keeps after `tether login`; answers 401 with `"need_code": true` and `"method": "totp"` or `"email"` (with `"to"`, the masked address the code went to) when a code is missing, 503 if the email couldn't be sent. LDAP users log in here too |
+| `GET /api/auth/providers` | the sign-in providers (`id`, `kind`, `name`, `label`, `start` URL) and whether password reset by email is offered (no token needed) |
 
 Errors come back as `{"error": "..."}` with a 4xx status.
 
@@ -198,7 +324,8 @@ Open the app, then Settings › Network, and enter your server, for example
   View only.
 - For unattended access, set a permanent password in Settings.
 - Settings › Account logs this computer in to your account on the server
-  (username, password and the two-step code if it's on). The account name is
+  (username, password and the two-step code if it's on, or a "Sign in with
+  ..." button for the server's single sign-on providers). The account name is
   shown at the bottom left of Home. Change ID (in the ⋮ menu next to the ID,
   or Settings › Account) picks an easier ID: 6 to 16 letters, digits, - or _.
 
@@ -212,7 +339,9 @@ tether set-password <pw>       permanent password ("" clears it)
 tether connect <id> --password <pw> [--snapshot out.png] [--move x,y] [--type text] [--view-only]
 tether connect <id> --password <pw> --forward 8080:localhost:80   port forwarding (repeat --forward for more)
 tether book [add <id|IP> [--name n] [--tag t] | remove <id> | tag <id> <t,t>]
-tether login <user> [--code 123456]   log in to an account (password from TETHER_PASSWORD or a prompt)
+tether login <user> [--code 123456]   log in to an account (password from TETHER_PASSWORD or a prompt;
+                               asks for an emailed code when the server sends one)
+tether login --sso [<provider>] [--no-browser]   log in through the browser with single sign-on
 tether logout                  log out (the server revokes this computer's login)
 tether whoami                  server, this computer's ID and the account
 tether change-id <new id>      pick a new ID

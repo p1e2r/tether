@@ -91,6 +91,8 @@ enum Dialog {
     Unbook(String),
     /// Log in to an account on the server.
     Login,
+    /// Signing in with a provider in the browser; the app waits.
+    SsoWait,
     /// Pick a new ID for this computer.
     ChangeId,
 }
@@ -133,6 +135,13 @@ pub struct MainWindow {
     dialog_error: Option<String>,
     /// The server asked for a two-step verification code.
     need_code: bool,
+    /// ...sent by email to this (masked) address.
+    email_to: Option<String>,
+    /// The server's "Sign in with ..." buttons.
+    sso_buttons: Vec<tether_proto::rendezvous::SsoButton>,
+    /// The browser sign-in the app waits for, and how to stop waiting.
+    sso: Option<tether_proto::rendezvous::SsoBegin>,
+    sso_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The address book the Address book tab shows.
     book: Which,
     /// The person picked it (else "My address book" once logged in).
@@ -207,6 +216,10 @@ impl MainWindow {
             busy: false,
             dialog_error: None,
             need_code: false,
+            email_to: None,
+            sso_buttons: Vec::new(),
+            sso: None,
+            sso_cancel: Default::default(),
             book: Which::Local,
             book_chosen: false,
         }
@@ -219,8 +232,95 @@ impl MainWindow {
         self.login_code.update(cx, |f, cx| f.set("", cx));
         self.dialog_error = None;
         self.need_code = false;
+        self.email_to = None;
         self.busy = false;
         window.focus(&self.login_user.read(cx).focus.clone(), cx);
+        self.dialog = Some(Dialog::Login);
+        // The server's single sign-on buttons, when it has any.
+        let core = self.core.clone();
+        let job = self.core.rt.spawn(async move { core.sso_providers().await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(list)) = job.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.sso_buttons = list;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// "Sign in with ...": the server starts a browser sign-in for this
+    /// device; open it and wait.
+    fn start_sso(&mut self, provider: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.dialog_error = None;
+        let core = self.core.clone();
+        let job = self.core.rt.spawn(async move { core.sso_start(&provider).await });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match r {
+                    Ok(Ok(begin)) => {
+                        if let Err(e) = crate::sso::open_browser(&begin.url) {
+                            this.toast(format!("{e:#}; open the link yourself"), cx);
+                        }
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        this.sso_cancel = cancel.clone();
+                        this.sso = Some(begin.clone());
+                        this.dialog = Some(Dialog::SsoWait);
+                        let core = this.core.clone();
+                        let job = this.core.rt.spawn(async move { core.sso_wait(&begin, move || cancel.load(std::sync::atomic::Ordering::Relaxed)).await });
+                        cx.spawn(async move |this, cx| {
+                            let r = job.await;
+                            let _ = this.update(cx, |this, cx| {
+                                if !matches!(this.dialog, Some(Dialog::SsoWait)) {
+                                    return;
+                                }
+                                use tether_proto::rendezvous::LoginResult;
+                                this.sso = None;
+                                match r {
+                                    Ok(Ok(LoginResult::Ok { account, .. })) => {
+                                        this.dialog = None;
+                                        this.toast(format!("Logged in as {account}"), cx);
+                                    }
+                                    Ok(Ok(LoginResult::Failed(e))) => {
+                                        this.dialog = Some(Dialog::Login);
+                                        this.dialog_error = Some(e);
+                                    }
+                                    Ok(Ok(_)) => {
+                                        this.dialog = Some(Dialog::Login);
+                                        this.dialog_error = Some("unexpected answer from the server".into());
+                                    }
+                                    Ok(Err(e)) => {
+                                        this.dialog = Some(Dialog::Login);
+                                        this.dialog_error = Some(format!("{e:#}"));
+                                    }
+                                    Err(_) => this.dialog = Some(Dialog::Login),
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                    Ok(Err(e)) => this.dialog_error = Some(format!("{e:#}")),
+                    Err(_) => this.dialog_error = Some("something went wrong".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_sso(&mut self, cx: &mut Context<Self>) {
+        self.sso_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.sso = None;
         self.dialog = Some(Dialog::Login);
         cx.notify();
     }
@@ -255,7 +355,13 @@ impl MainWindow {
                     }
                     Ok(Ok(LoginResult::NeedCode)) => {
                         this.need_code = true;
-                        this.dialog_error = Some("Enter the code from your authenticator app".into());
+                        this.email_to = None;
+                        this.dialog_error = None;
+                    }
+                    Ok(Ok(LoginResult::NeedEmailCode { to })) => {
+                        this.need_code = true;
+                        this.dialog_error = None;
+                        this.email_to = Some(to);
                     }
                     Ok(Ok(LoginResult::Failed(e))) => this.dialog_error = Some(e),
                     Ok(Err(e)) => this.dialog_error = Some(format!("{e:#}")),
@@ -1983,10 +2089,55 @@ impl MainWindow {
                     ))),
                 ))
             }
+            Dialog::SsoWait => {
+                let begin = self.sso.clone()?;
+                let url = begin.url.clone();
+                let url2 = begin.url.clone();
+                Some(dialog(
+                    t,
+                    "Continue in your browser",
+                    Some("log-in"),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(muted_text(t, "Sign in on the page that opened. Check that it shows this code before you go on:"))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_center()
+                                .py(px(12.))
+                                .rounded(px(12.))
+                                .bg(c(t.surface_highest))
+                                .text_size(px(28.))
+                                .line_height(px(36.))
+                                .font_family("monospace")
+                                .child(begin.code.clone()),
+                        )
+                        .child(muted_text(t, "No page? Open the link yourself; it works for 5 minutes."))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(button(t, "sso-open", "Open again", Btn::Outline).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    if let Err(e) = crate::sso::open_browser(&url) {
+                                        this.toast(format!("{e:#}"), cx);
+                                    }
+                                })))
+                                .child(button(t, "sso-copy", "Copy link", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(url2.clone()));
+                                    this.toast("Link copied", cx);
+                                }))),
+                        ),
+                    div().flex().child(button(t, "sso-cancel", "Cancel", Btn::Text).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_sso(cx)))),
+                ))
+            }
             Dialog::Login => {
                 let err = self.dialog_error.clone();
                 let busy = self.busy;
                 let need_code = self.need_code;
+                let email = self.email_to.clone();
+                let sso: Vec<_> = self.sso_buttons.clone();
                 Some(dialog(
                     t,
                     "Log in",
@@ -2002,9 +2153,36 @@ impl MainWindow {
                             div()
                                 .text_size(px(font::BODY_SMALL))
                                 .text_color(c(t.muted))
-                                .child(if need_code { "Two-step verification is on for this account." } else { "Only if two-step verification is on. A recovery code works too." }),
+                                .child(if let Some(to) = &email {
+                                    format!("We emailed a code to {to}. Enter it above; it works once, for 10 minutes.")
+                                } else if need_code {
+                                    "Two-step verification is on: enter the code from your authenticator app (or a recovery code).".to_string()
+                                } else {
+                                    "Only if two-step verification is on (or the server emails you a code). A recovery code works too.".to_string()
+                                }),
                         )
-                        .when_some(err, |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e))),
+                        .when_some(err, |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e)))
+                        .when(!sso.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .text_size(px(font::BODY_SMALL))
+                                    .text_color(c(t.muted))
+                                    .child(div().flex_1().h(px(1.)).bg(c(t.border)))
+                                    .child("or")
+                                    .child(div().flex_1().h(px(1.)).bg(c(t.border))),
+                            )
+                            .children(sso.into_iter().enumerate().map(|(i, b)| {
+                                let id = b.id.clone();
+                                div().flex().flex_col().child(
+                                    button(t, ("sso", i), b.label.clone(), Btn::Outline)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.start_sso(id.clone(), cx))),
+                                )
+                            }))
+                        }),
                     div().flex().child(Self::cancel_btn(t, "login-cancel", cx)).child(
                         button(t, "login-ok", if busy { "Logging in…" } else { "Log in" }, Btn::Primary)
                             .disabled(busy)

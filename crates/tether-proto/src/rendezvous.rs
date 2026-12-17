@@ -119,6 +119,38 @@ pub enum ToServer {
     /// Change an address book the account may write to (answer: the
     /// changed `BookReply::Book`, or `Failed`).
     BookEdit { req: u32, book: i64, ops: Vec<BookOp> },
+    /// The single sign-on buttons this server offers (answer: `SsoProviders`).
+    SsoProviders { req: u32 },
+    /// Sign in with a provider through the browser (registered devices only;
+    /// answer: `SsoStarted`). The app opens the URL; the person checks that
+    /// the browser shows the same code, signs in at the provider, and the
+    /// app asks with `SsoPoll` until it's done.
+    SsoStart { req: u32, provider: String },
+    /// How is the browser sign-in going? (answer: `SsoPolled`).
+    SsoPoll { req: u32, poll: String },
+}
+
+/// A single sign-on button.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SsoButton {
+    /// The provider's ID (for `SsoStart`).
+    pub id: String,
+    /// "Sign in with Google".
+    pub label: String,
+    /// `oidc` or `github`.
+    pub kind: String,
+}
+
+/// A browser sign-in the server started for this device.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SsoBegin {
+    /// The page to open in the browser.
+    pub url: String,
+    /// Shown in the app and on that page, to compare.
+    pub code: String,
+    /// For `SsoPoll`.
+    pub poll: String,
+    pub expires_in: u32,
 }
 
 /// Answer to `ToServer::Login`.
@@ -131,6 +163,9 @@ pub enum LoginResult {
     /// send the same login again with `code` (an authenticator or recovery code).
     NeedCode,
     Failed(String),
+    /// The password was right and a code was emailed (to the masked address
+    /// `to`): send the same login again with that code.
+    NeedEmailCode { to: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,4 +240,8 @@ pub enum FromServer {
     /// An address book this account can read changed (`Some(id)`), or the
     /// list of books did (`None`: one was shared, unshared, made or deleted).
     BooksChanged { book: Option<i64> },
+    SsoProviders { req: u32, providers: Vec<SsoButton> },
+    SsoStarted { req: u32, result: Result<SsoBegin, String> },
+    /// `None`: still waiting for the browser.
+    SsoPolled { req: u32, result: Option<LoginResult> },
 }

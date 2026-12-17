@@ -13,6 +13,7 @@ mod actions;
 mod api;
 mod auth;
 mod db;
+mod idp;
 mod login;
 mod policy;
 mod relay;
@@ -49,6 +50,8 @@ pub struct AppState {
     pub limiter: auth::Limiter,
     /// Small rate limits (ID changes, audit events, token creation).
     pub throttle: auth::Throttle,
+    /// Sign-in providers: HTTP client and discovery cache.
+    pub idp: idp::Runtime,
 }
 
 impl AppState {
@@ -179,6 +182,7 @@ async fn main() -> anyhow::Result<()> {
         relay: relay::Relay::default(),
         limiter: auth::Limiter::default(),
         throttle: auth::Throttle::default(),
+        idp: idp::Runtime::default(),
     });
     first_admin(&st)?;
     let app = Router::new()

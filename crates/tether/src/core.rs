@@ -136,6 +136,8 @@ pub struct Core {
     pub(crate) next_req: AtomicU32,
     /// Address book requests waiting for the server.
     pub(crate) book_reqs: Mutex<HashMap<u32, oneshot::Sender<BookReply>>>,
+    /// Single sign-on requests waiting for the server.
+    pub(crate) sso_reqs: Mutex<HashMap<u32, oneshot::Sender<FromServer>>>,
     pub(crate) books_loading: AtomicBool,
     pub(crate) books_again: AtomicBool,
     pub rt: tokio::runtime::Handle,
@@ -169,6 +171,7 @@ impl Core {
             account_wait: Mutex::new(None),
             next_req: AtomicU32::new(1),
             book_reqs: Mutex::new(HashMap::new()),
+            sso_reqs: Mutex::new(HashMap::new()),
             books_loading: AtomicBool::new(false),
             books_again: AtomicBool::new(false),
             rt: rt.clone(),
@@ -298,18 +301,21 @@ impl Core {
                 return Err(anyhow!("the server did not answer"));
             }
         };
-        if let LoginResult::Ok { token, account } = &r {
+        self.logged_in(&r);
+        Ok(r)
+    }
+
+    /// Keep a new login's token (password or single sign-on).
+    pub(crate) fn logged_in(self: &Arc<Self>, r: &LoginResult) {
+        if let LoginResult::Ok { token, account } = r {
             info!("logged in as {account}");
             self.state.lock().unwrap().account = Some(account.clone());
             self.update_cfg(|c| {
                 c.account_token = Some(token.clone());
                 c.account = Some(account.clone());
             });
-        }
-        if matches!(r, LoginResult::Ok { .. }) {
             self.refresh_books();
         }
-        Ok(r)
     }
 
     /// Log out: the server revokes the device-login token. The local token is
@@ -439,6 +445,7 @@ impl Core {
                 let _ = tx.send(ConnectResult::Denied("lost the server connection".into()));
             }
             self.book_reqs.lock().unwrap().clear();
+            self.sso_reqs.lock().unwrap().clear();
             for (_, tx) in self.logins.lock().unwrap().drain() {
                 let _ = tx.send(LoginResult::Failed("lost the server connection".into()));
             }
@@ -576,6 +583,13 @@ impl Core {
                     }
                 }
                 FromServer::Kill { session } => self.kill(&session, &tx),
+                m @ (FromServer::SsoProviders { .. } | FromServer::SsoStarted { .. } | FromServer::SsoPolled { .. }) => {
+                    let req = match &m {
+                        FromServer::SsoProviders { req, .. } | FromServer::SsoStarted { req, .. } | FromServer::SsoPolled { req, .. } => *req,
+                        _ => unreachable!(),
+                    };
+                    self.sso_answer(req, m);
+                }
                 FromServer::HelloOk { .. } | FromServer::Pong(_) => {}
             }
         };
