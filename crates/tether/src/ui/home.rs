@@ -395,7 +395,10 @@ impl MainWindow {
     /// The menu that picks the address book (when logged in to an account).
     fn book_menu(&mut self, at: gpui::Point<gpui::Pixels>) {
         let (cur, _, _) = self.shown_book();
-        let list = self.core.state.lock().unwrap().books.list.clone();
+        let (list, me) = {
+            let st = self.core.state.lock().unwrap();
+            (st.books.list.clone(), st.account.clone().unwrap_or_default())
+        };
         let mut items = vec![MenuItem::new("On this computer", |this: &mut Self, _, _| {
             this.book = Which::Local;
             this.book_chosen = true;
@@ -405,7 +408,7 @@ impl MainWindow {
         .divider()];
         for b in list {
             let w = Which::Server(b.id);
-            let label = match (b.personal, b.writable) {
+            let label = match (b.personal || b.owner == me, b.writable) {
                 (true, _) => b.name.clone(),
                 (false, true) => format!("{} (shared by {})", b.name, b.owner),
                 (false, false) => format!("{} (shared by {}, read-only)", b.name, b.owner),

@@ -14,8 +14,12 @@ pub const MAX_TAGS: usize = 200;
 pub struct BookEntry {
     /// The computer's ID (or an IP address for direct LAN connections).
     pub id: String,
+    // Optional in JSON (the server's API); postcard always carries them.
+    #[serde(default)]
     pub alias: String,
+    #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
     pub note: String,
 }
 

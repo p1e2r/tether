@@ -306,14 +306,17 @@ async fn server_books(core: core::CoreRef, args: &[String]) -> Result<()> {
         bail!("log in first (`tether login <user>`)");
     }
     core.books_now().await?;
-    let books = core.state.lock().unwrap().books.clone();
+    let (books, me) = {
+        let st = core.state.lock().unwrap();
+        (st.books.clone(), st.account.clone().unwrap_or_default())
+    };
     if let Some(n) = &books.notice {
         println!("{n}");
     }
     let Some(which) = args.first() else {
         for b in &books.list {
             let n = books.content.get(&b.id).map_or(0, |c| c.entries.len());
-            let whose = if b.personal { "yours".to_string() } else { format!("shared by {}", b.owner) };
+            let whose = if b.owner == me { "yours".to_string() } else { format!("shared by {}", b.owner) };
             println!("{:>4}  {:<28} {:<22} {:<10} {n} computer(s)", b.id, b.name, whose, if b.writable { "read-write" } else { "read-only" });
         }
         return Ok(());
