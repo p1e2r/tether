@@ -5,9 +5,15 @@
 //! tether host                    share this computer without a window (unattended)
 //! tether set-server <url>        e.g. wss://remote.example.com or ws://192.168.1.10:21800
 //! tether set-password <pw>       permanent password for unattended access ("" clears it)
-//! tether connect <id> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
+//! tether direct-access on|off    let the local network connect by IP address (port 21801)
+//! tether discover                list tether computers on the local network
+//! tether wake <id or MAC>        send a Wake-on-LAN signal
+//! tether book [add <id or IP> [--name n] [--tag t]... | remove <id> | tag <id> <t,t>]
+//!                                list or change the address book
+//! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--ls dir] [--get path --into dir] [--put path --into dir]
-//!                                connect without a window (scripting and tests)
+//!                [--forward local_port:host:port]...
+//!                                connect without a window (scripting, tunnels and tests)
 //! ```
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -20,6 +26,8 @@ mod files;
 mod core;
 mod host;
 mod input;
+mod lan;
+mod tunnel;
 mod ui;
 
 use anyhow::{bail, Context, Result};
@@ -56,12 +64,119 @@ fn main() -> Result<()> {
             println!("{}", if c.permanent.is_some() { "permanent password set" } else { "permanent password removed" });
             Ok(())
         }
+        Some("direct-access") => {
+            let mut c = config::Config::load()?;
+            c.direct_access = match args.get(1).map(String::as_str) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => bail!("usage: tether direct-access on|off"),
+            };
+            c.save()?;
+            println!("direct access {} (port {})", if c.direct_access { "on" } else { "off" }, c.direct_port);
+            Ok(())
+        }
+        Some("discover") => {
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            let found = rt.block_on(lan::discover(&core, Duration::from_secs(2)));
+            if found.is_empty() {
+                println!("no tether computers answered on this network");
+            }
+            for f in found {
+                println!(
+                    "{:<16} {:<14} {}@{} ({}){}",
+                    f.ip,
+                    f.id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| "-".into()),
+                    f.login,
+                    f.hostname,
+                    f.os,
+                    if f.direct_port.is_some() { "  direct access on" } else { "" }
+                );
+            }
+            Ok(())
+        }
+        Some("wake") => {
+            let c = config::Config::load()?;
+            let who = args.get(1).context("usage: tether wake <id or MAC address>")?;
+            let (macs, ip) = if tether_proto::lan::parse_mac(who).is_some() {
+                (vec![who.clone()], None)
+            } else {
+                let id = tether_proto::id::normalize(who).unwrap_or_else(|| who.clone());
+                let p = c.peers.get(&id).context("no saved MAC address for that computer; find it with `tether discover` first")?;
+                (p.macs.clone(), p.lan_ip.parse().ok())
+            };
+            if macs.is_empty() {
+                bail!("no saved MAC address for that computer; find it with `tether discover` first");
+            }
+            let n = rt.block_on(lan::wake(&macs, ip))?;
+            println!("sent {n} wake-up packets for {}", macs.join(", "));
+            Ok(())
+        }
+        Some("book") => {
+            let mut c = config::Config::load()?;
+            let usage = "usage: tether book [add <id or IP> [--name n] [--tag t]... | remove <id> | tag <id> <tag,tag>]";
+            let target = |s: Option<&String>| -> Result<String> {
+                let s = s.context(usage)?;
+                match tether_proto::id::normalize(s) {
+                    Some(id) => Ok(id),
+                    None if controller::parse_direct(s).is_some() => Ok(s.clone()),
+                    None => bail!("{s:?} isn't an ID or an IP address"),
+                }
+            };
+            match args.get(1).map(String::as_str) {
+                None => {
+                    if c.book.is_empty() {
+                        println!("the address book is empty");
+                    }
+                    for id in &c.book {
+                        let p = c.peers.get(id).cloned().unwrap_or_default();
+                        println!("{:<16} {:<20} {}", tether_proto::id::pretty(id), p.alias, p.tags.join(", "));
+                    }
+                    return Ok(());
+                }
+                Some("add") => {
+                    let id = target(args.get(2))?;
+                    let (mut name, mut tags) = (None, Vec::new());
+                    let mut it = args[3..].iter();
+                    while let Some(a) = it.next() {
+                        match a.as_str() {
+                            "--name" => name = Some(it.next().context(usage)?.clone()),
+                            "--tag" => tags.push(it.next().context(usage)?.trim().to_string()),
+                            _ => bail!(usage),
+                        }
+                    }
+                    tags.retain(|t| !t.is_empty());
+                    c.book_add(&id, name.as_deref(), &tags);
+                }
+                Some("remove") => {
+                    let id = target(args.get(2))?;
+                    if !c.book.contains(&id) {
+                        bail!("{} isn't in the address book", tether_proto::id::pretty(&id));
+                    }
+                    c.book_remove(&id);
+                }
+                Some("tag") => {
+                    let id = target(args.get(2))?;
+                    if !c.book.contains(&id) {
+                        bail!("{} isn't in the address book", tether_proto::id::pretty(&id));
+                    }
+                    let tags: Vec<String> = args.get(3).context(usage)?.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+                    if let Some(p) = c.peers.get_mut(&id) {
+                        p.tags.clear();
+                    }
+                    c.book_add(&id, None, &tags);
+                }
+                _ => bail!(usage),
+            }
+            c.save()?;
+            println!("address book saved ({} computers)", c.book.len());
+            Ok(())
+        }
         Some("connect") => {
             let core = core::Core::start(config::Config::load()?, rt.handle().clone());
             rt.block_on(headless_connect(core, &args[1..]))
         }
         Some("-h" | "--help" | "help") => {
-            println!("{}", include_str!("main.rs").lines().skip(3).take(7).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
+            println!("{}", include_str!("main.rs").lines().skip(3).take(13).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
             Ok(())
         }
         Some(other) => bail!("unknown command {other:?}; try `tether help`"),
@@ -103,7 +218,22 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let kind = if args.iter().any(|a| a == "--view-only") { SessionKind::View } else { SessionKind::Control };
+    let forwards: Vec<tunnel::Forward> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--forward")
+        .map(|(i, _)| {
+            let s = args.get(i + 1).map(String::as_str).unwrap_or("");
+            tunnel::Forward::parse(s).with_context(|| format!("{s:?}: use --forward local_port:host:port, e.g. 8080:localhost:80"))
+        })
+        .collect::<Result<_>>()?;
+    let kind = if !forwards.is_empty() {
+        SessionKind::Tunnel
+    } else if args.iter().any(|a| a == "--view-only") {
+        SessionKind::View
+    } else {
+        SessionKind::Control
+    };
     let h = controller::start(core.clone(), target, password, kind, false, || {});
     let snapshot = flag(args, "--snapshot").map(str::to_string);
     let mv = flag(args, "--move").and_then(|s| s.split_once(',')).and_then(|(x, y)| Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?)));
@@ -155,6 +285,13 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
             controller::Event::Perms(p) => println!("permissions changed: {p:?}"),
             controller::Event::Connected { displays, fingerprint, info, .. } => {
                 println!("connected; host key {fingerprint}; {} display(s); {:?}", displays.len(), info.map(|i| i.hostname));
+                for f in &forwards {
+                    h.tunnels.send(controller::TunnelCmd::Add(f.clone()))?;
+                }
+                if !forwards.is_empty() {
+                    // Stay connected until the session ends or we're stopped.
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(u32::MAX as u64);
+                }
                 if let Some((x, y)) = mv {
                     h.to_host.send(Msg::MouseMove { x, y })?;
                     h.to_host.send(Msg::MouseButton { button: MouseButton::Left, down: true })?;
@@ -227,6 +364,11 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 finish_at = Some(tokio::time::Instant::now() + Duration::from_millis(500));
                 deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             }
+            controller::Event::Forward { fwd, bound, error } => match (bound, error) {
+                (Some(p), _) => println!("forwarding 127.0.0.1:{p} to {}:{} on the other computer", fwd.host, fwd.port),
+                (_, e) => bail!("can't forward port {}: {}", fwd.local_port, e.unwrap_or_default()),
+            },
+            controller::Event::Tunnels(n) => println!("{n} tunnel connection(s) open"),
             controller::Event::Closed(r) => bail!("closed: {r}"),
         }
     }

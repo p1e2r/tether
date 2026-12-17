@@ -78,6 +78,8 @@ tether host                    share this computer without a window (unattended)
 tether set-server <url>        e.g. wss://remote.example.com or ws://192.168.1.10:21800
 tether set-password <pw>       permanent password ("" clears it)
 tether connect <id> --password <pw> [--snapshot out.png] [--move x,y] [--type text] [--view-only]
+tether connect <id> --password <pw> --forward 8080:localhost:80   port forwarding (repeat --forward for more)
+tether book [add <id|IP> [--name n] [--tag t] | remove <id> | tag <id> <t,t>]
 ```
 
 ## Security

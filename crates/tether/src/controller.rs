@@ -3,7 +3,16 @@
 use crate::core::CoreRef;
 use anyhow::{anyhow, bail, Result};
 use crate::files::{self, Progress, Received};
-use std::{collections::HashMap, path::PathBuf, sync::{atomic::Ordering, Arc}, time::Duration};
+use crate::tunnel::{self, Ev as TunnelEv, Forward, Tunnels};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tether_proto::{
     crypto,
     msg::{DisplayInfo, HostInfo, Msg, Permissions, SessionKind},
@@ -40,6 +49,10 @@ pub enum Event {
     NeedPassword { waiting: bool, error: Option<String> },
     /// The person at the other computer changed what this session may do.
     Perms(Permissions),
+    /// A port forward started listening (`bound` is the local port) or failed.
+    Forward { fwd: Forward, bound: Option<u16>, error: Option<String> },
+    /// Connections open through tunnels right now.
+    Tunnels(usize),
     Closed(String),
 }
 
@@ -52,11 +65,19 @@ pub enum FileCmd {
     Cancel(u32),
 }
 
+/// Port forwarding commands from the UI.
+pub enum TunnelCmd {
+    Add(Forward),
+    /// Stop listening on this local port (connections already open stay).
+    Remove(u16),
+}
+
 pub struct Handle {
     pub to_host: mpsc::UnboundedSender<Msg>,
     /// Passwords typed after `Event::NeedPassword`.
     pub password: mpsc::UnboundedSender<String>,
     pub files: mpsc::UnboundedSender<FileCmd>,
+    pub tunnels: mpsc::UnboundedSender<TunnelCmd>,
     pub events: std::sync::mpsc::Receiver<Event>,
 }
 
@@ -72,6 +93,7 @@ pub fn start(
 ) -> Handle {
     let (to_host, cmd_rx) = mpsc::unbounded_channel();
     let (files, file_rx) = mpsc::unbounded_channel();
+    let (tunnels, tun_rx) = mpsc::unbounded_channel();
     let (password_tx, pw_rx) = mpsc::unbounded_channel();
     let (ev_tx, events) = std::sync::mpsc::channel();
     let rt = core.rt.clone();
@@ -80,13 +102,13 @@ pub fn start(
             let _ = ev_tx.send(e);
             repaint();
         };
-        let reason = match run(&core, &target, &password, kind, sync_clipboard, cmd_rx, file_rx, pw_rx, &emit).await {
+        let reason = match run(&core, &target, &password, kind, sync_clipboard, cmd_rx, file_rx, tun_rx, pw_rx, &emit).await {
             Ok(r) => r,
             Err(e) => format!("{e:#}"),
         };
         emit(Event::Closed(reason));
     });
-    Handle { to_host, password: password_tx, files, events }
+    Handle { to_host, password: password_tx, files, tunnels, events }
 }
 
 async fn run(
@@ -97,33 +119,38 @@ async fn run(
     sync_clipboard: bool,
     mut cmd_rx: mpsc::UnboundedReceiver<Msg>,
     mut file_rx: mpsc::UnboundedReceiver<FileCmd>,
+    mut tun_rx: mpsc::UnboundedReceiver<TunnelCmd>,
     mut pw_rx: mpsc::UnboundedReceiver<String>,
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<String> {
-    let target = tether_proto::id::normalize(target).ok_or_else(|| anyhow!("that doesn't look like an ID"))?;
-    emit(Event::Status("Asking the server…".into()));
-    let (relay, pubkey) = match core.request(&target, kind).await? {
-        ConnectResult::Ok { relay, pubkey, .. } => (relay, pubkey),
-        ConnectResult::Offline => bail!("that computer is offline"),
-        ConnectResult::NotFound => bail!("no computer has that ID"),
-        ConnectResult::Denied(r) => bail!("{r}"),
-    };
-    // Trust on first use: remember the host key, warn if it changes.
-    let fp = crypto::fingerprint(&pubkey);
-    let mut key_changed = false;
-    core.update_cfg(|c| {
-        let b64 = hex_encode(&pubkey);
-        if let Some(old) = c.known_hosts.get(&target) {
-            key_changed = *old != b64;
-        }
-        c.known_hosts.insert(target.clone(), b64);
-        c.add_recent(&target);
-    });
-
-    emit(Event::Status("Connecting…".into()));
     let cfg = core.cfg();
-    let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
-    let mut e = transport::handshake(sink, stream, &cfg.keypair, true, Some(&pubkey)).await?;
+    let (mut e, target, fp, key_changed) = if let Some(addr) = parse_direct(target) {
+        // An IP address: go straight to the computer on the local network.
+        emit(Event::Status("Connecting directly…".into()));
+        let tcp = tokio::time::timeout(Duration::from_secs(6), tokio::net::TcpStream::connect(addr))
+            .await
+            .map_err(|_| anyhow!("{addr} didn't answer. Direct access may be off on that computer"))?
+            .map_err(|err| anyhow!("can't reach {addr}: {err}"))?;
+        let (sink, stream) = transport::tcp_frames(tcp);
+        let e = transport::handshake(sink, stream, &cfg.keypair, true, None).await?;
+        let label = if addr.port() == tether_proto::DEFAULT_DIRECT_PORT { addr.ip().to_string() } else { addr.to_string() };
+        let (fp, changed) = trust(core, &label, &e.remote_key);
+        (e, label, fp, changed)
+    } else {
+        let target = tether_proto::id::normalize(target).ok_or_else(|| anyhow!("that doesn't look like an ID or an IP address"))?;
+        emit(Event::Status("Asking the server…".into()));
+        let (relay, pubkey) = match core.request(&target, kind).await? {
+            ConnectResult::Ok { relay, pubkey, .. } => (relay, pubkey),
+            ConnectResult::Offline => bail!("that computer is offline"),
+            ConnectResult::NotFound => bail!("no computer has that ID"),
+            ConnectResult::Denied(r) => bail!("{r}"),
+        };
+        let (fp, changed) = trust(core, &target, &pubkey);
+        emit(Event::Status("Connecting…".into()));
+        let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
+        let e = transport::handshake(sink, stream, &cfg.keypair, true, Some(&pubkey)).await?;
+        (e, target, fp, changed)
+    };
     let my_id = core.state.lock().unwrap().id.clone();
     e.tx.send(&Msg::Hello {
         kind,
@@ -177,6 +204,7 @@ async fn run(
         }
     };
     info!("connected to {target}");
+    core.update_cfg(|c| c.remember_peer(&target, host_info.as_ref()));
     emit(Event::Connected { displays, perms, info: host_info, fingerprint: fp, key_changed });
 
     let mut tx = e.tx;
@@ -194,6 +222,9 @@ async fn run(
     let mut active: HashMap<u32, Arc<Progress>> = HashMap::new();
     let mut uploads: HashMap<u32, Arc<Progress>> = HashMap::new();
     let (up_tx, mut up_rx) = mpsc::channel::<Msg>(16);
+    let (mut tunnels, mut tunnel_rx) = Tunnels::new();
+    let next_tunnel = Arc::new(AtomicU32::new(1));
+    let mut listeners = Listeners::default();
     let mut tick = tokio::time::interval(Duration::from_millis(300));
     let report = |xfer: u32, p: &Progress, done: bool, error: Option<String>| Event::Transfer {
         xfer,
@@ -210,6 +241,42 @@ async fn run(
                 }
             }
             Some(m) = up_rx.recv() => tx.send(&m).await?,
+            Some(c) = tun_rx.recv() => match c {
+                TunnelCmd::Add(fwd) => {
+                    let r = if !perms.tunnel {
+                        Err("the other computer doesn't allow tunnels".to_string())
+                    } else if listeners.0.contains_key(&fwd.local_port) && fwd.local_port != 0 {
+                        Err(format!("port {} is already forwarded", fwd.local_port))
+                    } else {
+                        tunnel::listen(fwd.clone(), next_tunnel.clone(), tunnels.ev_tx.clone()).await.map_err(|e| e.to_string())
+                    };
+                    match r {
+                        Ok((addr, h)) => {
+                            info!("forwarding 127.0.0.1:{} to {}:{} on {target}", addr.port(), fwd.host, fwd.port);
+                            listeners.0.insert(addr.port(), h);
+                            emit(Event::Forward { fwd, bound: Some(addr.port()), error: None });
+                        }
+                        Err(error) => emit(Event::Forward { fwd, bound: None, error: Some(error) }),
+                    }
+                }
+                TunnelCmd::Remove(port) => {
+                    if let Some(h) = listeners.0.remove(&port) {
+                        h.abort();
+                    }
+                }
+            },
+            Some(ev) = tunnel_rx.recv() => {
+                match ev {
+                    TunnelEv::Incoming { id, stream, host, port } => {
+                        tunnels.wait(id, stream);
+                        tx.send(&Msg::TunnelOpen { id, host, port }).await?;
+                    }
+                    TunnelEv::Data { id, data } => tx.send(&Msg::TunnelData { id, data }).await?,
+                    TunnelEv::Closed { id } => if tunnels.close(id) { tx.send(&Msg::TunnelClose { id }).await? },
+                    TunnelEv::Connected { .. } | TunnelEv::Failed { .. } => {}
+                }
+                emit(Event::Tunnels(tunnels.count()));
+            }
             Some(c) = file_rx.recv() => match c {
                 FileCmd::Download { xfer, remote, local_dir } => {
                     let p = Arc::new(Progress::default());
@@ -244,6 +311,12 @@ async fn run(
                 let Some(m) = m? else { return Ok("the other side closed the session".into()) };
                 match m {
                     Msg::Frame { seq, width, height, full, tiles, .. } => {
+                        // The size comes from the other computer, so cap it before
+                        // the window allocates a buffer of width * height pixels.
+                        if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
+                            tx.send(&Msg::FrameAck { seq }).await?;
+                            continue;
+                        }
                         let patches = tokio::task::spawn_blocking(move || decode_tiles(tiles)).await?;
                         tx.send(&Msg::FrameAck { seq }).await?;
                         emit(Event::Frame { size: (width as usize, height as usize), full, patches });
@@ -280,6 +353,15 @@ async fn run(
                             }
                         }
                     }
+                    Msg::TunnelOpened { id } => {
+                        tunnels.opened(id);
+                        emit(Event::Tunnels(tunnels.count()));
+                    }
+                    Msg::TunnelData { id, data } => tunnels.data(id, data),
+                    Msg::TunnelClose { id } => {
+                        tunnels.close(id);
+                        emit(Event::Tunnels(tunnels.count()));
+                    }
                     Msg::Bye(r) => return Ok(r),
                     Msg::Ping(n) => tx.send(&Msg::Pong(n)).await?,
                     _ => {}
@@ -300,6 +382,45 @@ async fn run(
         }
     }
 }
+
+/// Port forward listeners; they stop when the session ends.
+#[derive(Default)]
+struct Listeners(HashMap<u16, tokio::task::AbortHandle>);
+
+impl Drop for Listeners {
+    fn drop(&mut self) {
+        for h in self.0.values() {
+            h.abort();
+        }
+    }
+}
+
+/// An IP address, with or without a port, means a direct connection.
+pub fn parse_direct(target: &str) -> Option<std::net::SocketAddr> {
+    let t = target.trim();
+    if let Ok(a) = t.parse::<std::net::SocketAddr>() {
+        return Some(a);
+    }
+    let ip = t.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().ok()?;
+    Some(std::net::SocketAddr::new(ip, tether_proto::DEFAULT_DIRECT_PORT))
+}
+
+/// Trust on first use: remember the host key, report whether it changed.
+fn trust(core: &CoreRef, label: &str, key: &[u8]) -> (String, bool) {
+    let mut changed = false;
+    core.update_cfg(|c| {
+        let hex = hex_encode(key);
+        if let Some(old) = c.known_hosts.get(label) {
+            changed = *old != hex;
+        }
+        c.known_hosts.insert(label.to_string(), hex);
+        c.add_recent(label);
+    });
+    (crypto::fingerprint(key), changed)
+}
+
+/// Largest screen side we accept from a host (16K is above any real display).
+const MAX_SIDE: u32 = 16384;
 
 fn decode_tiles(tiles: Vec<tether_proto::msg::Tile>) -> Vec<Patch> {
     tiles

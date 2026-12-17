@@ -41,7 +41,12 @@ pub async fn run(
     }
     let _ = to_server.send(ToServer::Accepted { session: session.clone() });
     let started = Instant::now();
-    match serve(&core, &to_server, &session, &relay, &controller, kind, server_perms, controller_pubkey.as_deref()).await {
+    let joined = async {
+        let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
+        let e = transport::handshake(sink, stream, &core.cfg().keypair, false, controller_pubkey.as_deref()).await?;
+        serve(&core, &to_server, &session, &controller, Some(kind), server_perms, e, false).await
+    };
+    match joined.await {
         Ok(true) => {
             let _ = to_server.send(ToServer::Audit(AuditEvent::SessionEnd { session: session.clone(), seconds: started.elapsed().as_secs() }));
             // A one-time password is only good for one session.
@@ -61,21 +66,17 @@ async fn serve(
     core: &CoreRef,
     to_server: &mpsc::UnboundedSender<ToServer>,
     session: &str,
-    relay: &RelayInfo,
     controller: &Controller,
-    kind: SessionKind,
+    expected: Option<SessionKind>,
     server_perms: Permissions,
-    controller_pubkey: Option<&[u8]>,
+    mut e: transport::Established,
+    direct: bool,
 ) -> Result<bool> {
     let cfg = core.cfg();
-    let url = format!("{}?t={}", relay.url, relay.token);
-    let (sink, stream) = transport::ws_connect(&url).await?;
-    let mut e = transport::handshake(sink, stream, &cfg.keypair, false, controller_pubkey).await?;
-
-    let Some(Msg::Hello { kind: hello_kind, name, from_id, .. }) = recv_timeout(&mut e.rx, 15).await? else {
+    let Some(Msg::Hello { kind, name, from_id, .. }) = recv_timeout(&mut e.rx, 15).await? else {
         bail!("expected hello");
     };
-    if hello_kind != kind {
+    if expected.is_some_and(|k| k != kind) {
         bail!("session kind mismatch");
     }
     let who = format!("{name}{}", from_id.as_deref().map(|i| format!(" ({})", tether_proto::id::pretty(i))).unwrap_or_default());
@@ -211,7 +212,7 @@ async fn serve(
         peer_name: name.clone(),
         peer_user: controller.user.clone(),
         kind,
-        direct: false,
+        direct,
     }));
 
     // Media + input.
@@ -225,6 +226,7 @@ async fn serve(
     let mut downloads: std::collections::HashMap<u32, std::sync::Arc<crate::files::Progress>> = Default::default();
     let mut uploads = crate::files::Receiver::default();
     let mut upload_failed = std::collections::HashSet::<u32>::new();
+    let (mut tunnels, mut tunnel_rx) = crate::tunnel::Tunnels::new();
 
     let mut tx = e.tx;
     let mut rx = e.rx;
@@ -243,6 +245,26 @@ async fn serve(
                 Some(t) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
                     if live.lock().unwrap().clipboard { tx.send(&Msg::Clipboard(t)).await? }
                 }
+                Some(ev) = tunnel_rx.recv() => {
+                    use crate::tunnel::Ev;
+                    match ev {
+                        Ev::Connected { id, stream } => {
+                            if live.lock().unwrap().tunnel {
+                                tunnels.attach(id, stream);
+                                tx.send(&Msg::TunnelOpened { id }).await?;
+                            } else {
+                                tx.send(&Msg::TunnelClose { id }).await?;
+                            }
+                        }
+                        Ev::Failed { id, error } => {
+                            info!("tunnel {id} for {who} failed: {error}");
+                            tx.send(&Msg::TunnelClose { id }).await?;
+                        }
+                        Ev::Data { id, data } => tx.send(&Msg::TunnelData { id, data }).await?,
+                        Ev::Closed { id } => if tunnels.close(id) { tx.send(&Msg::TunnelClose { id }).await? },
+                        Ev::Incoming { .. } => {}
+                    }
+                }
                 f = frame_rx.recv() => match f {
                     Some(f) => tx.send(&f).await?,
                     None => if perms.view { bail!("capture stopped") },
@@ -250,6 +272,12 @@ async fn serve(
                 m = rx.recv() => {
                     let Some(m) = m? else { break };
                     let perms = *live.lock().unwrap();
+                    if !perms.tunnel && !tunnels.is_empty() {
+                        // The person here turned tunnels off.
+                        for id in tunnels.close_all() {
+                            tx.send(&Msg::TunnelClose { id }).await?;
+                        }
+                    }
                     match m {
                         Msg::FrameAck { .. } => ctl.ack(),
                         Msg::SelectDisplay(i) => {
@@ -326,6 +354,16 @@ async fn serve(
                                 }
                             }
                         }
+                        Msg::TunnelOpen { id, host, port } if perms.tunnel => {
+                            info!("{who} opens a tunnel to {host}:{port}");
+                            let _ = to_server.send(ToServer::Audit(AuditEvent::Tunnel { session: session.to_string(), host: host.clone(), port }));
+                            crate::tunnel::connect(id, host, port, tunnels.ev_tx.clone());
+                        }
+                        Msg::TunnelOpen { id, .. } => tx.send(&Msg::TunnelClose { id }).await?,
+                        Msg::TunnelData { id, data } if perms.tunnel => tunnels.data(id, data),
+                        Msg::TunnelClose { id } => {
+                            tunnels.close(id);
+                        }
                         Msg::Ping(n) => tx.send(&Msg::Pong(n)).await?,
                         Msg::Bye(_) => break,
                         _ => {}
@@ -344,6 +382,91 @@ async fn serve(
         let _ = tokio::task::spawn_blocking(move || t.join()).await;
     }
     result.map(|_| true).or_else(|e| if e.to_string().contains("closed") { Ok(true) } else { Err(e) })
+}
+
+/// Someone on the local network connected straight to this computer.
+pub async fn run_direct(core: CoreRef, to_server: mpsc::UnboundedSender<ToServer>, tcp: tokio::net::TcpStream, peer: std::net::SocketAddr) {
+    if locked_out(&core) {
+        return;
+    }
+    let session = format!("direct-{}", &crypto::random_token()[..10]);
+    let controller = Controller { id: None, name: peer.ip().to_string(), user: None, ip: peer.ip().to_string() };
+    let started = Instant::now();
+    let res = async {
+        let (sink, stream) = transport::tcp_frames(tcp);
+        let e = transport::handshake(sink, stream, &core.cfg().keypair, false, None).await?;
+        serve(&core, &to_server, &session, &controller, None, Permissions::ALL, e, true).await
+    };
+    match res.await {
+        Ok(true) => {
+            let _ = to_server.send(ToServer::Audit(AuditEvent::SessionEnd { session: session.clone(), seconds: started.elapsed().as_secs() }));
+            core.new_otp();
+            info!("direct session from {peer} ended");
+        }
+        Ok(false) => {}
+        Err(e) => warn!("direct session from {peer}: {e:#}"),
+    }
+    core.state.lock().unwrap().incoming.retain(|i| i.session != session);
+    core.changed();
+}
+
+/// Accept direct connections on the local network while `direct_access` is on.
+pub async fn direct_listener(core: CoreRef, to_server: mpsc::UnboundedSender<ToServer>) {
+    loop {
+        let cfg = core.cfg();
+        if !cfg.direct_access {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        let port = cfg.direct_port;
+        let listener = match bind_dual(port).await {
+            Ok(l) => l,
+            Err(e) => {
+                warn!("direct access: can't listen on port {port}: {e}");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            }
+        };
+        info!("direct access on port {port}");
+        loop {
+            tokio::select! {
+                a = listener.accept() => match a {
+                    Ok((tcp, peer)) => { tokio::spawn(run_direct(core.clone(), to_server.clone(), tcp, peer)); }
+                    Err(e) => { warn!("direct access: {e}"); tokio::time::sleep(Duration::from_millis(200)).await; }
+                },
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                    let c = core.cfg();
+                    if !c.direct_access || c.direct_port != port { break; }
+                }
+            }
+        }
+        info!("direct access off");
+    }
+}
+
+/// Listen on IPv6 and IPv4 where the system allows both on one socket.
+async fn bind_dual(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let v6 = (|| {
+        let s = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+        s.set_only_v6(false)?;
+        s.set_reuse_address(true)?;
+        s.bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+        s.listen(32)?;
+        Ok::<_, std::io::Error>(s)
+    })();
+    let s = match v6 {
+        Ok(s) => s,
+        Err(_) => {
+            let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+            s.set_reuse_address(true)?;
+            s.bind(&std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port)).into())?;
+            s.listen(32)?;
+            s
+        }
+    };
+    s.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(s.into())
 }
 
 async fn recv_timeout(rx: &mut transport::SecureStream, secs: u64) -> Result<Option<Msg>> {

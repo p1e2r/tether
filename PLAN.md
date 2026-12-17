@@ -36,15 +36,15 @@ which it gets from the server, and shows its fingerprint.
 - [x] View-only sessions
 - [ ] Quality and frame rate settings
 - [x] Relay fallback that works through NAT and firewalls
-- [ ] Direct LAN connections
-- [ ] LAN discovery
-- [ ] Wake-on-LAN
+- [x] Direct LAN connections
+- [x] LAN discovery
+- [x] Wake-on-LAN
 - [x] File transfer (browse, upload, download, rename, delete)
 - [x] Clipboard sync
 - [x] Chat
-- [ ] TCP tunnels (port forwarding)
+- [x] TCP tunnels (port forwarding)
 - [x] Accept / deny prompt on the host (Settings: password, click to accept, or either)
-- [ ] Recent sessions and local address book
+- [x] Recent sessions and local address book
 - [ ] Session recording
 - [ ] Ctrl+Alt+Del, lock screen, restart
 - [ ] Privacy mode (blank host screen)
@@ -83,14 +83,19 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
 - [x] **Round 1, core**: server in Docker (rendezvous + relay), desktop app with
       connect by ID, one-time and permanent passwords, screen sharing, mouse and
       keyboard, end-to-end encryption.
-- [ ] **Round 2, everyday tools**: file transfer, clipboard and chat (done), then multi-monitor
+- [x] **Round 2, everyday tools**: file transfer, clipboard, chat, multi-monitor
       (built, needs a test on real hardware), quality presets (built, needs tuning), direct LAN, accept prompt, address book, LAN discovery,
       Wake-on-LAN, TCP tunnels.
+- [ ] **Release round, signed builds**: tagged releases built by GitHub
+      Actions for Windows, macOS and Linux; a Windows installer with an
+      uninstaller; product name and version set in the Windows files; a
+      published Docker image for the server; a "Code signing policy" section
+      with team roles and a privacy line, as SignPath Foundation asks. Signing
+      itself starts once SignPath accepts the project.
 - [ ] **Round 3, accounts**: web console, users, 2FA, managed devices, audit log,
       change ID, API tokens.
 - [ ] **Round 4, control**: user and device groups, access control, cross-group
       access, control roles, strategies, shared address books.
 - [ ] **Round 5, identity**: OIDC, GitHub sign-in, LDAP, email verification.
 - [ ] **Round 6, scale and distribution**: distributed relays, custom client
-      generator, web client, recording, audio, privacy mode, service install,
-      release builds for macOS, Windows and Linux.
+      generator, web client, recording, audio, privacy mode, service install.

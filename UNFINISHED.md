@@ -22,13 +22,25 @@ full feature list and rounds.
 - [x] Chat (the person at the other computer replies from Home)
 - [x] File transfer: browse both computers, send and get files and folders,
       new folder, delete, cancel
-- [ ] Direct LAN connections, LAN discovery, Wake-on-LAN
-- [x] Accept / deny prompt on the host
-- [ ] Address book
-- [ ] TCP tunnels (port forwarding)
+- [x] Direct LAN connections (by IP, port 21801, off by default), LAN
+      discovery (Discovered tab), Wake-on-LAN
+- [x] Accept / deny prompt on the host, and the password asked inside the
+      session (3 tries)
+- [x] Window rebuilt to match RustDesk's layout and colors, light and dark
+- [x] Connection window on the host: accept, live permissions, chat,
+      disconnect
+- [x] Address book with tags, kept on this computer (`tether book` on the
+      command line too). Sharing it through the server comes with accounts.
+- [x] TCP tunnels (port forwarding): "TCP tunneling" in the connect menu or a
+      peer's menu opens a Port Forward window; `tether connect <id> --forward
+      8080:localhost:80` on the command line
 
 ## Later rounds (not started)
 
+- Release round, after round 2: tagged releases built by GitHub Actions for
+  Windows, macOS and Linux, a Windows installer with uninstall, a published
+  Docker image, and what SignPath Foundation asks for (code signing policy,
+  team roles, privacy line).
 - Round 3, accounts: web console, users, 2FA, managed devices, audit log,
   change ID, API tokens.
 - Round 4, control: user and device groups, access control, cross-group
@@ -36,7 +48,7 @@ full feature list and rounds.
 - Round 5, identity: OIDC, GitHub sign-in, LDAP, email verification.
 - Round 6, scale and distribution: distributed relays, custom client
   generator, web client, session recording, audio, privacy mode, system
-  service install, release builds for macOS, Windows and Linux.
+  service install.
 
 ## Known gaps
 
@@ -52,3 +64,26 @@ full feature list and rounds.
 - A headless host (`tether host`) has no window, so it only takes passwords, never "click to accept".
 - Image clipboard and file clipboard (copy a file, paste on the other side)
   aren't planned for round 2; text only.
+- The logo is a placeholder (the word "tether") until there's a real one.
+- Peer cards: no online/offline dot yet, and the OS icon only shows after a
+  first connection.
+- The address book lives on one computer for now. Syncing it between your
+  computers and sharing it with a team needs accounts (round 3).
+- Port forwarding: the list of forwards isn't saved, so you add them again
+  each session. TCP only, no UDP.
+- Anyone the host lets open a tunnel can reach any address and port the host
+  can reach, as in RustDesk. There's no list of allowed targets yet; the
+  host's "TCP tunnel" switch in the connection window turns it off for that
+  session.
+- Text boxes have no cursor you can move: you type and delete at the end,
+  and Ctrl/Cmd+A selects everything.
+- `tether direct-access on|off` changes the saved setting, but a `tether host`
+  that is already running keeps its old setting until it restarts. The
+  toggle in Settings → Network takes effect at once.
+- Wake-on-LAN only knows a computer's network card after it has been seen on
+  the Discovered tab once, and it only reaches the same network (no relay
+  through the server yet).
+- Settings → Account is a placeholder until round 3 (accounts).
+- "Remember password" for a computer isn't there yet; you type it each time
+  unless the other side clicks Accept.
+- The audio and recording permissions exist in the protocol but do nothing yet.
