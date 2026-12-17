@@ -8,6 +8,7 @@
 //! destructive actions; everything works without it.
 
 mod control;
+mod identity;
 mod pages;
 mod settings;
 mod sso;
