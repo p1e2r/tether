@@ -8,12 +8,14 @@
 //! destructive actions; everything works without it.
 
 mod control;
+mod custom;
 mod identity;
 mod pages;
 mod relays;
 mod settings;
 mod sso;
 pub mod view;
+pub use custom::attachment;
 
 use crate::{
     auth,
@@ -68,6 +70,10 @@ pub fn routes() -> Router<Shared> {
         .route("/settings/relays/builtin", post(relays::builtin))
         .route("/settings/relays/{id}", get(relays::edit).post(relays::save))
         .route("/settings/relays/{id}/{action}", post(relays::action))
+        .route("/settings/clients", get(custom::list).post(custom::create))
+        .route("/settings/clients/{id}", get(custom::edit).post(custom::save))
+        .route("/settings/clients/{id}/delete", post(custom::delete))
+        .route("/settings/clients/{id}/download/{os}", get(custom::download))
         .route("/logout", post(pages::logout))
         .route("/devices", get(pages::devices))
         .route("/devices/bulk", post(control::devices_bulk))

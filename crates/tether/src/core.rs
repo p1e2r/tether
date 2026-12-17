@@ -541,6 +541,11 @@ impl Core {
                         info!("logged in as {a}");
                     }
                     self.set_account(account);
+                    // A custom client: tell the server which one, so it files this computer
+                    // in its device group and strategy.
+                    if let Some(t) = self.cfg().provision.enroll_token.clone().filter(|t| !t.is_empty()) {
+                        let _ = tx.send(ToServer::Enroll { token: t });
+                    }
                     {
                         let mut st = self.state.lock().unwrap();
                         st.id = Some(id.clone());

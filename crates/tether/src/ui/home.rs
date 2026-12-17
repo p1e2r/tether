@@ -2,7 +2,7 @@
 //! connect box and known computers) and the settings page.
 
 use super::{
-    Windows,
+    Windows, brand,
     theme::{Pref, Theme, c, ca, font, peer_color, shape, tag_color, theme},
     widgets::{
         Btn, HasMenu, MONO, Menu, MenuItem, Submit, TextField, button, checkbox, close_button, dialog, icon, icon_button, icon_filled,
@@ -618,7 +618,7 @@ impl MainWindow {
                 let task = cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        titlebar: Some(TitlebarOptions { title: Some("Tether: Connection".into()), ..Default::default() }),
+                        titlebar: Some(TitlebarOptions { title: Some(format!("{}: Connection", brand::name()).into()), ..Default::default() }),
                         window_min_size: Some(size(px(280.), px(420.))),
                         ..Default::default()
                     },
@@ -668,6 +668,10 @@ impl MainWindow {
     }
 
     fn open_settings(&mut self, section: Section, cx: &mut Context<Self>) {
+        if self.core.cfg().settings_hidden() {
+            self.toast("Settings are managed by your organization", cx);
+            return;
+        }
         self.settings_open = true;
         self.page = Page::Settings;
         self.section = section;
@@ -819,7 +823,7 @@ impl MainWindow {
             .bg(c(t.pane))
             .border_b_1()
             .border_color(c(t.border))
-            .child(div().px_4().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::BOLD).text_color(c(t.accent)).child("tether"))
+            .child(div().px_4().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::BOLD).text_color(c(t.accent)).child(if brand::custom() { brand::name() } else { "tether".into() }))
             .child(tab(t, "tab-home", "house", "Home", self.page == Page::Home).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.page = Page::Home;
                 cx.notify();
@@ -884,8 +888,10 @@ impl MainWindow {
                                             this.toast("Copied", cx);
                                         }),
                                         MenuItem::new("Change ID", |this: &mut Self, window, cx| this.open_change_id(window, cx)),
-                                        MenuItem::new("Settings", |this: &mut Self, _, cx| this.open_settings(Section::General, cx)),
-                                    ],
+                                    ]
+                                    .into_iter()
+                                    .chain((!this.core.cfg().settings_hidden()).then(|| MenuItem::new("Settings", |this: &mut Self, _, cx| this.open_settings(Section::General, cx))))
+                                    .collect(),
                                 });
                                 cx.notify();
                             }))),
@@ -953,8 +959,18 @@ impl MainWindow {
             .bg(c(t.pane))
             .flex()
             .flex_col()
-            // Logo spot (the plain name until there is a logo).
-            .child(div().pt(px(26.)).pl(px(20.)).text_size(px(28.)).font_weight(FontWeight::BOLD).text_color(c(t.accent)).child("tether"))
+            // Logo spot: a custom client's logo, else its name.
+            .child(match brand::logo() {
+                Some(logo) => div().pt(px(22.)).pl(px(20.)).pr(px(16.)).child(gpui::img(logo).max_w(px(164.)).max_h(px(48.)).object_fit(gpui::ObjectFit::Contain)),
+                None => div()
+                    .pt(px(26.))
+                    .pl(px(20.))
+                    .pr(px(12.))
+                    .text_size(px(if brand::custom() { 22. } else { 28. }))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(c(t.accent))
+                    .child(if brand::custom() { brand::name() } else { "tether".into() }),
+            })
             .child(
                 div()
                     .pl(px(20.))
@@ -2087,6 +2103,15 @@ impl MainWindow {
                         .child(div().w(px(120.)).text_color(c(t.muted)).child(k.to_string()))
                         .child(div().flex_1().text_color(c(t.text)).child(v))
                 };
+                let provisioned = cfg.provision_key.as_deref().and_then(|k| hex::decode(k).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok());
+                if let Some(k) = provisioned {
+                    body = body.child(
+                        Self::card(t, &format!("{} settings", brand::name()))
+                            .child(row("Server", cfg.server.clone()).font_family(MONO))
+                            .child(row("Signed by", tether_proto::config::key_fingerprint(&k)).font_family(MONO))
+                            .child(row("Configuration", cfg.provision.client.clone().unwrap_or_default())),
+                    );
+                }
                 body = body.child(
                     Self::card(t, "About tether")
                         .child(row("Version", env!("CARGO_PKG_VERSION").into()))

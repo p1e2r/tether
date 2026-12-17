@@ -432,6 +432,7 @@ impl Db {
         crate::idp::store::migrate(c)?;
         // Round 6: relay nodes.
         crate::relays::migrate(c)?;
+    crate::custom::migrate(c)?;
         Ok(())
     }
 

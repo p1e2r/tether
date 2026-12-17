@@ -520,6 +520,12 @@ fn on_message(
             };
             let _ = tx.send(FromServer::SsoStarted { req, result });
         }
+        ToServer::Enroll { token } => {
+            let Some(id) = me.id.clone() else { return Ok(Flow::Continue) };
+            if st.throttle.allow(&format!("enroll:{id}"), 5, 600, crate::now()) {
+                crate::custom::enroll(st, &id, &token);
+            }
+        }
         ToServer::SsoPoll { req, poll } => {
             let result = sso_poll(st, me, ip, &poll);
             if matches!(result, Some(LoginResult::Ok { .. })) {

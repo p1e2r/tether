@@ -137,6 +137,10 @@ pub enum ToServer {
     SsoStart { req: u32, provider: String },
     /// How is the browser sign-in going? (answer: `SsoPolled`).
     SsoPoll { req: u32, poll: String },
+    /// The device started with a custom client's provisioning file: its
+    /// enrollment token, so the server files it under that client (device
+    /// group, strategy, relay). Registered devices only; sent after `Registered`.
+    Enroll { token: String },
 }
 
 /// A single sign-on button.

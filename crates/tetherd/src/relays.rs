@@ -223,11 +223,6 @@ impl Db {
         self.relay(id)
     }
 
-    /// The relay a device's custom client asks for, if any.
-    pub fn device_relay(&self, _device: &str) -> Result<Option<i64>> {
-        Ok(None)
-    }
-
     pub fn delete_relay(&self, id: i64) -> Result<bool> {
         let c = self.0.lock().unwrap();
         Ok(c.execute("DELETE FROM relays WHERE id=?1", [id])? > 0)

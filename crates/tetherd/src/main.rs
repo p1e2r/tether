@@ -21,6 +21,7 @@ mod login;
 mod policy;
 mod relay;
 mod relays;
+mod custom;
 mod rendezvous;
 mod store;
 mod web;
@@ -58,6 +59,8 @@ pub struct AppState {
     pub throttle: auth::Throttle,
     /// Sign-in providers: HTTP client and discovery cache.
     pub idp: idp::Runtime,
+    /// Signs custom clients' provisioning files (`<data>/provision_key`).
+    pub provision_key: ed25519_dalek::SigningKey,
 }
 
 impl AppState {
@@ -191,6 +194,7 @@ async fn main() -> anyhow::Result<()> {
         let _ = std::fs::set_permissions(cfg.data_dir.join(f), std::fs::Permissions::from_mode(0o600));
     }
     let bind = cfg.bind;
+    let provision_key = custom::load_key(&cfg.data_dir)?;
     let st: Shared = Arc::new(AppState {
         cfg,
         db,
@@ -200,6 +204,7 @@ async fn main() -> anyhow::Result<()> {
         limiter: auth::Limiter::default(),
         throttle: auth::Throttle::default(),
         idp: idp::Runtime::default(),
+        provision_key,
     });
     first_admin(&st)?;
     let app = Router::new()

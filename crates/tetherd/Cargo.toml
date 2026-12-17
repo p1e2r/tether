@@ -16,7 +16,7 @@ tracing-subscriber.workspace = true
 futures-util.workspace = true
 sha2.workspace = true
 hex.workspace = true
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rand.workspace = true
 hmac.workspace = true
@@ -40,3 +40,9 @@ lettre = { version = "0.11", default-features = false, features = ["smtp-transpo
 # CA certificates in PEM for LDAPS / StartTLS.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = { version = "1", features = ["std"] }
+# Signs custom clients' provisioning files.
+ed25519-dalek = "3"
+# Custom client packages (zip, tar.gz).
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+tar = { version = "0.4.47", default-features = false }
+flate2 = "1.1.11"

@@ -8,6 +8,7 @@
 //! its color roles, shapes and type scale, its buttons, selection controls
 //! and chips, and Google's Material Symbols for icons.
 
+pub mod brand;
 mod cm;
 mod files;
 mod home;
@@ -61,6 +62,7 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
     gpui_platform::application().with_assets(gpui_kit_material::icons::Assets::with(Assets)).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         gpui_kit_material::init(cx);
+        brand::init(&core.cfg().provision);
         cx.set_global(theme::Pref(core.cfg().theme));
         theme::sync(cx);
         cx.set_global(Windows { core: core.clone(), remote: None, files: None, tunnels: None, cm: None, recordings: None, cm_opening: false });
@@ -74,7 +76,7 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some("Tether".into()), ..Default::default() }),
+                titlebar: Some(TitlebarOptions { title: Some(brand::name().into()), ..Default::default() }),
                 window_min_size: Some(size(px(720.), px(480.))),
                 ..Default::default()
             },
