@@ -18,7 +18,7 @@ pub struct Actor<'a> {
 }
 
 impl Actor<'_> {
-    fn audit(&self, st: &AppState, action: &str, device: &str, detail: String) {
+    pub(crate) fn audit(&self, st: &AppState, action: &str, device: &str, detail: String) {
         st.audit(NewAudit {
             category: "console",
             action: action.into(),
@@ -29,7 +29,7 @@ impl Actor<'_> {
             ..Default::default()
         });
     }
-    fn admin(&self) -> Res {
+    pub(crate) fn admin(&self) -> Res {
         if self.user.is_admin() {
             Ok(())
         } else {
@@ -38,7 +38,7 @@ impl Actor<'_> {
     }
 }
 
-fn internal(e: anyhow::Error) -> String {
+pub(crate) fn internal(e: anyhow::Error) -> String {
     tracing::error!("{e:#}");
     "The server ran into a problem; see its log".into()
 }
@@ -71,6 +71,8 @@ pub fn device_owner(st: &AppState, a: &Actor, id: &str, owner: Option<&str>) -> 
         Some(u) => format!("owner set to {}", u.name),
         None => "owner removed".into(),
     });
+    // The owner's user group can bring a strategy.
+    crate::rendezvous::push_strategies(st);
     Ok(())
 }
 
@@ -214,6 +216,7 @@ pub fn delete_user(st: &AppState, a: &Actor, id: i64) -> Res {
     st.db.delete_user(id).map_err(internal)?;
     st.hub.drop_account(id, None);
     a.audit(st, "user_delete", "", u.name.clone());
+    crate::rendezvous::push_strategies(st);
     Ok(())
 }
 
@@ -261,6 +264,7 @@ pub fn revoke_token(st: &AppState, a: &Actor, id: i64) -> Res {
             }
         }
         st.hub.drop_account(t.user_id, Some(id));
+        crate::rendezvous::push_strategies(st);
     }
     let what = match t.kind {
         TokenKind::Api => format!("API token \"{}\"", t.name),

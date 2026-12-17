@@ -8,13 +8,16 @@
 //! * `WS   /ws/rendezvous`  devices register and request sessions
 //! * `WS   /ws/relay?t=..`  relay for end-to-end encrypted session traffic
 
+mod access;
 mod actions;
 mod api;
 mod auth;
 mod db;
 mod login;
+mod policy;
 mod relay;
 mod rendezvous;
+mod store;
 mod web;
 
 use axum::{

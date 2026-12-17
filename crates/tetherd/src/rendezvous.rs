@@ -6,9 +6,11 @@
 //! device's ID, and the audit events the host reports.
 
 use crate::{
+    access::{self, Decision},
+    actions::Actor,
     auth,
     db::{NewAudit, RegisterOutcome, TokenKind},
-    login, Shared,
+    login, policy, AppState, Shared,
 };
 use axum::{
     extract::{
@@ -30,6 +32,7 @@ use std::{
     time::Duration,
 };
 use tether_proto::{
+    book::BookReply,
     msg::{Permissions, SessionKind},
     relay_token,
     rendezvous::{AuditEvent, ConnectResult, Controller, FromServer, LoginResult, RelayInfo, Strategy, ToServer},
@@ -66,6 +69,8 @@ struct Online {
     direct_addrs: Vec<String>,
     ip: String,
     account: Option<Account>,
+    /// The strategy last sent to it (to push only real changes).
+    strategy: Strategy,
 }
 
 /// Who asked for a session, kept until the host answers.
@@ -73,6 +78,8 @@ struct Online {
 struct Asker {
     controller: Controller,
     kind: SessionKind,
+    /// Why access control let them in, for the audit log.
+    why: String,
 }
 
 struct Pending {
@@ -174,6 +181,16 @@ impl Hub {
         }
     }
 
+    /// Tell the apps logged in as these users that their address books
+    /// changed (`book` None: which books they can see changed).
+    pub fn books_changed(&self, users: &[i64], book: Option<i64>) {
+        for o in self.online.lock().unwrap().values() {
+            if o.account.as_ref().is_some_and(|a| users.contains(&a.user_id)) {
+                let _ = o.tx.send(FromServer::BooksChanged { book });
+            }
+        }
+    }
+
     /// Log out devices using a token (it was revoked), or any token of a user
     /// (`token` None: the user was disabled or deleted).
     pub fn drop_account(&self, user_id: i64, token: Option<i64>) {
@@ -182,6 +199,29 @@ impl Hub {
                 if a.user_id == user_id && token.is_none_or(|t| t == a.token_id) {
                     let _ = o.ctl.send(Ctl::Account(None));
                 }
+            }
+        }
+    }
+}
+
+/// Send every online device its effective strategy if it changed. Called
+/// after anything that can change one (strategies, groups, owners, logins).
+pub fn push_strategies(st: &AppState) {
+    let ids: Vec<String> = st.hub.online.lock().unwrap().keys().cloned().collect();
+    let mut fresh = Vec::with_capacity(ids.len());
+    for id in ids {
+        match st.db.effective_strategy(&id) {
+            Ok(s) => fresh.push((id, s)),
+            Err(e) => warn!("strategy for {id}: {e:#}"),
+        }
+    }
+    let mut online = st.hub.online.lock().unwrap();
+    for (id, s) in fresh {
+        if let Some(o) = online.get_mut(&id) {
+            if o.strategy != s {
+                debug!("strategy for {id} changed");
+                o.strategy = s.clone();
+                let _ = o.tx.send(FromServer::StrategyUpdate(s));
             }
         }
     }
@@ -359,6 +399,7 @@ fn on_message(
                     me.pubkey = Some(pubkey.clone());
                     me.name = hostname;
                     me.account = account_token.as_deref().and_then(|t| bind_account(st, Some(&dev.id), t));
+                    let strategy = st.db.effective_strategy(&dev.id).unwrap_or_default();
                     let old = st.hub.online.lock().unwrap().insert(
                         dev.id.clone(),
                         Online {
@@ -369,6 +410,7 @@ fn on_message(
                             direct_addrs,
                             ip: ip.to_string(),
                             account: me.account.clone(),
+                            strategy: strategy.clone(),
                         },
                     );
                     if let Some(old) = old {
@@ -376,7 +418,7 @@ fn on_message(
                     }
                     let _ = tx.send(FromServer::Registered {
                         id: dev.id,
-                        strategy: Strategy::default(),
+                        strategy,
                         account: me.account.as_ref().map(|a| a.name.clone()),
                         server_version: env!("CARGO_PKG_VERSION").into(),
                     });
@@ -400,7 +442,8 @@ fn on_message(
                 None => return Ok(Flow::Continue),
             };
             drop(online);
-            conn_audit(st, "accepted", &p.host_id, &p.asker, &session, "");
+            let why = if p.asker.why.is_empty() { String::new() } else { format!("allowed: {}", p.asker.why) };
+            conn_audit(st, "accepted", &p.host_id, &p.asker, &session, &why);
             {
                 let now = crate::now();
                 let mut acc = st.hub.accepted.lock().unwrap();
@@ -450,14 +493,59 @@ fn on_message(
             }
             set_online_account(st, me);
             let _ = tx.send(FromServer::Account { account: me.account.as_ref().map(|a| a.name.clone()) });
+            // The owner decides the user group's strategy.
+            push_strategies(st);
         }
         ToServer::Login { req, username, password, code } => {
             let result = app_login(st, me, ip, &username, &password, code.as_deref());
             set_online_account(st, me);
             let _ = tx.send(FromServer::LoginResult { req, result });
+            push_strategies(st);
+        }
+        ToServer::BookList { req } => {
+            let reply = match account_user(st, me) {
+                Err(e) => BookReply::Failed(e),
+                Ok(u) => match policy::books(st, &u) {
+                    Ok(v) => BookReply::List(v.iter().map(|(b, r)| policy::info(b, *r)).collect()),
+                    Err(e) => BookReply::Failed(e),
+                },
+            };
+            let _ = tx.send(FromServer::BookReply { req, reply });
+        }
+        ToServer::BookGet { req, book } => {
+            let reply = match account_user(st, me).and_then(|u| policy::book(st, &u, book)) {
+                Err(e) => BookReply::Failed(e),
+                Ok((b, r)) => match st.db.book_content(book) {
+                    Ok(content) => BookReply::Book { info: policy::info(&b, r), book: content },
+                    Err(e) => BookReply::Failed(crate::actions::internal(e)),
+                },
+            };
+            let _ = tx.send(FromServer::BookReply { req, reply });
+        }
+        ToServer::BookEdit { req, book, ops } => {
+            let reply = match account_user(st, me) {
+                Err(e) => BookReply::Failed(e),
+                Ok(u) => {
+                    let a = Actor { user: &u, ip, via: "app" };
+                    match policy::edit_book(st, &a, book, &ops) {
+                        Ok((info, book)) => BookReply::Book { info, book },
+                        Err(e) => BookReply::Failed(e),
+                    }
+                }
+            };
+            let _ = tx.send(FromServer::BookReply { req, reply });
         }
     }
     Ok(Flow::Continue)
+}
+
+/// The account this connection is logged in to, freshly loaded.
+fn account_user(st: &Shared, me: &Me) -> Result<crate::db::User, String> {
+    let a = me.account.as_ref().ok_or("Log in to this server to use its address books")?;
+    match st.db.user(a.user_id) {
+        Ok(Some(u)) if !u.disabled => Ok(u),
+        _ => Err("Your account isn't available any more".into()),
+    }
 }
 
 /// The app logs in to an account: on success the device is bound to it.
@@ -546,9 +634,10 @@ fn change_id(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &mut Me, i
 
 #[allow(clippy::too_many_arguments)]
 fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &str, base: &str, req: u32, target: String, kind: SessionKind) -> anyhow::Result<()> {
-    let asker = Asker {
+    let mut asker = Asker {
         controller: Controller { id: me.id.clone(), name: me.name.clone(), user: me.account.as_ref().map(|a| a.name.clone()), ip: ip.to_string() },
         kind,
+        why: String::new(),
     };
     let Some(target) = tether_proto::id::normalize(&target) else {
         let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::NotFound });
@@ -562,21 +651,36 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         deny("that is this device");
         return Ok(());
     }
+    // Access control: the server decides who may reach the device and with
+    // which control role, before the device hears of it.
+    let Some(facts) = st.db.access_facts(me.account.as_ref().map(|a| a.user_id), &target)? else {
+        let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::NotFound });
+        return Ok(());
+    };
+    let strategy = st.db.effective_strategy(&target)?;
+    let decision =
+        access::decide(facts.who.as_ref(), &facts.dev, strategy.require_login == Some(true), strategy.allow_incoming != Some(false), &facts.grants);
+    let (role, granted, why) = match decision {
+        Decision::Deny(why) => {
+            deny(&why);
+            return Ok(());
+        }
+        Decision::Allow { perms, granted, why } => (perms, granted, why),
+    };
+    if let Some(why) = access::kind_refused(kind, role) {
+        deny(why);
+        return Ok(());
+    }
+    asker.why = why;
+    // The device applies its strategy's permissions too; sending them
+    // intersected keeps an old device honest.
+    let perms = role.intersect(strategy.perms.unwrap_or(Permissions::ALL));
+    let preauthorized = granted && facts.dev.managed() && me.account.is_some() && strategy.preauthorized == Some(true);
     let online = st.hub.online.lock().unwrap();
     let Some(host) = online.get(&target) else {
         drop(online);
-        let result = match st.db.device(&target)? {
-            Some(d) if d.disabled => {
-                deny("that device is disabled");
-                return Ok(());
-            }
-            Some(_) => {
-                conn_audit(st, "offline", &target, &asker, "", "");
-                ConnectResult::Offline
-            }
-            None => ConnectResult::NotFound,
-        };
-        let _ = tx.send(FromServer::ConnectResult { req, result });
+        conn_audit(st, "offline", &target, &asker, "", "");
+        let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::Offline });
         return Ok(());
     };
     let session = tether_proto::crypto::random_token();
@@ -589,8 +693,8 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         relay: host_relay,
         controller: asker.controller.clone(),
         kind,
-        perms: Permissions::ALL,
-        preauthorized: false,
+        perms,
+        preauthorized,
         controller_pubkey: me.pubkey.clone(),
     });
     drop(online);

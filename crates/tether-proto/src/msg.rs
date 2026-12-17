@@ -66,6 +66,51 @@ impl Permissions {
             recording: self.recording && o.recording,
         }
     }
+    /// Everything either side allows.
+    pub fn union(self, o: Permissions) -> Permissions {
+        Permissions {
+            view: self.view || o.view,
+            input: self.input || o.input,
+            clipboard: self.clipboard || o.clipboard,
+            file_transfer: self.file_transfer || o.file_transfer,
+            tunnel: self.tunnel || o.tunnel,
+            chat: self.chat || o.chat,
+            audio: self.audio || o.audio,
+            actions: self.actions || o.actions,
+            recording: self.recording || o.recording,
+        }
+    }
+    /// The permissions as (field name, label, value), in display order.
+    pub fn fields(self) -> [(&'static str, &'static str, bool); 9] {
+        [
+            ("view", "See the screen", self.view),
+            ("input", "Mouse and keyboard", self.input),
+            ("clipboard", "Clipboard", self.clipboard),
+            ("file_transfer", "File transfer", self.file_transfer),
+            ("tunnel", "TCP tunnels", self.tunnel),
+            ("chat", "Chat", self.chat),
+            ("audio", "Audio", self.audio),
+            ("actions", "Ctrl+Alt+Del, lock, restart", self.actions),
+            ("recording", "Recording", self.recording),
+        ]
+    }
+    /// Set one permission by its field name (see `fields`); false if unknown.
+    pub fn set(&mut self, name: &str, on: bool) -> bool {
+        let f = match name {
+            "view" => &mut self.view,
+            "input" => &mut self.input,
+            "clipboard" => &mut self.clipboard,
+            "file_transfer" => &mut self.file_transfer,
+            "tunnel" => &mut self.tunnel,
+            "chat" => &mut self.chat,
+            "audio" => &mut self.audio,
+            "actions" => &mut self.actions,
+            "recording" => &mut self.recording,
+            _ => return false,
+        };
+        *f = on;
+        true
+    }
     /// Restrict to what a session kind needs.
     pub fn for_kind(self, kind: SessionKind) -> Permissions {
         match kind {

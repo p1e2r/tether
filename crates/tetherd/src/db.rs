@@ -10,7 +10,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Mutex};
 
-pub struct Db(Mutex<Connection>);
+pub struct Db(pub(crate) Mutex<Connection>);
 
 #[derive(Debug, Clone)]
 pub struct Registered {
@@ -44,6 +44,10 @@ pub struct Device {
     pub owner: Option<i64>,
     pub owner_name: Option<String>,
     pub disabled: bool,
+    /// Device group (`None`: the default group).
+    pub group: Option<i64>,
+    /// Strategy assigned to this device itself.
+    pub strategy: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -87,6 +91,8 @@ pub struct User {
     pub totp_last_step: i64,
     pub created: i64,
     pub last_login: i64,
+    /// User group (`None`: the default group).
+    pub group: Option<i64>,
 }
 
 impl User {
@@ -204,7 +210,7 @@ pub struct AuditFilter {
     pub offset: usize,
 }
 
-fn cut(s: &str, n: usize) -> String {
+pub(crate) fn cut(s: &str, n: usize) -> String {
     if s.len() <= n {
         return s.to_string();
     }
@@ -215,9 +221,9 @@ fn cut(s: &str, n: usize) -> String {
     s[..end].to_string()
 }
 
-const DEVICE_COLS: &str = "d.id, d.hostname, d.os, d.username, d.version, d.last_ip, d.created, d.last_seen, d.alias, d.note, d.owner, u.name, d.disabled";
+pub(crate) const DEVICE_COLS: &str = "d.id, d.hostname, d.os, d.username, d.version, d.last_ip, d.created, d.last_seen, d.alias, d.note, d.owner, u.name, d.disabled, d.group_id, d.strategy";
 
-fn device_row(r: &Row) -> rusqlite::Result<Device> {
+pub(crate) fn device_row(r: &Row) -> rusqlite::Result<Device> {
     Ok(Device {
         id: r.get(0)?,
         hostname: r.get(1)?,
@@ -232,12 +238,14 @@ fn device_row(r: &Row) -> rusqlite::Result<Device> {
         owner: r.get(10)?,
         owner_name: r.get(11)?,
         disabled: r.get::<_, i64>(12)? != 0,
+        group: r.get(13)?,
+        strategy: r.get(14)?,
     })
 }
 
-const USER_COLS: &str = "id, name, role, disabled, must_change, pw_hash, totp_secret, totp_last_step, created, last_login";
+pub(crate) const USER_COLS: &str = "id, name, role, disabled, must_change, pw_hash, totp_secret, totp_last_step, created, last_login, group_id";
 
-fn user_row(r: &Row) -> rusqlite::Result<User> {
+pub(crate) fn user_row(r: &Row) -> rusqlite::Result<User> {
     Ok(User {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -249,6 +257,7 @@ fn user_row(r: &Row) -> rusqlite::Result<User> {
         totp_last_step: r.get(7)?,
         created: r.get(8)?,
         last_login: r.get(9)?,
+        group: r.get(10)?,
     })
 }
 
@@ -288,7 +297,7 @@ fn audit_row(r: &Row) -> rusqlite::Result<AuditRow> {
 }
 
 /// Add `col` to `table` unless it's there already.
-fn add_column(c: &Connection, table: &str, col: &str, def: &str) -> Result<()> {
+pub(crate) fn add_column(c: &Connection, table: &str, col: &str, def: &str) -> Result<()> {
     let mut stmt = c.prepare(&format!("PRAGMA table_info({table})"))?;
     let have = stmt.query_map([], |r| r.get::<_, String>(1))?.filter_map(|r| r.ok()).any(|n| n == col);
     if !have {
@@ -390,6 +399,8 @@ impl Db {
         add_column(c, "devices", "note", "TEXT NOT NULL DEFAULT ''")?;
         add_column(c, "devices", "owner", "INTEGER")?;
         add_column(c, "devices", "disabled", "INTEGER NOT NULL DEFAULT 0")?;
+        // Round 4: groups, roles, access rules, strategies, address books.
+        crate::store::migrate(c)?;
         Ok(())
     }
 
@@ -593,6 +604,7 @@ impl Db {
         tx.execute("DELETE FROM web_sessions WHERE user_id=?1", [id])?;
         tx.execute("DELETE FROM recovery_codes WHERE user_id=?1", [id])?;
         tx.execute("UPDATE devices SET owner=NULL WHERE owner=?1", [id])?;
+        crate::store::forget_user(&tx, id)?;
         tx.execute("DELETE FROM users WHERE id=?1", [id])?;
         tx.commit()?;
         Ok(())
