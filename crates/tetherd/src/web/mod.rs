@@ -14,6 +14,7 @@ mod pages;
 mod relays;
 mod settings;
 mod sso;
+mod webclient;
 pub mod view;
 pub use custom::attachment;
 
@@ -74,6 +75,11 @@ pub fn routes() -> Router<Shared> {
         .route("/settings/clients/{id}", get(custom::edit).post(custom::save))
         .route("/settings/clients/{id}/delete", post(custom::delete))
         .route("/settings/clients/{id}/download/{os}", get(custom::download))
+        .route("/settings/web", get(webclient::settings).post(webclient::settings_save))
+        .route("/web", get(webclient::redirect))
+        .route("/web/", get(webclient::index))
+        .route("/web/app.js", get(webclient::app_js))
+        .route("/web/assets/{file}", get(webclient::asset))
         .route("/logout", post(pages::logout))
         .route("/devices", get(pages::devices))
         .route("/devices/bulk", post(control::devices_bulk))

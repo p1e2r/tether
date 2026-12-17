@@ -141,6 +141,11 @@ pub enum ToServer {
     /// enrollment token, so the server files it under that client (device
     /// group, strategy, relay). Registered devices only; sent after `Registered`.
     Enroll { token: String },
+    /// Controller-only connection from the web client in a browser: `ticket`
+    /// comes with the `/web/` page (bound to the console session, or
+    /// anonymous where the admin allows it); `pubkey` is the browser's
+    /// session key, which the host checks in the Noise handshake.
+    WebHello { ticket: String, pubkey: Vec<u8> },
 }
 
 /// A single sign-on button.

@@ -252,6 +252,8 @@ struct Me {
     pubkey: Option<Vec<u8>>,
     name: String,
     account: Option<Account>,
+    /// A browser at `/web/` (`WebHello`): it may only connect out.
+    web: bool,
 }
 
 enum Flow {
@@ -275,7 +277,7 @@ async fn handle(st: Shared, sock: WebSocket, ip: String, base: String) -> anyhow
         let _ = sink.close().await;
     });
 
-    let mut me = Me { id: None, pubkey: None, name: String::new(), account: None };
+    let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false };
     let result = async {
         loop {
             let msg = tokio::select! {
@@ -381,6 +383,10 @@ fn on_message(
     base: &str,
     m: ToServer,
 ) -> anyhow::Result<Flow> {
+    if me.web && !matches!(m, ToServer::Ping(_) | ToServer::Connect { .. }) {
+        let _ = tx.send(FromServer::Error("not for a web browser's connection".into()));
+        return Ok(Flow::Close);
+    }
     match m {
         ToServer::Register { uuid, secret, pubkey, hostname, os, username, version, direct_addrs, account_token } => {
             if uuid.is_empty() || uuid.len() > 64 || secret.len() < 16 || pubkey.len() != 32 {
@@ -434,8 +440,32 @@ fn on_message(
             me.account = account_token.as_deref().and_then(|t| bind_account(st, None, t));
             let _ = tx.send(FromServer::HelloOk { account: me.account.as_ref().map(|a| a.name.clone()) });
         }
+        ToServer::WebHello { ticket, pubkey } => {
+            // Only as a connection's first and only hello.
+            if me.id.is_some() || !me.name.is_empty() || pubkey.len() != 32 || ticket.len() > 128 {
+                let _ = tx.send(FromServer::Error("invalid web hello".into()));
+                return Ok(Flow::Close);
+            }
+            match crate::webclient::redeem(st, &ticket) {
+                Ok(account) => {
+                    me.web = true;
+                    me.name = "Web browser".into();
+                    me.pubkey = Some(pubkey);
+                    me.account = account;
+                    let _ = tx.send(FromServer::HelloOk { account: me.account.as_ref().map(|a| a.name.clone()) });
+                }
+                Err(e) => {
+                    let _ = tx.send(FromServer::Error(e));
+                    return Ok(Flow::Close);
+                }
+            }
+        }
         ToServer::Ping(n) => {
             let _ = tx.send(FromServer::Pong(n));
+        }
+        ToServer::Connect { req, target, kind } if me.web && !st.throttle.allow(&format!("web-connect:{ip}"), 30, 600, crate::now()) => {
+            let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::Denied("Too many attempts from this address; wait a few minutes".into()) });
+            let _ = (target, kind);
         }
         ToServer::Connect { req, target, kind } => connect(st, tx, me, ip, base, req, target, kind)?,
         ToServer::Accepted { session } => {

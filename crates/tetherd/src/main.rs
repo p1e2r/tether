@@ -25,6 +25,7 @@ mod custom;
 mod rendezvous;
 mod store;
 mod web;
+mod webclient;
 
 use axum::{
     extract::Request,
@@ -61,6 +62,8 @@ pub struct AppState {
     pub idp: idp::Runtime,
     /// Signs custom clients' provisioning files (`<data>/provision_key`).
     pub provision_key: ed25519_dalek::SigningKey,
+    /// Tickets for the browser client at `/web/`.
+    pub web: webclient::Tickets,
 }
 
 impl AppState {
@@ -73,6 +76,24 @@ impl AppState {
 }
 
 pub type Shared = Arc<AppState>;
+
+/// A server state for unit tests: an in-memory database, a scratch data folder.
+#[cfg(test)]
+pub fn test_state() -> Shared {
+    let data_dir = std::env::temp_dir().join(format!("tetherd-test-{}", tether_proto::crypto::random_token()));
+    Arc::new(AppState {
+        cfg: Config { bind: SocketAddr::from(([127, 0, 0, 1], 0)), data_dir, public_url: None, relay_secret: "test".into() },
+        db: db::Db::open(std::path::Path::new(":memory:")).unwrap(),
+        hub: rendezvous::Hub::default(),
+        relay: Arc::new(relay::Relay::default()),
+        relays: relays::Registry::default(),
+        limiter: auth::Limiter::default(),
+        throttle: auth::Throttle::default(),
+        idp: idp::Runtime::default(),
+        provision_key: ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+        web: webclient::Tickets::default(),
+    })
+}
 
 fn load_config() -> anyhow::Result<Config> {
     let data_dir = PathBuf::from(std::env::var("TETHER_DATA").unwrap_or_else(|_| "./data".into()));
@@ -205,6 +226,7 @@ async fn main() -> anyhow::Result<()> {
         throttle: auth::Throttle::default(),
         idp: idp::Runtime::default(),
         provision_key,
+        web: webclient::Tickets::default(),
     });
     first_admin(&st)?;
     let app = Router::new()

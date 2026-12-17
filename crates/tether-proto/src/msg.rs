@@ -147,7 +147,7 @@ pub struct DisplayInfo {
     pub primary: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tile {
     pub x: u16,
     pub y: u16,

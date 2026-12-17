@@ -362,8 +362,8 @@ Gaps:
 
 ## Round 6, host features
 
-Built (first half of round 6; distributed relays, the custom client generator
-and the web client come next):
+Built (first half of round 6; the second half is under "Round 6, scale and
+distribution" below):
 
 - [x] Headless host and system service: `tether service install|uninstall|
       start|stop|status` and Settings › General › "Run as a service". Linux
@@ -439,10 +439,82 @@ Not done or not tested, by system:
 - Sound is one way (host to controller); no microphone from the controller.
 - Multiple monitors and the quality settings were not re-tested this round.
 
-## Later rounds (not started)
+## Round 6, scale and distribution
 
-- Round 6, second half: distributed relays, custom client generator, web
-  client.
+Built (second half of round 6):
+
+- [x] Distributed relay servers: `tetherd relay` (or `TETHER_MODE=relay`)
+      runs only the relay and reports to the main server every 10 s with a
+      heartbeat signed by its key (HMAC-SHA256). Settings › Relays and
+      `/api/relays` add, edit, disable and delete nodes, show health and load,
+      and make new keys. The main server picks a relay per session (networks
+      first, then a custom client's preferred relay, then the least loaded),
+      falls back to itself when no node is online, and signs relay tokens per
+      node, so a node only admits sessions the main server sent it. The
+      sessions page and the audit log show the relay.
+- [x] Custom client generator: Settings › Custom clients and
+      `/api/custom-clients`. Name, server, accent color, logo, permanent
+      password, strategy, device group, preferred relay, settings open,
+      locked or hidden. The configuration is signed with the server's Ed25519
+      key; the app pins the key on first use, refuses another key, takes the
+      branding (window title, Material 3 colors from the accent, logo) and
+      enrolls into the group and strategy (`Enroll`). Packages per system are
+      made from the release files in `TETHER_CLIENT_DIR`.
+- [x] Web client at `/web/`: `crates/tether-web`, the protocol compiled to
+      WebAssembly (wasm-bindgen, web-sys), with a few lines of JavaScript to
+      start it. ID and password, screen (JPEG tiles on a canvas), mouse,
+      wheel, keyboard, pasting text (Ctrl+V or the "Type it" box), view only,
+      Ctrl+Alt+Del, full screen and disconnect. End-to-end encrypted (Noise,
+      like the app); the host's key is pinned in the browser's local storage
+      on first use. The page hands the browser a ticket tied to the console
+      session (`WebHello`), so access rules apply as that user; anonymous use
+      is off unless Settings › Web client allows it. The audit log names the
+      controller "Web browser". The Docker image, CI and the release's server
+      download build it (`packaging/web/build.sh`).
+
+How it was tested (Linux cloud machine, Xvfb, debug builds, local servers):
+
+- Relays: a main server and two relay nodes. Sessions went through relay A;
+  after SIGTERM on A the next session went through B; after kill -9 on B and
+  30 s the main server relayed itself. A node with a wrong key got 401 on
+  its heartbeat.
+- Custom clients: API tests (create with a logo, bad color, a GIF, duplicate
+  name, provisioning file signature, the four packages' layout, missing
+  release file, unknown system, no token, audit records) and console tests
+  (multipart form with logo, CSRF refused, edit, remove logo, download).
+  The branded app ran from an unpacked Linux package: it enrolled, showed
+  "Acme Remote" with the accent and logo, the managed and locked settings,
+  and the key's fingerprint under About.
+- Web client: WebKitGTK (the engine behind Safari) opened `/web/` signed in
+  and, with anonymous use on, signed out, and connected to the headless host
+  through relay A. A click and typed keys ran a shell command in an xterm
+  on the host; the "Type it" box typed a second one; a paste put its text on
+  the host's clipboard (checked with xclip); view only hid the controls and
+  Ctrl+Alt+Del; disconnect went back to the form. The audit log showed
+  "Web browser" with the user (or none when signed out). Unit tests cover
+  the session state machine (password retry, pinned and changed keys,
+  refusals) and the key map; the server's tests cover tickets (a disabled
+  user, an ended or half-finished console session, the setting off).
+
+Not done or not tested:
+
+- The web client: one monitor (the first), no file transfer, chat, tunnels,
+  sound or recording; nothing comes back from the host's clipboard. Tested in WebKitGTK only, not in Chrome, Firefox or Safari, and
+  never over HTTPS (it needs `wss://` behind HTTPS like the app). Input was
+  tested with events from a script, not a person; IME, dead keys and other
+  keyboard layouts weren't tried. A host's changed key can be accepted with
+  "Forget the old key" (like the app's prompt).
+- The Docker image build wasn't run here (no Docker daemon); its web stage
+  was run by hand (the same `sed` and `packaging/web/build.sh`). CI's wasm
+  job and the release's web step haven't run yet.
+- Relays: a node killed without warning can still be picked for up to 30 s,
+  and its sessions drop (the apps reconnect, through another relay). No
+  relay-to-relay traffic or geo lookup: networks are IP prefixes you type.
+  Bandwidth limits per node aren't there.
+- Custom clients: the macOS app isn't re-signed after the rename, so
+  Gatekeeper asks once; the Windows package carries an Inno Setup script the
+  admin compiles (the server doesn't build an installer); packages need the
+  release files in the clients folder. Only Linux was run.
 
 ## Known gaps
 
