@@ -1,0 +1,41 @@
+name: Bug report
+description: Something doesn't work as it should.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: For example "Ubuntu 24.04, X11" or "Windows 11" or "macOS 15".
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part
+      options:
+        - Desktop app
+        - Server (tetherd)
+        - Web console
+        - Web client
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release, or the commit if you built it yourself.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: "Server: docker compose logs tetherd. App: run it from a terminal with RUST_LOG=debug."
+      render: text
