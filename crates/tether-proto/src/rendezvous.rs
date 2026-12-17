@@ -94,8 +94,25 @@ pub enum ToServer {
     Audit(AuditEvent),
     /// The "change ID" feature (needs an account or admin strategy permitting it).
     ChangeId { new_id: String },
-    /// Update account token after login/logout on the device.
+    /// Update account token after login/logout on the device. `None` logs
+    /// out: the server unbinds the device and revokes the token it used.
     SetAccount { account_token: Option<String> },
+    /// Log in to an account on this server from the app. On success the
+    /// server answers `LoginResult::Ok` with a new device-login token and
+    /// binds this device to the account (registered devices only).
+    Login { req: u32, username: String, password: String, code: Option<String> },
+}
+
+/// Answer to `ToServer::Login`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum LoginResult {
+    /// Logged in. `token` is the device-login token to send as
+    /// `account_token` from now on.
+    Ok { token: String, account: String },
+    /// The password was right but the account has two-step verification:
+    /// send the same login again with `code` (an authenticator or recovery code).
+    NeedCode,
+    Failed(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,4 +175,11 @@ pub enum FromServer {
     Kill { session: String },
     IdChanged { id: String },
     Error(String),
+    /// Answer to `ToServer::Login`.
+    LoginResult { req: u32, result: LoginResult },
+    /// The account this device is bound to changed (log in or out, the token
+    /// was revoked, or an admin changed the owner from the console).
+    Account { account: Option<String> },
+    /// `ToServer::ChangeId` was refused.
+    ChangeIdFailed(String),
 }
