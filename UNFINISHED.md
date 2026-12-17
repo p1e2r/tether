@@ -95,14 +95,110 @@ Gaps:
   them.
 - A disabled device is refused when it registers, but it can still reach other
   computers over the LAN direct connection, which doesn't use the server.
-- Users, groups and per-device access rules (who may connect to what) come in
-  round 4; today any logged-in user can still connect to any device whose
-  password they have, as before.
+- (Done in round 4: groups and access rules now decide who may connect to
+  what.)
+
+## Round 4, control
+
+Built:
+
+- [x] User groups and device groups: create, rename, note, delete (console,
+      API). Every user is in one user group and every device in one device
+      group; new ones start in the built-in "Default" groups, which can't be
+      deleted. Move people and devices on their pages or ticked in bulk on
+      the Users and Devices lists.
+- [x] Access control, decided by the server when a controller asks to
+      connect (`ToServer::Connect`), before the device hears of it: admins
+      reach everything; owners their own devices; a user group can let its
+      members reach each other's devices (switch on the group's page, with a
+      control role); access rules let a user group reach a device group or
+      the devices of another user group's members. Someone not logged in is
+      let through to the device's own password unless the strategy needs a
+      login. Logged-in users without a grant are refused on managed devices
+      (with an owner or in a device group other than Default); unmanaged
+      devices behave as before, password only. Every refusal goes to the
+      audit log with its reason, and accepted ones say why they were allowed.
+- [x] Control roles: named permission sets (Full control, View only, Support
+      without files built in; more can be made). The server sends the role's
+      permissions, narrowed by the strategy, in `Incoming`; the host
+      intersects them with its own managed settings and enforces them: input
+      is dropped, file requests answer "file transfer isn't allowed in this
+      session", tunnel and file sessions are refused up front.
+- [x] Preauthorized sessions: a strategy can let a logged-in controller that
+      passed access control in without the device's password. Off unless a
+      strategy turns it on. The host trusts it only from the server's own
+      message (never on a LAN direct connection), still shows the session,
+      and with "ask every time" someone at the device must click Accept.
+- [x] Strategies: named sets of settings (incoming on/off, accept mode,
+      permanent password, one-time password length or off, logged-in
+      controllers only, direct LAN on/off, ask every time, lock settings,
+      highest quality and frame rate, permissions, preauthorized, record).
+      Assigned to a device, a device group, a user group (for its members'
+      devices) or as the server default; device > device group > user group
+      > default, field by field. Pushed to online devices at once
+      (`StrategyUpdate`) and sent at registration. The permanent password is
+      turned into a verifier on the device and never shown or sent back.
+- [x] The app applies them: managed values in Settings with a "Managed by
+      your organization" card, locked controls greyed out, the CLI refuses
+      `set-password` and `direct-access` when they're managed.
+- [x] Shared address books: every user has "My address book"; more books can
+      be made and shared with users or user groups, read-only or read-write.
+      Entries: ID, name, tags, note (no passwords). Console page and API.
+      The app shows them when logged in (a picker above the address book:
+      "On this computer", "My address book", shared books), changes them on
+      the server when writable, and reloads when the server says a book
+      changed. The first time an account is used on a computer, that
+      computer's own address book is copied into "My address book" (once),
+      and the app says so. `tether books` lists, shows and edits them.
+- [x] Group, role, rule, strategy and book changes are console actions in the
+      audit log.
+- [x] No limit on concurrent sessions (six at once to one host tested; the
+      code has no cap).
+
+Tested (Linux, X11 under Xvfb, local server, release builds): a scripted
+console and API run (groups, bulk moves, roles, rules, strategies, books,
+sharing, non-admins refused on groups, roles, rules, strategies and other
+people's books); CLI sessions: refused without a grant, owner, not logged in,
+View only role (`--move`/`--type` ignored by the host, `--ls` and `--get`
+refused, `--forward` refused), same-group with "Support without files",
+strategy precedence, managed permanent password and 8-character one-time
+password pushed to a running host, "logged-in only" refused by the server and
+by the host on a LAN direct connection, host-side permissions on a direct
+connection, direct LAN closed by a strategy, incoming off, preauthorized
+without a password, "ask every time" on a host with no window, six sessions
+at once, address book copy at first login and sync between two logged-in
+computers (pushed to a running one), editing a shared book from the app
+window, read-only book in the app.
+
+Not tested yet:
+
+- The quality and frame-rate cap: the host clamps them, but nothing measured
+  the frames.
+- Preauthorized and "ask every time" with the app window open (only a
+  headless host, which refuses, was tried).
+- Strategies on macOS and Windows.
+
+Gaps:
+
+- Recording: a strategy can ask for it and the app shows it, but recording
+  itself comes in round 6.
+- Changing a strategy doesn't end sessions already running; it applies to
+  the next one.
+- A user group's strategy applies to the devices its members own; a device
+  with no owner only gets its device group's or its own.
+- Several access rules for the same pair add their permissions together;
+  there is no "deny" rule.
+- The address book picker isn't remembered between runs (it starts on "My
+  address book" when logged in). Notes on entries show in the console and
+  `tether books`, not in the app window yet.
+- The Strategy struct gained a field (`preauthorized`), which changes the
+  wire format: apps and servers from before this round don't understand
+  strategies from this one. No release had strategies yet.
+- Setting a strategy over the API replaces all of its settings (leave
+  `permanent_password` out to keep the password).
 
 ## Later rounds (not started)
 
-- Round 4, control: user and device groups, access control, cross-group
-  access, control roles, strategies, shared address books.
 - Round 5, identity: OIDC, GitHub sign-in, LDAP, email verification.
 - Round 6, scale and distribution: distributed relays, custom client
   generator, web client, session recording, audio, privacy mode, system
@@ -124,8 +220,6 @@ Gaps:
 - The logo is a placeholder (the word "tether") until there's a real one.
 - Peer cards: no online/offline dot yet, and the OS icon only shows after a
   first connection.
-- The address book lives on one computer for now. Syncing it between your
-  computers and sharing it with a team comes in round 4.
 - Port forwarding: the list of forwards isn't saved, so you add them again
   each session. TCP only, no UDP.
 - Anyone the host lets open a tunnel can reach any address and port the host

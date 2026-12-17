@@ -87,6 +87,35 @@ Nobody can become admin just by opening the console first.
   authenticator app; 10 one-time recovery codes), API tokens, and the apps
   logged in to your account.
 
+- **Groups** (admins): user groups and device groups. Every user is in one
+  user group and every device in one device group ("Default" to start).
+  Move people and devices on their own pages, or tick several on the Users
+  or Devices list and move them at once. A user group can let its members
+  reach each other's devices.
+- **Access** (admins): access rules ("members of Support may reach devices
+  in Servers as View only") and control roles, the sets of permissions a
+  session gets (Full control, View only, Support without files, or your
+  own).
+- **Strategies** (admins): named sets of app settings for devices: incoming
+  sessions on or off, how sessions are accepted, a permanent password, the
+  one-time password's length, logged-in controllers only, direct LAN, ask
+  every time, lock the app's settings, highest quality and frame rate,
+  what controllers may do, and letting access rules skip the password. Give
+  one to a device, a device group, a user group (for its members' devices)
+  or make it the server's default; the most specific wins, field by field.
+  Online devices get a change at once.
+- **Address books**: your own "My address book" and any books shared with
+  you. Make a book and share it with users or user groups, read-only or
+  read-write. The app shows them under Address book once it's logged in.
+
+Who may connect: the server decides before the device hears of it. Admins
+reach every device, owners their own, members of a user group each other's
+(if the group allows it), and access rules the rest. Logged-in users without
+any of these are refused on managed devices (devices with an owner or in a
+device group other than Default). Someone not logged in still gets to the
+device's password, unless its strategy needs a login. The device then allows
+only what both the control role and its own strategy allow.
+
 A user (not admin) sees only the devices they own and their audit records.
 Repeated wrong passwords lock the username for 15 minutes (5 tries) and the
 IP address too (20 tries); each lockout is logged as an alarm.
@@ -119,6 +148,20 @@ devices and records).
 | `GET /api/sessions` | sessions running now |
 | `POST /api/sessions/{session}/kill` | disconnect one |
 | `GET /api/audit` | audit records, newest first; query `category` (`conn`, `file`, `tunnel`, `alarm`, `console`), `q`, `device`, `since`, `until` (Unix seconds), `limit`, `offset` |
+| `GET /api/devices/{id}/strategy` | the settings the device gets (all its strategies merged; the password only as `permanent_password_set`) |
+| `POST /api/users/{id}` | `{"group": id}` moves a user to a user group (admins) |
+| `GET/POST /api/user-groups`, `GET/POST/DELETE /api/user-groups/{id}` | user groups; `name`, `note`, `same_group` (members reach each other's devices), `member_role`, `strategy` (admins) |
+| `POST /api/user-groups/{id}/members` | `{"users": [id or name, ...]}` moves them in |
+| `GET/POST /api/device-groups`, `GET/POST/DELETE /api/device-groups/{id}` | device groups; `name`, `note`, `strategy` (admins) |
+| `POST /api/device-groups/{id}/members` | `{"devices": ["123456789", ...]}` |
+| `POST /api/devices/{id}` | also takes `group` and `strategy` (`null` for none; admins) |
+| `GET/POST /api/roles`, `GET/POST/DELETE /api/roles/{id}` | control roles; `name`, `perms` (`{"view": true, "input": false, ...}`: view, input, clipboard, file_transfer, tunnel, chat, audio, actions, recording) |
+| `GET/POST /api/rules`, `DELETE /api/rules/{id}` | access rules; `user_group`, then `device_group` or `target_user_group`, and `role` |
+| `GET/POST /api/strategies`, `GET/POST/DELETE /api/strategies/{id}` | strategies; `name`, `settings` (`allow_incoming`, `accept_mode` password/approve/both, `perms`, `permanent_password`, `otp_length` 0 or 4-16, `require_login`, `allow_direct`, `always_notify`, `lock_settings`, `max_quality`, `max_fps`, `preauthorized`, `record_incoming`). Posting settings replaces them all; leave `permanent_password` out to keep it, `null` to clear it. It is never returned. |
+| `GET/POST /api/strategies/default` | `{"strategy": id or null}`, the server's default |
+| `GET/POST /api/books`, `GET/POST/DELETE /api/books/{id}` | address books you can see; `{"name"}` makes or renames one |
+| `GET/POST /api/books/{id}/entries`, `DELETE /api/books/{id}/entries/{peer}` | entries: `id`, `alias`, `tags`, `note` (needs write access) |
+| `GET/POST /api/books/{id}/shares`, `DELETE /api/books/{id}/shares/{share}` | `{"user": name}` or `{"group": id}`, and `"write": true/false` (owner or admin) |
 | `POST /api/login` | `{"username", "password", "code"}` gives a device-login token (`tthd_`), the kind the app keeps after `tether login`; answers 401 with `"need_code": true` when the two-step code is missing |
 
 Errors come back as `{"error": "..."}` with a 4xx status.
@@ -173,7 +216,15 @@ tether login <user> [--code 123456]   log in to an account (password from TETHER
 tether logout                  log out (the server revokes this computer's login)
 tether whoami                  server, this computer's ID and the account
 tether change-id <new id>      pick a new ID
+tether books [<book> [add <id> [--name n] [--tag t] | remove <id>]]   the server's address books
 ```
+
+When the server's admin manages this computer with a strategy, Settings shows
+a "Managed by your organization" card with what is set, and those controls
+(or, with locked settings, all of them) can't be changed here. Once logged
+in, the address book has a picker: this computer's own book, "My address
+book" on the server and any books shared with you. The first login copies
+this computer's address book into "My address book" once.
 
 Run `login`, `logout` and `change-id` while the app isn't open, or use
 Settings in the app: the command connects as this computer for a moment.
