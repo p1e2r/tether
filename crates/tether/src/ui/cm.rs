@@ -158,10 +158,10 @@ impl CmWindow {
                     .flex_1()
                     .min_w_0()
                     .h(px(40.))
-                    .px(px(10.))
+                    .px(px(6.))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(4.))
                     .rounded(px(shape::SMALL))
                     // Material filter chip look: secondary container when on,
                     // an outline when off.
@@ -169,14 +169,14 @@ impl CmWindow {
                     .when(!on, |d| d.border_1().border_color(c(t.hint)))
                     .hover(move |s| s.bg(if on { c(t.tonal).blend(t.hover) } else { t.hover }))
                     .cursor_pointer()
-                    .child(icon(if on { "check" } else { ic }, 18., if on { t.on_tonal } else { t.muted }))
+                    .child(icon(if on { "check" } else { ic }, 14., if on { t.on_tonal } else { t.muted }))
                     .child(
                         div()
                             .min_w_0()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .text_size(px(font::LABEL_LARGE))
-                            .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
+                            .text_size(px(font::LABEL_MEDIUM))
                             .text_color(c(if on { t.on_tonal } else { t.muted }))
                             .child(label),
                     )
