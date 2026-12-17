@@ -42,6 +42,8 @@ CloseApplications=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+; A Windows service needs an installation for all users (administrator).
+Name: "service"; Description: "Run as a service: share this computer whenever it is on, without the window (unattended access)"; GroupDescription: "Unattended access:"; Flags: unchecked; Check: IsAdminInstallMode
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "tether.exe"; Flags: ignoreversion
@@ -52,8 +54,24 @@ Name: "{autoprograms}\Tether"; Filename: "{app}\tether.exe"
 Name: "{autodesktop}\Tether"; Filename: "{app}\tether.exe"; Tasks: desktopicon
 
 [Run]
+Filename: "{app}\tether.exe"; Parameters: "service install"; StatusMsg: "Installing the Tether service..."; Flags: runhidden waituntilterminated; Tasks: service
+; An upgrade stopped the service (see PrepareToInstall); start it again if it is there.
+Filename: "{sys}\sc.exe"; Parameters: "start Tether"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode and not WizardIsTaskSelected('service')
 Filename: "{app}\tether.exe"; Description: "{cm:LaunchProgram,Tether}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+; Stop and remove the Windows service, if it was installed.
+Filename: "{app}\tether.exe"; Parameters: "service uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
 ; Stop a running copy (the app, or "tether host") so its file can be removed.
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM tether.exe"; Flags: runhidden; RunOnceId: "StopTether"
+
+[Code]
+// An upgrade replaces tether.exe, which the service may be running: stop it first.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  if IsAdminInstallMode then
+    Exec(ExpandConstant('{sys}\sc.exe'), 'stop Tether', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+end;

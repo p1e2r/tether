@@ -33,6 +33,10 @@ pub struct Config {
     pub last_id: Option<String>,
     #[serde(default)]
     pub provision: ProvisionConfig,
+    /// The key that signed the provisioning file (hex), pinned the first time:
+    /// a file signed by another key is ignored.
+    #[serde(default)]
+    pub provision_key: Option<String>,
     /// How incoming sessions get in.
     #[serde(default)]
     pub accept: Accept,
@@ -176,26 +180,106 @@ fn path() -> PathBuf {
     dir().join("config.json")
 }
 
-/// Provisioning from the custom client generator: built-in, file, or exe name.
-fn provision() -> ProvisionConfig {
-    if let Some(code) = option_env!("TETHER_BUILTIN_CONFIG") {
-        if let Some(c) = ProvisionConfig::from_code(code) {
-            return c;
+/// Provisioning found at start.
+#[derive(Default)]
+struct Found {
+    cfg: ProvisionConfig,
+    /// The key that signed it; `None` for a built-in config (trusted) and for
+    /// unsigned sources (only their server address is used).
+    key: Option<[u8; 32]>,
+    /// Settings beyond the server address may be applied.
+    trusted: bool,
+    /// Where it came from, for the log.
+    from: String,
+}
+
+/// Where a provisioning file may be: next to the program, or in a macOS
+/// app's `Contents/Resources`.
+fn provision_files() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = exe.canonicalize().unwrap_or(exe);
+        if let Some(dir) = exe.parent() {
+            v.push(dir.join("tether.cfg"));
+            v.push(dir.join("../Resources/tether.cfg"));
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if let Ok(s) = std::fs::read_to_string(dir.join("tether.cfg")) {
-                if let Some(c) = ProvisionConfig::from_code(&s).or_else(|| serde_json::from_str(&s).ok()) {
-                    return c;
+    v
+}
+
+/// Provisioning from the custom client generator: built-in, a signed file, or
+/// the program's name (which can only name a server).
+fn provision() -> Found {
+    if let Some(code) = option_env!("TETHER_BUILTIN_CONFIG") {
+        if let Some(c) = ProvisionConfig::from_code(code) {
+            return Found { cfg: c, key: None, trusted: true, from: "built in".into() };
+        }
+    }
+    for p in provision_files() {
+        let Ok(s) = std::fs::read_to_string(&p) else { continue };
+        match tether_proto::config::SignedProvision::open(&s) {
+            Ok((cfg, key)) => return Found { cfg, key: Some(key), trusted: true, from: p.display().to_string() },
+            Err(e) => {
+                // An unsigned file may only point the app at a server.
+                let server = ProvisionConfig::from_code(&s).or_else(|| serde_json::from_str::<ProvisionConfig>(&s).ok()).and_then(|c| c.server);
+                match server {
+                    Some(server) => {
+                        return Found { cfg: ProvisionConfig { server: Some(server), ..Default::default() }, key: None, trusted: false, from: p.display().to_string() };
+                    }
+                    None => tracing::warn!("{}: {e}", p.display()),
                 }
             }
         }
+    }
+    if let Ok(exe) = std::env::current_exe() {
         if let Some(c) = ProvisionConfig::from_exe_name(&exe.to_string_lossy()) {
-            return c;
+            return Found { cfg: ProvisionConfig { server: c.server, ..Default::default() }, key: None, trusted: false, from: "the program's name".into() };
         }
     }
-    ProvisionConfig::default()
+    Found::default()
+}
+
+/// Apply provisioning to the config. A signed file is taken only when its key
+/// is the one pinned (or none is pinned yet: then it is pinned).
+fn apply_provision(cfg: &mut Config, found: Found) -> Result<(), String> {
+    if found.cfg == ProvisionConfig::default() {
+        return Ok(());
+    }
+    if let Some(key) = found.key {
+        let hex_key = hex::encode(key);
+        match &cfg.provision_key {
+            Some(k) if *k != hex_key => {
+                return Err(format!(
+                    "{}: signed by another server's key ({}, this app trusts {}); ignored",
+                    found.from,
+                    tether_proto::config::key_fingerprint(&key),
+                    hex::decode(k).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()).map(|b| tether_proto::config::key_fingerprint(&b)).unwrap_or_default()
+                ));
+            }
+            Some(_) => {}
+            None => cfg.provision_key = Some(hex_key),
+        }
+    }
+    if !found.trusted {
+        // Only the server address, and only until the app has a signed file.
+        if cfg.provision_key.is_none() {
+            if let Some(s) = found.cfg.server {
+                cfg.server = s;
+            }
+        }
+        return Ok(());
+    }
+    if found.cfg != cfg.provision {
+        if let Some(s) = &found.cfg.server {
+            cfg.server = s.clone();
+        }
+        if let Some(pw) = &found.cfg.permanent_password {
+            cfg.set_permanent(Some(pw));
+        }
+        tracing::info!("provisioning from {}", found.from);
+        cfg.provision = found.cfg;
+    }
+    Ok(())
 }
 
 impl Config {
@@ -219,6 +303,7 @@ impl Config {
                 quality: Quality::default(),
                 last_id: None,
                 provision: ProvisionConfig::default(),
+                provision_key: None,
                 accept: Accept::default(),
                 direct_access: false,
                 direct_port: tether_proto::DEFAULT_DIRECT_PORT,
@@ -230,14 +315,8 @@ impl Config {
                 book_merged: Vec::new(),
             },
         };
-        if prov != ProvisionConfig::default() && prov != cfg.provision {
-            if let Some(s) = &prov.server {
-                cfg.server = s.clone();
-            }
-            if let Some(pw) = &prov.permanent_password {
-                cfg.set_permanent(Some(pw));
-            }
-            cfg.provision = prov;
+        if let Err(e) = apply_provision(&mut cfg, prov) {
+            tracing::warn!("{e}");
         }
         if let Ok(s) = std::env::var("TETHER_SERVER") {
             cfg.server = s;
@@ -363,12 +442,17 @@ impl Config {
 
     /// Anything is set by the server.
     pub fn is_managed(&self) -> bool {
-        !self.managed.is_empty() || self.permanent_managed
+        !self.managed.is_empty() || self.permanent_managed || self.provision.lock_settings
     }
 
     /// Settings can't be changed here (the strategy locks them).
     pub fn locked(&self) -> bool {
-        self.managed.lock_settings == Some(true)
+        self.managed.lock_settings == Some(true) || self.provision.lock_settings || self.provision.hide_settings
+    }
+
+    /// A custom client without a Settings page.
+    pub fn settings_hidden(&self) -> bool {
+        self.provision.hide_settings
     }
 
     pub fn accept_mode(&self) -> Accept {
@@ -404,7 +488,16 @@ impl Config {
 
     /// What controllers may do at most on this computer.
     pub fn host_perms(&self) -> Permissions {
-        self.managed.perms.unwrap_or(Permissions::ALL)
+        let mut p = self.managed.perms.unwrap_or(Permissions::ALL);
+        if self.managed.allow_privacy == Some(false) {
+            p.privacy = false;
+        }
+        p
+    }
+
+    /// The strategy asks this computer to record its incoming sessions.
+    pub fn record_incoming(&self) -> bool {
+        self.managed.record_incoming == Some(true)
     }
 
     /// Length of the one-time password (0: none).
@@ -551,5 +644,50 @@ mod book_tests {
         c.set_permanent(Some("mine-mine"));
         assert!(c.apply_strategy(Strategy::default()));
         assert!(c.permanent.is_some() && !c.is_managed() && c.direct_on());
+    }
+}
+
+#[cfg(test)]
+mod provision_tests {
+    use super::*;
+    use tether_proto::config::SignedProvision;
+
+    fn cfg() -> Config {
+        serde_json::from_value(serde_json::json!({
+            "server": "ws://x", "uuid": "u", "secret": "s",
+            "keypair": crypto::KeyPair::generate(), "salt": [1, 2]
+        }))
+        .unwrap()
+    }
+
+    fn signed(c: &ProvisionConfig, seed: u8) -> Found {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let (cfg, key) = SignedProvision::open(&SignedProvision::sign(c, &key)).unwrap();
+        Found { cfg, key: Some(key), trusted: true, from: "test".into() }
+    }
+
+    #[test]
+    fn pins_the_first_key() {
+        let mut c = cfg();
+        let p = ProvisionConfig { server: Some("wss://a.example.com".into()), app_name: Some("Acme".into()), lock_settings: true, permanent_password: Some("Secret-123".into()), ..Default::default() };
+        apply_provision(&mut c, signed(&p, 1)).unwrap();
+        assert_eq!(c.server, "wss://a.example.com");
+        assert!(c.locked() && c.permanent.is_some() && c.provision_key.is_some());
+        // Another server's file is refused, whatever it says.
+        let evil = ProvisionConfig { server: Some("wss://evil.example.com".into()), ..Default::default() };
+        assert!(apply_provision(&mut c, signed(&evil, 2)).is_err());
+        assert_eq!(c.server, "wss://a.example.com");
+        // An unsigned one can't change anything once a key is pinned.
+        apply_provision(&mut c, Found { cfg: evil.clone(), key: None, trusted: false, from: "x".into() }).unwrap();
+        assert_eq!(c.server, "wss://a.example.com");
+        // The same server's newer file is taken.
+        let p2 = ProvisionConfig { app_name: Some("Acme 2".into()), ..p };
+        apply_provision(&mut c, signed(&p2, 1)).unwrap();
+        assert_eq!(c.provision.app_name.as_deref(), Some("Acme 2"));
+        // A fresh app with only an unsigned file: just the server.
+        let mut f = cfg();
+        apply_provision(&mut f, Found { cfg: ProvisionConfig { server: Some("wss://b".into()), lock_settings: true, ..Default::default() }, key: None, trusted: false, from: "x".into() }).unwrap();
+        assert_eq!(f.server, "wss://b");
+        assert!(!f.locked() && f.provision_key.is_none());
     }
 }

@@ -45,11 +45,11 @@ which it gets from the server, and shows its fingerprint.
 - [x] TCP tunnels (port forwarding)
 - [x] Accept / deny prompt on the host (Settings: password, click to accept, or either)
 - [x] Recent sessions and local address book
-- [ ] Session recording
-- [ ] Ctrl+Alt+Del, lock screen, restart
-- [ ] Privacy mode (blank host screen)
-- [ ] Audio
-- [ ] Headless host mode and system service install (systemd, launchd, Windows service)
+- [x] Session recording
+- [x] Ctrl+Alt+Del, lock screen, restart
+- [x] Privacy mode (blank host screen)
+- [x] Audio
+- [x] Headless host mode and system service install (systemd, launchd, Windows service)
 
 ### Pro features (RustDesk paid plans, free here)
 
@@ -63,14 +63,14 @@ which it gets from the server, and shows its fingerprint.
 - [x] Access control: users, user groups, device groups, cross-group access
 - [x] Control roles (what a technician can do in a session)
 - [x] Centralized settings (strategies pushed to devices)
-- [ ] Distributed relay servers
+- [x] Distributed relay servers
 - [x] OIDC single sign-on
 - [x] GitHub sign-in
 - [x] LDAP / Active Directory
 - [x] Email login verification (SMTP)
 - [x] API tokens and REST API
-- [ ] Custom client generator (branded, pre-configured clients)
-- [ ] Web client (control a computer from a browser tab)
+- [x] Custom client generator (branded, pre-configured clients)
+- [x] Web client (control a computer from a browser tab)
 - [x] WebSocket transport (built in from day one)
 
 ## Rounds
@@ -101,5 +101,5 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
 - [x] **Round 5, identity**: OpenID Connect and GitHub sign-in (console, app
       and CLI through the browser), LDAP / Active Directory passwords, SMTP:
       emailed login codes, confirmed email addresses, password reset by email.
-- [ ] **Round 6, scale and distribution**: distributed relays, custom client
+- [x] **Round 6, scale and distribution**: distributed relays, custom client
       generator, web client, recording, audio, privacy mode, service install.

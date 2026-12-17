@@ -1,5 +1,9 @@
 //! Relay: pairs the host and controller WebSockets of one session and copies
 //! frames between them. Frames are Noise ciphertext; the relay can't read them.
+//!
+//! The same code runs as the main server's own relay (relay id `main`) and in
+//! a relay node (`tetherd relay`, relay id `r<n>`). A token names the relay it
+//! is for, so it only opens a pipe on that relay.
 
 use crate::Shared;
 use axum::{
@@ -12,13 +16,38 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
 use tokio::sync::oneshot;
 use tracing::{debug, info};
 
-#[derive(Default)]
+/// Sides waiting for their peer, at most this many at once (each holds a
+/// socket for up to a minute; tokens are signed, so this only stops floods
+/// of copies of real tokens).
+const MAX_WAITING: usize = 10_000;
+
 pub struct Relay {
     waiting: Mutex<HashMap<String, (char, oneshot::Sender<WebSocket>)>>,
+    /// Pipes running now.
+    pub active: AtomicU64,
+    /// Pipes since the relay started.
+    pub total: AtomicU64,
+    /// Bytes relayed since the relay started (both directions).
+    pub bytes: AtomicU64,
+    /// Unix seconds when it started.
+    pub started: u64,
+}
+
+impl Default for Relay {
+    fn default() -> Self {
+        Relay { waiting: Mutex::default(), active: AtomicU64::new(0), total: AtomicU64::new(0), bytes: AtomicU64::new(0), started: crate::now() }
+    }
 }
 
 #[derive(Deserialize)]
@@ -26,8 +55,14 @@ pub struct RelayQuery {
     t: String,
 }
 
+/// `/ws/relay` on the main server: its own relay, id `main`.
 pub async fn ws_handler(ws: WebSocketUpgrade, State(st): State<Shared>, Query(q): Query<RelayQuery>) -> Response {
-    let Some(sr) = tether_proto::relay_token::verify(&st.cfg.relay_secret, &q.t, crate::now()) else {
+    upgrade(ws, st.relay.clone(), &st.cfg.relay_secret, "main", &q.t)
+}
+
+/// Check the token (signed with `secret`, for relay `relay_id`) and pair the socket.
+pub fn upgrade(ws: WebSocketUpgrade, relay: Arc<Relay>, secret: &str, relay_id: &str, token: &str) -> Response {
+    let Some(sr) = tether_proto::relay_token::verify_for(secret, relay_id, token, crate::now()) else {
         return (StatusCode::FORBIDDEN, "bad or expired relay token").into_response();
     };
     let Some((session, role)) = sr.rsplit_once(':') else {
@@ -39,12 +74,15 @@ pub async fn ws_handler(ws: WebSocketUpgrade, State(st): State<Shared>, Query(q)
         _ => return (StatusCode::FORBIDDEN, "bad role").into_response(),
     };
     let session = session.to_string();
-    ws.max_message_size(1 << 20).max_frame_size(1 << 20).on_upgrade(move |sock| join(st, session, role, sock))
+    ws.max_message_size(1 << 20).max_frame_size(1 << 20).on_upgrade(move |sock| join(relay, session, role, sock))
 }
 
-async fn join(st: Shared, session: String, role: char, sock: WebSocket) {
+async fn join(relay: Arc<Relay>, session: String, role: char, sock: WebSocket) {
     let peer = {
-        let mut w = st.relay.waiting.lock().unwrap();
+        let mut w = relay.waiting.lock().unwrap();
+        if w.len() >= MAX_WAITING && !w.contains_key(&session) {
+            return;
+        }
         match w.remove(&session) {
             Some((r, tx)) if r != role => Some(tx),
             Some(other) => {
@@ -62,15 +100,18 @@ async fn join(st: Shared, session: String, role: char, sock: WebSocket) {
         }
         None => {
             let (tx, rx) = oneshot::channel();
-            st.relay.waiting.lock().unwrap().insert(session.clone(), (role, tx));
+            relay.waiting.lock().unwrap().insert(session.clone(), (role, tx));
             match tokio::time::timeout(Duration::from_secs(60), rx).await {
                 Ok(Ok(other)) => {
                     info!("relay {}: paired", &session[..8.min(session.len())]);
-                    let (up, down) = pipe(sock, other).await;
+                    relay.active.fetch_add(1, Ordering::Relaxed);
+                    relay.total.fetch_add(1, Ordering::Relaxed);
+                    let (up, down) = pipe(sock, other, &relay.bytes).await;
+                    relay.active.fetch_sub(1, Ordering::Relaxed);
                     info!("relay {}: closed ({up} / {down} bytes)", &session[..8.min(session.len())]);
                 }
                 _ => {
-                    st.relay.waiting.lock().unwrap().remove(&session);
+                    relay.waiting.lock().unwrap().remove(&session);
                     debug!("relay {session}: peer never arrived");
                 }
             }
@@ -78,7 +119,7 @@ async fn join(st: Shared, session: String, role: char, sock: WebSocket) {
     }
 }
 
-async fn pipe(a: WebSocket, b: WebSocket) -> (u64, u64) {
+async fn pipe(a: WebSocket, b: WebSocket, total: &AtomicU64) -> (u64, u64) {
     let (mut a_tx, mut a_rx) = a.split();
     let (mut b_tx, mut b_rx) = b.split();
     let ab = async {
@@ -87,6 +128,7 @@ async fn pipe(a: WebSocket, b: WebSocket) -> (u64, u64) {
             match m {
                 Message::Binary(d) => {
                     n += d.len() as u64;
+                    total.fetch_add(d.len() as u64, Ordering::Relaxed);
                     if b_tx.send(Message::Binary(d)).await.is_err() {
                         break;
                     }
@@ -104,6 +146,7 @@ async fn pipe(a: WebSocket, b: WebSocket) -> (u64, u64) {
             match m {
                 Message::Binary(d) => {
                     n += d.len() as u64;
+                    total.fetch_add(d.len() as u64, Ordering::Relaxed);
                     if a_tx.send(Message::Binary(d)).await.is_err() {
                         break;
                     }

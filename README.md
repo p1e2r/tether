@@ -6,11 +6,13 @@ feature, including the features RustDesk sells in its Pro plans. No RustDesk
 code is used. See [PLAN.md](PLAN.md) for the feature list and the rounds, and
 [UNFINISHED.md](UNFINISHED.md) for what is not done or tested yet.
 
-Status: rounds 1 to 3 work. Connect by ID, one-time and permanent passwords,
+Status: rounds 1 to 6 work. Connect by ID, one-time and permanent passwords,
 end-to-end encryption, screen sharing, mouse and keyboard, file transfer,
 clipboard, chat, TCP tunnels, LAN direct connections, and a server that runs in
 Docker with a web console: users with two-step verification, managed devices,
-an audit log, change ID and a REST API.
+an audit log, change ID and a REST API; groups, access control and strategies;
+single sign-on, LDAP and email; recording, sound and privacy mode; relay
+servers, custom clients and a web client.
 
 ## Parts
 
@@ -22,6 +24,8 @@ an audit log, change ID and a REST API.
   look (colors, shapes, type and controls from
   [gpui-kit-material](https://github.com/mizorewww/gpui-kit-material), MIT;
   icons are Material Symbols, Apache-2.0).
+- `tether-web`: the web client, the same protocol compiled to WebAssembly;
+  `tetherd` serves it at `/web/`.
 - `tether-proto`: the shared protocol (Noise_XX with X25519, ChaCha20-Poly1305
   and BLAKE2s over WebSockets). The server only relays ciphertext.
 
@@ -58,7 +62,12 @@ upgrades must be allowed on `/ws/`.
 Server settings (environment): `TETHER_BIND` (default `0.0.0.0:21800`),
 `TETHER_DATA` (default `/data` in Docker), `TETHER_PUBLIC_URL`,
 `TETHER_RELAY_SECRET` (optional; generated and saved if unset),
-`TETHER_ADMIN_PASSWORD` (optional; the first admin's password, see below).
+`TETHER_ADMIN_PASSWORD` (optional; the first admin's password, see below),
+`TETHER_CLIENT_DIR` (custom clients' release files, default `<data>/clients`),
+`TETHER_WEB_DIR` (the web client's files; the Docker image and the release
+download have them, see [Web client](#web-client)). A relay node takes
+`TETHER_MODE=relay` (or the `relay` argument), `TETHER_SERVER` and
+`TETHER_RELAY_KEY`, see [Relay servers](#relay-servers).
 
 ## Web console
 
@@ -88,7 +97,10 @@ Nobody can become admin just by opening the console first.
   emailed login codes, linked sign-in methods (single sign-on accounts), API
   tokens, and the apps logged in to your account.
 - **Settings** (admins): the public web address, single sign-on providers,
-  LDAP and email. See [Sign-in options](#sign-in-options).
+  LDAP and email (see [Sign-in options](#sign-in-options)), relay servers,
+  custom clients and the web client (see below).
+- **Web client**: control a computer from the browser, see
+  [Web client](#web-client).
 
 - **Groups** (admins): user groups and device groups. Every user is in one
   user group and every device in one device group ("Default" to start).
@@ -249,6 +261,110 @@ tether login --sso              # list the providers
 tether login --sso google       # opens the browser; --no-browser just prints the link
 ```
 
+## Relay servers
+
+Sessions that can't connect directly go through a relay. The main server is
+one; add more near your people or your computers and the server spreads the
+sessions over them. The relays only pass encrypted bytes along: they can't
+read a session, and they admit only sessions the main server signed a ticket
+for (a token bound to that relay and that session, valid for two
+minutes), so a relay is never open to anyone else.
+
+1. Settings › Relays › Add relay: a name, its public address
+   (`wss://relay-eu.example.com`, or `ws://10.0.0.5:21800` on a LAN), an
+   optional region and the networks it serves first (IP prefixes like
+   `10.1.0.0/16`). The console shows the relay's key once.
+2. Run the same image or binary there as a relay node:
+
+   ```yaml
+   # compose.yml on the relay's machine
+   services:
+     relay:
+       image: ghcr.io/p1e2r/tetherd:latest
+       restart: unless-stopped
+       command: ["relay"]
+       ports:
+         - "21800:21800"
+       environment:
+         TETHER_SERVER: https://remote.example.com   # the main server
+         TETHER_RELAY_KEY: "3.kq8...."               # the key from step 1
+         RUST_LOG: info
+   ```
+
+   Without Docker: `TETHER_SERVER=... TETHER_RELAY_KEY=... tetherd relay`.
+   It keeps no data and needs no volume; put it behind HTTPS like the main
+   server, with WebSocket upgrades on `/ws/relay`.
+3. The node reports to the main server every 10 seconds (signed with its
+   key). Settings › Relays shows each one online or offline, its sessions now
+   and in total, the bytes passed and its version.
+
+How a relay is chosen for a session: a relay whose networks contain the
+computer's address (or else the controller's) comes first; then a custom
+client's preferred relay; then the one with the fewest sessions. Offline,
+disabled or stopping relays get nothing new, and with none online the main
+server relays itself. "Also take sessions while relay nodes are online" puts
+the main server's own relay in the pool next to the nodes. A relay that stops cleanly tells the main
+server first; one that dies is dropped after 30 seconds without a report.
+Sessions already on it end, and the apps reconnect through another. The
+Sessions page and the audit log show which relay carried each session. New
+key makes a new key and stops the old one at once.
+
+## Custom clients
+
+Settings › Custom clients makes branded copies of the app for your people:
+a name ("Acme Remote"), this server's address, an accent color, a logo (PNG,
+up to 256 KB), and optionally a permanent password, a strategy, a device
+group, a preferred relay, and the app's settings open, locked or hidden.
+Each one has downloads for Windows (zip with `tether.exe`, the configuration
+and an Inno Setup script to build an installer), macOS Apple silicon and
+Intel (the app renamed, with the configuration inside) and Linux (tar.gz with
+a `.desktop` file).
+
+The configuration (`tether.cfg`) is signed with the server's own key
+(Ed25519, made on first start and kept in `<data>/provision_key`; its
+fingerprint is shown on the page). The app reads `tether.cfg` next to it (or
+in `Contents/Resources` on macOS), pins the key the first time and refuses a
+file signed by another key afterwards; an unsigned or changed file only sets
+the server address. A computer that starts with it enrolls into the device
+group and strategy, and shows up with the custom client's name in Devices.
+
+The packages are built from the plain release files: put
+`tether-<version>-windows-x86_64.zip`, `-macos-aarch64.zip`,
+`-macos-x86_64.zip` and `-linux-x86_64.tar.gz` from the Releases page in the
+clients folder (`TETHER_CLIENT_DIR`, default `<data>/clients`). Without them
+the download is the configuration with instructions. The macOS app isn't
+re-signed after the change: right-click it and choose Open the first time.
+
+## Web client
+
+People can control a computer from a browser at `https://<server>/web/`:
+the ID and password, then the screen with mouse and keyboard, pasting text
+(Ctrl+V into the screen, or the "Type it" box), view only, Ctrl+Alt+Del,
+full screen and disconnect. It is the Rust client compiled to WebAssembly
+(`crates/tether-web`), so sessions are end-to-end encrypted like the app's:
+the server and relays only see ciphertext. The browser remembers each
+computer's key the first time (in its local storage) and refuses a computer
+whose key changed, unless you choose "Forget the old key". Access rules
+apply as for the signed-in console user, and the audit log names the
+controller "Web browser".
+
+Settings › Web client turns it on or off (on by default for signed-in
+users), and can open it to people who aren't signed in (then only computers
+whose strategy allows controllers who aren't logged in, with their
+password). Connecting is limited to 30 tries per address in 10 minutes.
+
+The Docker image and the release download include its files. For a server
+you built yourself:
+
+```sh
+sh packaging/web/build.sh "$PWD/target/web"   # needs the wasm32-unknown-unknown target
+TETHER_WEB_DIR=$PWD/target/web tetherd
+```
+
+The script installs the `wasm-bindgen` command that matches `Cargo.lock` if
+it's missing. tetherd looks in `TETHER_WEB_DIR`, then a `web` folder next to
+it, then `/usr/share/tether/web`, then `<data>/web`.
+
 ## API
 
 A JSON REST API under `/api/`. Make a token under Account › API tokens (it
@@ -280,14 +396,20 @@ devices and records).
 | `GET/POST /api/device-groups`, `GET/POST/DELETE /api/device-groups/{id}` | device groups; `name`, `note`, `strategy` (admins) |
 | `POST /api/device-groups/{id}/members` | `{"devices": ["123456789", ...]}` |
 | `POST /api/devices/{id}` | also takes `group` and `strategy` (`null` for none; admins) |
-| `GET/POST /api/roles`, `GET/POST/DELETE /api/roles/{id}` | control roles; `name`, `perms` (`{"view": true, "input": false, ...}`: view, input, clipboard, file_transfer, tunnel, chat, audio, actions, recording) |
+| `GET/POST /api/roles`, `GET/POST/DELETE /api/roles/{id}` | control roles; `name`, `perms` (`{"view": true, "input": false, ...}`: view, input, clipboard, file_transfer, tunnel, chat, audio, actions, recording, privacy) |
 | `GET/POST /api/rules`, `DELETE /api/rules/{id}` | access rules; `user_group`, then `device_group` or `target_user_group`, and `role` |
-| `GET/POST /api/strategies`, `GET/POST/DELETE /api/strategies/{id}` | strategies; `name`, `settings` (`allow_incoming`, `accept_mode` password/approve/both, `perms`, `permanent_password`, `otp_length` 0 or 4-16, `require_login`, `allow_direct`, `always_notify`, `lock_settings`, `max_quality`, `max_fps`, `preauthorized`, `record_incoming`). Posting settings replaces them all; leave `permanent_password` out to keep it, `null` to clear it. It is never returned. |
+| `GET/POST /api/strategies`, `GET/POST/DELETE /api/strategies/{id}` | strategies; `name`, `settings` (`allow_incoming`, `accept_mode` password/approve/both, `perms`, `permanent_password`, `otp_length` 0 or 4-16, `require_login`, `allow_direct`, `always_notify`, `lock_settings`, `max_quality`, `max_fps`, `preauthorized`, `record_incoming`, `allow_privacy`). Posting settings replaces them all; leave `permanent_password` out to keep it, `null` to clear it. It is never returned. |
 | `GET/POST /api/strategies/default` | `{"strategy": id or null}`, the server's default |
 | `GET/POST /api/books`, `GET/POST/DELETE /api/books/{id}` | address books you can see; `{"name"}` makes or renames one |
 | `GET/POST /api/books/{id}/entries`, `DELETE /api/books/{id}/entries/{peer}` | entries: `id`, `alias`, `tags`, `note` (needs write access) |
 | `GET/POST /api/books/{id}/shares`, `DELETE /api/books/{id}/shares/{share}` | `{"user": name}` or `{"group": id}`, and `"write": true/false` (owner or admin) |
 | `POST /api/login` | `{"username", "password", "code"}` gives a device-login token (`tthd_`), the kind the app keeps after `tether login`; answers 401 with `"need_code": true` and `"method": "totp"` or `"email"` (with `"to"`, the masked address the code went to) when a code is missing, 503 if the email couldn't be sent. LDAP users log in here too |
+| `GET/POST /api/relays`, `GET/POST/DELETE /api/relays/{id}` | relay nodes (admins); `name`, `url`, `region`, `networks`, `enabled`. Adding one answers with its `key` (once) and the environment to run it with; each node has its health (`online`, `stopping`, `last_heartbeat`, sessions and bytes) |
+| `POST /api/relays/{id}/key` | a new key for the node; the old one stops working |
+| `POST /api/relays/builtin` | `{"in_pool": true}` lets the main server's own relay take sessions next to the nodes |
+| `GET/POST /api/custom-clients`, `GET/POST/DELETE /api/custom-clients/{id}` | custom clients (admins); `name`, `app_name`, `server`, `accent` (`#rrggbb`), `logo_base64` (PNG), `password`, `strategy`, `device_group`, `relay`, `settings` (`open`, `locked`, `hidden`). The list also gives the signing key's fingerprint |
+| `GET /api/custom-clients/{id}/provision` | the signed `tether.cfg` |
+| `GET /api/custom-clients/{id}/download/{os}` | the package; `os` is `windows`, `macos-aarch64`, `macos-x86_64` or `linux` |
 | `GET /api/auth/providers` | the sign-in providers (`id`, `kind`, `name`, `label`, `start` URL) and whether password reset by email is offered (no token needed) |
 
 Errors come back as `{"error": "..."}` with a 4xx status.
@@ -306,7 +428,8 @@ Linux build packages (Debian/Ubuntu):
 ```sh
 sudo apt install build-essential pkg-config clang libxkbcommon-dev libxkbcommon-x11-dev \
   libwayland-dev libx11-dev libxcb1-dev libxrandr-dev libxi-dev libxtst-dev \
-  libvulkan1 libegl-dev libgbm-dev libdbus-1-dev libpipewire-0.3-dev
+  libvulkan1 libegl-dev libgbm-dev libdbus-1-dev libpipewire-0.3-dev \
+  libasound2-dev cmake
 ```
 
 macOS: the first time you share your screen, allow Tether under System Settings
@@ -346,6 +469,12 @@ tether logout                  log out (the server revokes this computer's login
 tether whoami                  server, this computer's ID and the account
 tether change-id <new id>      pick a new ID
 tether books [<book> [add <id> [--name n] [--tag t] | remove <id>]]   the server's address books
+tether service install [--system [--user <name>]] [--print] | uninstall | start | stop | status
+                               start the host with the system (see below)
+tether connect <id> --password <pw> [--record] [--privacy] [--wait seconds]
+               [--action lock|restart|log-out|ctrl-alt-del]
+tether recordings              list session recordings
+tether recordings export <file.tether-rec> [out.avi] [--fps n]   turn one into a video
 ```
 
 When the server's admin manages this computer with a strategy, Settings shows
@@ -357,6 +486,69 @@ this computer's address book into "My address book" once.
 
 Run `login`, `logout` and `change-id` while the app isn't open, or use
 Settings in the app: the command connects as this computer for a moment.
+
+### Unattended access (system service)
+
+Settings › General › "Run as a service", or `tether service install`, starts
+a host without a window whenever this computer is on, so you can connect when
+nobody is there. Set a permanent password first. The service and the app use
+the same settings and ID: while the app is open the service steps aside, and
+it takes over again when the app closes.
+
+- Linux: a systemd user unit (`~/.config/systemd/user/tether.service`) that
+  runs in your login session. `sudo tether service install --system --user
+  <name>` writes a system unit instead, for a computer that logs in to an X11
+  desktop by itself. Wayland and the login screen aren't supported yet.
+- macOS: a LaunchAgent (`~/Library/LaunchAgents/app.tether.host.plist`), so it
+  runs once you're logged in.
+- Windows: a Windows service ("Tether") that starts the host in the session at
+  the screen and again when that session changes. The installer has a
+  checkbox for it. It doesn't switch to the login or lock screen's secure
+  desktop yet.
+
+`tether service install --print` shows the file it would write and changes
+nothing. `status`, `start`, `stop` and `uninstall` do what they say.
+
+### Recording
+
+The record button in a session's toolbar saves the session (picture and
+sound) to the Recordings folder: `Videos/Tether` (or `~/Tether` without a
+Videos folder), or `TETHER_RECORDINGS_DIR`. Settings › General › Recordings
+opens the folder or the player, which plays, seeks and exports a recording
+to an AVI video (Motion JPEG, picture only). The other side sees that it is
+being recorded. A strategy on the server can have hosts record every incoming
+session on their own disk (`record_incoming`); the controller then sees
+"Recorded by the other computer". Recordings start and end in the audit log.
+Recording needs the Recording permission.
+
+### Sound
+
+Sessions carry the host's sound (what its speakers play) to the controller,
+as Opus at 48 kHz stereo, when the Sound permission is on. The speaker button
+in the toolbar mutes it. Linux captures the default PulseAudio or PipeWire
+(pipewire-pulse) output's monitor; Windows and macOS capture the default
+output device (macOS 14.6 or later, and it asks once for permission).
+
+### Privacy mode
+
+The eye button in the toolbar blacks out the host's screen while you work on
+it ("This computer is being used remotely."); you still see the real screen.
+It needs the Privacy mode permission, which the host can switch off in the
+connection window and the server can forbid with a strategy
+(`allow_privacy`). It works on Linux with X11 (Composite extension), Windows
+10 2004 or later, and macOS up to 14; Wayland isn't supported. It hides the
+screen, but on Linux it doesn't block the local keyboard and mouse.
+
+### Power actions
+
+The power button in the toolbar has Insert Ctrl+Alt+Del, Lock the screen, Log
+out and Restart the computer (with a confirmation). After a restart the
+session waits for the computer and connects again on its own, which works
+when Tether runs there as a service. Ctrl+Alt+Del opens the real secure
+screen only when Windows runs Tether as a service; otherwise it sends the
+keys. Restart and log out need the Remote restart permission; lock needs
+that or Keyboard & mouse. `TETHER_TEST_NO_REBOOT=1` makes restart and log out
+only log what they would do (for tests).
 
 ## Security
 

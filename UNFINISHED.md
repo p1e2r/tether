@@ -12,7 +12,8 @@ full feature list and rounds.
 - Multiple monitors: the screen picker is built but was only seen with one
   display.
 - Quality presets (Fast, Balanced, Best): built, not tuned on a real network.
-- Ctrl+Alt+Del button: sends the keys, not tested against a real login screen.
+- Ctrl+Alt+Del: sends the keys, or the real secure attention sequence from the
+  Windows service; not tested against a real login screen.
 - HTTPS / `wss://` behind a reverse proxy or Cloudflare tunnel: supported by
   `TETHER_PUBLIC_URL`, not tested end to end.
 
@@ -359,17 +360,166 @@ Gaps:
 - The protocol gained messages (`SsoProviders`, `SsoStart`, `SsoPoll`,
   `NeedEmailCode`): older apps can't use single sign-on or emailed codes.
 
-## Later rounds (not started)
+## Round 6, host features
 
-- Round 6, scale and distribution: distributed relays, custom client
-  generator, web client, session recording, audio, privacy mode, system
-  service install.
+Built (first half of round 6; the second half is under "Round 6, scale and
+distribution" below):
+
+- [x] Headless host and system service: `tether service install|uninstall|
+      start|stop|status` and Settings › General › "Run as a service". Linux
+      systemd user unit (or `--system --user <name>` for an X11 auto-login
+      computer), macOS LaunchAgent, Windows service (LocalSystem) that starts
+      `tether host --service` in the console session and again when it
+      changes. One host at a time through a lock file: the service steps
+      aside while the app is open. The Windows installer has a checkbox for
+      it and the uninstaller removes it.
+- [x] Session recording: a record button in the toolbar saves picture (JPEG
+      tiles, a full frame every 30 s) and sound (Opus) to a `.tether-rec`
+      file in the Recordings folder. The other side sees "They are
+      recording". A strategy can make hosts record every incoming session
+      (`record_incoming`), saved on the host. Recordings start and end in the
+      audit log with their length. A Recordings window lists, plays, seeks
+      and exports to AVI (Motion JPEG); `tether recordings [export]` does the
+      same from the command line.
+- [x] Sound: the host's output (loopback) goes to the controller as Opus,
+      48 kHz stereo, 20 ms frames, 96 kbit/s; a toolbar button mutes it.
+- [x] Privacy mode: a new `privacy` permission (last in Permissions; old
+      records read it from the Remote restart permission), a strategy switch
+      (`allow_privacy`: allowed / not allowed / no change), a toolbar
+      button, a "Privacy mode: your screen is black" chip in the host's
+      connection window and an audit record.
+- [x] Ctrl+Alt+Del, lock, log out and restart from a power menu in the
+      toolbar. Restart asks first, then shows "Restarting…" and reconnects
+      when the computer is back (up to 10 minutes). Results go back to the
+      controller and to the audit log. `TETHER_TEST_NO_REBOOT=1` makes restart
+      and log out only log what they would do.
+
+Tested on Linux only (cloud machine, Xvfb X11 with Composite, PulseAudio,
+a local tetherd, no systemd running):
+
+- Sound end to end: a 440 Hz tone played into a PulseAudio null sink on the
+  host came out at the controller (written to a WAV with
+  `TETHER_AUDIO_DUMP`) at the right pitch and level for 35 s.
+- Recording on the controller and, through a strategy, on the host; listed,
+  played and seeked in the Recordings window, exported to AVI and decoded
+  with ffmpeg (frames match the session's clock).
+- Privacy mode: the host's real screen (read with xwd) was black with the
+  message while the controller saw the desktop; off again after the session.
+- Restart with `TETHER_TEST_NO_REBOOT=1`, then the host killed and started
+  again: the controller waited and reconnected by itself. Lock failed here
+  (no logind) and the error reached the controller and the audit log.
+- Service files: the user and system units pass `systemd-analyze verify`;
+  the LaunchAgent plist parses with Python's plistlib. Nothing was installed
+  on this machine.
+
+Not done or not tested, by system:
+
+- Windows: built with `cargo check` for x86_64-pc-windows-gnu only, never
+  run. The service doesn't switch to the login or lock screen's secure
+  desktop yet, so the login screen isn't shared. Ctrl+Alt+Del is the real
+  secure attention sequence only when the host runs as the service (SendSAS,
+  allowed by the SoftwareSASGeneration policy the install sets); otherwise the keys
+  are sent, which Windows ignores. Privacy mode uses
+  `WDA_EXCLUDEFROMCAPTURE` (Windows 10 2004 or later).
+- macOS: never built or run here. Privacy mode is a black window that screen
+  capture skips (sharing type none), made by a small JavaScript for
+  Automation script through `osascript`; macOS 15 and later may capture it
+  anyway or refuse. Sound capture needs macOS 14.6 or later (CoreAudio
+  process tap) and asks for permission once. Lock is the Ctrl+Cmd+Q
+  shortcut through System Events, which needs the Accessibility permission.
+- Linux: privacy mode needs X11 with the Composite, XFixes and Shape
+  extensions; it covers the screen but doesn't block the local keyboard and
+  mouse, and it doesn't work on Wayland. Sound needs a PulseAudio server
+  (or PipeWire's pipewire-pulse); plain ALSA isn't captured. Lock needs
+  logind, xdg-screensaver or dm-tool. A system unit only works for a
+  computer that logs in to X11 by itself.
+- Recordings play and export picture only: the player and the AVI have no
+  sound yet, though the file holds it. Recordings stay on the computer that
+  made them (no upload to the server, no viewing in the web console).
+- Sound is one way (host to controller); no microphone from the controller.
+- Multiple monitors and the quality settings were not re-tested this round.
+
+## Round 6, scale and distribution
+
+Built (second half of round 6):
+
+- [x] Distributed relay servers: `tetherd relay` (or `TETHER_MODE=relay`)
+      runs only the relay and reports to the main server every 10 s with a
+      heartbeat signed by its key (HMAC-SHA256). Settings › Relays and
+      `/api/relays` add, edit, disable and delete nodes, show health and load,
+      and make new keys. The main server picks a relay per session (networks
+      first, then a custom client's preferred relay, then the least loaded),
+      falls back to itself when no node is online, and signs relay tokens per
+      node, so a node only admits sessions the main server sent it. The
+      sessions page and the audit log show the relay.
+- [x] Custom client generator: Settings › Custom clients and
+      `/api/custom-clients`. Name, server, accent color, logo, permanent
+      password, strategy, device group, preferred relay, settings open,
+      locked or hidden. The configuration is signed with the server's Ed25519
+      key; the app pins the key on first use, refuses another key, takes the
+      branding (window title, Material 3 colors from the accent, logo) and
+      enrolls into the group and strategy (`Enroll`). Packages per system are
+      made from the release files in `TETHER_CLIENT_DIR`.
+- [x] Web client at `/web/`: `crates/tether-web`, the protocol compiled to
+      WebAssembly (wasm-bindgen, web-sys), with a few lines of JavaScript to
+      start it. ID and password, screen (JPEG tiles on a canvas), mouse,
+      wheel, keyboard, pasting text (Ctrl+V or the "Type it" box), view only,
+      Ctrl+Alt+Del, full screen and disconnect. End-to-end encrypted (Noise,
+      like the app); the host's key is pinned in the browser's local storage
+      on first use. The page hands the browser a ticket tied to the console
+      session (`WebHello`), so access rules apply as that user; anonymous use
+      is off unless Settings › Web client allows it. The audit log names the
+      controller "Web browser". The Docker image, CI and the release's server
+      download build it (`packaging/web/build.sh`).
+
+How it was tested (Linux cloud machine, Xvfb, debug builds, local servers):
+
+- Relays: a main server and two relay nodes. Sessions went through relay A;
+  after SIGTERM on A the next session went through B; after kill -9 on B and
+  30 s the main server relayed itself. A node with a wrong key got 401 on
+  its heartbeat.
+- Custom clients: API tests (create with a logo, bad color, a GIF, duplicate
+  name, provisioning file signature, the four packages' layout, missing
+  release file, unknown system, no token, audit records) and console tests
+  (multipart form with logo, CSRF refused, edit, remove logo, download).
+  The branded app ran from an unpacked Linux package: it enrolled, showed
+  "Acme Remote" with the accent and logo, the managed and locked settings,
+  and the key's fingerprint under About.
+- Web client: WebKitGTK (the engine behind Safari) opened `/web/` signed in
+  and, with anonymous use on, signed out, and connected to the headless host
+  through relay A. A click and typed keys ran a shell command in an xterm
+  on the host; the "Type it" box typed a second one; a paste put its text on
+  the host's clipboard (checked with xclip); view only hid the controls and
+  Ctrl+Alt+Del; disconnect went back to the form. The audit log showed
+  "Web browser" with the user (or none when signed out). Unit tests cover
+  the session state machine (password retry, pinned and changed keys,
+  refusals) and the key map; the server's tests cover tickets (a disabled
+  user, an ended or half-finished console session, the setting off).
+
+Not done or not tested:
+
+- The web client: one monitor (the first), no file transfer, chat, tunnels,
+  sound or recording; nothing comes back from the host's clipboard. Tested in WebKitGTK only, not in Chrome, Firefox or Safari, and
+  never over HTTPS (it needs `wss://` behind HTTPS like the app). Input was
+  tested with events from a script, not a person; IME, dead keys and other
+  keyboard layouts weren't tried. A host's changed key can be accepted with
+  "Forget the old key" (like the app's prompt).
+- The Docker image build wasn't run here (no Docker daemon); its web stage
+  was run by hand (the same `sed` and `packaging/web/build.sh`). CI's wasm
+  job and the release's web step haven't run yet.
+- Relays: a node killed without warning can still be picked for up to 30 s,
+  and its sessions drop (the apps reconnect, through another relay). No
+  relay-to-relay traffic or geo lookup: networks are IP prefixes you type.
+  Bandwidth limits per node aren't there.
+- Custom clients: the macOS app isn't re-signed after the rename, so
+  Gatekeeper asks once; the Windows package carries an Inno Setup script the
+  admin compiles (the server doesn't build an installer); packages need the
+  release files in the clients folder. Only Linux was run.
 
 ## Known gaps
 
 - The Docker image isn't published to a registry yet; `docker compose up
   --build` builds it locally.
-- The host can't run as a system service yet (no login-screen access).
 - File manager: no rename button yet (the protocol supports it), no "show
   hidden files" switch (dot files are hidden), no drag and drop, no resume of
   a broken transfer, and it doesn't ask before overwriting (it keeps both by
@@ -398,7 +548,6 @@ Gaps:
 - Settings → Account is a placeholder until round 3 (accounts).
 - "Remember password" for a computer isn't there yet; you type it each time
   unless the other side clicks Accept.
-- The audio and recording permissions exist in the protocol but do nothing yet.
 
 ## Material 3 look
 
@@ -450,5 +599,6 @@ Still open:
   `tetherd` package to public under the GitHub profile's Packages tab.
 - Linux ships as a tar.gz only (no .deb, AppImage or Flatpak).
 - The installer is made with Inno Setup, a free build tool (not Rust, and not
-  shipped inside the app). It doesn't install a background service yet; that
-  is round 6.
+  shipped inside the app). Since round 6 it can install the Tether service
+  (an unticked checkbox, for installs for all users) and removes it on
+  uninstall.

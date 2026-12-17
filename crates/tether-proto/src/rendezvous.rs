@@ -39,6 +39,8 @@ pub struct Strategy {
     /// Let a controller that passed the server's access control in without
     /// the device's password (`Incoming.preauthorized`). Off unless set.
     pub preauthorized: Option<bool>,
+    /// Let controllers turn on privacy mode (blank this computer's screen).
+    pub allow_privacy: Option<bool>,
 }
 
 impl Strategy {
@@ -51,7 +53,7 @@ impl Strategy {
     pub fn merge(&self, top: &Strategy) -> Strategy {
         macro_rules! m { ($($f:ident),*) => { Strategy { $($f: top.$f.clone().or_else(|| self.$f.clone()),)* } } }
         m!(name, allow_incoming, accept_mode, perms, permanent_password, otp_length, require_login,
-           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, preauthorized)
+           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, preauthorized, allow_privacy)
     }
 }
 
@@ -72,6 +74,13 @@ pub enum AuditEvent {
     Alarm { kind: String, detail: String },
     /// The controller opened a TCP tunnel to `host:port` as seen from the host.
     Tunnel { session: String, host: String, port: u16 },
+    /// A recording of a session started (`start`) or stopped, on the device
+    /// that reports it (host or controller). `file` is its file name.
+    Recording { session: String, file: String, seconds: u64, start: bool },
+    /// The controller locked, restarted or pressed Ctrl+Alt+Del on the host,
+    /// or turned privacy mode on or off (`action`: lock, restart,
+    /// ctrl_alt_del, privacy_on, privacy_off; `error` if it failed).
+    Action { session: String, action: String, error: Option<String> },
 }
 
 /// Device -> server.
@@ -128,6 +137,15 @@ pub enum ToServer {
     SsoStart { req: u32, provider: String },
     /// How is the browser sign-in going? (answer: `SsoPolled`).
     SsoPoll { req: u32, poll: String },
+    /// The device started with a custom client's provisioning file: its
+    /// enrollment token, so the server files it under that client (device
+    /// group, strategy, relay). Registered devices only; sent after `Registered`.
+    Enroll { token: String },
+    /// Controller-only connection from the web client in a browser: `ticket`
+    /// comes with the `/web/` page (bound to the console session, or
+    /// anonymous where the admin allows it); `pubkey` is the browser's
+    /// session key, which the host checks in the Noise handshake.
+    WebHello { ticket: String, pubkey: Vec<u8> },
 }
 
 /// A single sign-on button.

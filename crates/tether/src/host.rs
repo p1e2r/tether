@@ -1,11 +1,11 @@
 //! Host side of a session: someone is connecting to this computer.
 
-use crate::{capture, config::Accept, core::CoreRef, input::Injector};
+use crate::{audio, capture, config::Accept, core::CoreRef, input::Injector, privacy, recording};
 use anyhow::{anyhow, bail, Result};
 use std::{sync::atomic::Ordering, time::{Duration, Instant}};
 use tether_proto::{
     crypto,
-    msg::{HostInfo, Msg, Permissions, SessionKind},
+    msg::{HostInfo, Msg, Permissions, RemoteAction, SessionKind},
     rendezvous::{AuditEvent, Controller, RelayInfo, ToServer},
     transport,
 };
@@ -271,6 +271,9 @@ async fn serve(
             perms: live.clone(),
             allowed: perms,
             started: std::time::Instant::now(),
+            privacy: false,
+            recording: false,
+            host_recording: false,
         });
     }
     core.changed();
@@ -299,10 +302,68 @@ async fn serve(
     let mut uploads = crate::files::Receiver::default();
     let mut upload_failed = std::collections::HashSet::<u32>::new();
     let (mut tunnels, mut tunnel_rx) = crate::tunnel::Tunnels::new();
-
+    // Show something about this session in the connection window.
+    let flag = |f: &dyn Fn(&mut crate::core::Incoming)| {
+        if let Some(i) = core.state.lock().unwrap().incoming.iter_mut().find(|i| i.session == session) {
+            f(i);
+        }
+        core.changed();
+    };
+    let audit = |ev: AuditEvent| {
+        let _ = to_server.send(ToServer::Audit(ev));
+    };
+    // This computer records the session itself when its strategy says so.
+    let mut rec = None;
+    if cfg.record_incoming() && perms.view {
+        // Named after the other computer's ID (or name), shown as `who` inside.
+        let label = from_id.clone().unwrap_or_else(|| name.clone());
+        match recording::Recorder::create_named(&recording::dir(), &label, &who, true) {
+            Ok(r) => {
+                info!("recording the session with {who} to {}", r.path().display());
+                audit(AuditEvent::Recording { session: session.to_string(), file: r.file_name(), seconds: 0, start: true });
+                flag(&|i| i.host_recording = true);
+                rec = Some(r);
+            }
+            Err(err) => warn!("can't record the session with {who}: {err:#}"),
+        }
+    }
     let mut tx = e.tx;
+    if rec.is_some() {
+        tx.send(&Msg::HostRecording(true)).await?;
+    }
+    // Sound: captured while the controller listens or this computer records.
+    let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(32);
+    let mut audio_cap: Option<audio::Capture> = None;
+    let mut audio_failed = false;
+    let mut want_audio = false;
+    let mut audio_seq = 0u32;
+    let mut privacy_on: Option<privacy::Guard> = None;
+    // Results of actions run on a blocking thread.
+    let (act_tx, mut act_rx) = mpsc::unbounded_channel::<(RemoteAction, Option<String>)>();
+    macro_rules! update_audio {
+        () => {{
+            let need = live.lock().unwrap().audio && (want_audio || rec.is_some());
+            if need && audio_cap.is_none() && !audio_failed {
+                let t = audio_tx.clone();
+                match tokio::task::spawn_blocking(move || audio::Capture::start(t)).await? {
+                    Ok(c) => audio_cap = Some(c),
+                    Err(err) => {
+                        audio_failed = true;
+                        info!("no sound for {who}: {err:#}");
+                        if want_audio {
+                            tx.send(&Msg::AudioUnavailable(format!("{err:#}"))).await?;
+                        }
+                    }
+                }
+            } else if !need && audio_cap.is_some() {
+                audio_cap = None;
+            }
+        }};
+    }
+
     let mut rx = e.rx;
     let result: Result<()> = async {
+        update_audio!();
         loop {
             tokio::select! {
                 _ = cancel.notified() => break,
@@ -337,13 +398,39 @@ async fn serve(
                         Ev::Incoming { .. } => {}
                     }
                 }
+                Some(p) = audio_rx.recv() => {
+                    if let Some(r) = rec.as_mut() {
+                        r.audio(&p);
+                    }
+                    if want_audio && live.lock().unwrap().audio {
+                        audio_seq = audio_seq.wrapping_add(1);
+                        tx.send(&Msg::Audio { seq: audio_seq, data: p }).await?;
+                    }
+                }
+                Some((action, error)) = act_rx.recv() => {
+                    audit(AuditEvent::Action { session: session.to_string(), action: crate::actions::name(action).into(), error: error.clone() });
+                    tx.send(&Msg::ActionDone { action, error }).await?;
+                }
                 f = frame_rx.recv() => match f {
-                    Some(f) => tx.send(&f).await?,
+                    Some(f) => {
+                        if let (Some(r), Msg::Frame { width, height, full, tiles, .. }) = (rec.as_mut(), &f) {
+                            r.frame(*width, *height, *full, tiles);
+                            if r.wants_full() {
+                                ctl.force_full.store(true, Ordering::Release);
+                            }
+                        }
+                        tx.send(&f).await?
+                    }
                     None => if perms.view { bail!("capture stopped") },
                 },
                 m = rx.recv() => {
                     let Some(m) = m? else { break };
                     let perms = *live.lock().unwrap();
+                    if !perms.privacy && privacy_on.take().is_some() {
+                        // The person here turned privacy mode off.
+                        flag(&|i| i.privacy = false);
+                        tx.send(&Msg::PrivacyState { on: false, error: Some("the person at that computer turned privacy mode off".into()) }).await?;
+                    }
                     if !perms.tunnel && !tunnels.is_empty() {
                         // The person here turned tunnels off.
                         for id in tunnels.close_all() {
@@ -369,7 +456,67 @@ async fn serve(
                                 info!("{who}: mouse and keyboard aren't allowed in this session; input ignored");
                             }
                         }
-                        Msg::Action(a) => if perms.actions { if let Some(inj) = &injector { inj.send(Msg::Action(a)) } },
+                        Msg::Action(a @ (RemoteAction::PrivacyOn | RemoteAction::PrivacyOff)) => {
+                            let on = a == RemoteAction::PrivacyOn;
+                            let error = if !on {
+                                privacy_on = None;
+                                None
+                            } else if !perms.privacy {
+                                Some("privacy mode isn't allowed on that computer".to_string())
+                            } else if privacy_on.is_some() {
+                                None
+                            } else {
+                                match tokio::task::spawn_blocking(privacy::enable).await? {
+                                    Ok(g) => {
+                                        privacy_on = Some(g);
+                                        None
+                                    }
+                                    Err(err) => Some(format!("{err:#}")),
+                                }
+                            };
+                            let now = privacy_on.is_some();
+                            info!("{who}: privacy mode {}{}", if now { "on" } else { "off" }, error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default());
+                            audit(AuditEvent::Action { session: session.to_string(), action: crate::actions::name(a).into(), error: error.clone() });
+                            flag(&|i| i.privacy = now);
+                            ctl.force_full.store(true, Ordering::Release);
+                            tx.send(&Msg::PrivacyState { on: now, error }).await?;
+                        }
+                        Msg::Action(a) => {
+                            let allowed = match a {
+                                RemoteAction::CtrlAltDel => perms.input,
+                                RemoteAction::LockScreen => perms.input || perms.actions,
+                                _ => perms.actions,
+                            };
+                            if !allowed {
+                                tx.send(&Msg::ActionDone { action: a, error: Some("that isn't allowed in this session".into()) }).await?;
+                            } else if a == RemoteAction::CtrlAltDel && !crate::actions::ctrl_alt_del_is_sas() {
+                                // Typed as keys where there is no system service to do it for real.
+                                if let Some(inj) = &injector { inj.send(Msg::Action(a)) }
+                                let _ = act_tx.send((a, None));
+                            } else {
+                                info!("{who} asks: {}", crate::actions::name(a));
+                                let t = act_tx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let r = crate::actions::run(a);
+                                    let _ = t.send((a, r.err().map(|e| format!("{e:#}"))));
+                                });
+                            }
+                        }
+                        Msg::AudioOn(on) => {
+                            want_audio = on;
+                            if on {
+                                // Ask again after a failure: the sound server may be back.
+                                audio_failed = false;
+                            }
+                            update_audio!();
+                        }
+                        Msg::Recording { on, file, seconds } => {
+                            if perms.recording {
+                                info!("{who} {} recording this session ({file})", if on { "started" } else { "stopped" });
+                                audit(AuditEvent::Recording { session: session.to_string(), file: format!("{file} (on the controller)"), seconds, start: on });
+                                flag(&|i| i.recording = on);
+                            }
+                        }
                         Msg::Clipboard(t) => if perms.clipboard { crate::clipboard::set(t) },
                         Msg::Chat(t) => if perms.chat {
                             info!("chat from {who}: {t}");
@@ -458,6 +605,14 @@ async fn serve(
         Ok(())
     }
     .await;
+    drop(audio_cap);
+    drop(privacy_on);
+    if let Some(r) = rec {
+        let name = r.file_name();
+        let (path, took) = r.finish();
+        info!("recording saved: {}", path.display());
+        audit(AuditEvent::Recording { session: session.to_string(), file: name, seconds: took.as_secs(), start: false });
+    }
     ctl.stop.store(true, Ordering::Release);
     drop(frame_rx);
     let _ = tx.send(&Msg::Bye("session ended".into())).await;

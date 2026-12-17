@@ -430,6 +430,9 @@ impl Db {
         crate::store::migrate(c)?;
         // Round 5: single sign-on, LDAP and email.
         crate::idp::store::migrate(c)?;
+        // Round 6: relay nodes.
+        crate::relays::migrate(c)?;
+    crate::custom::migrate(c)?;
         Ok(())
     }
 

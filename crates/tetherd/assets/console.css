@@ -359,3 +359,41 @@ textarea.mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberati
 .row.bottom > .field { margin-bottom: 0; }
 .row.bottom > .btn { margin-bottom: 8px; }
 form.gap { margin-top: 16px; }
+
+/* Custom clients: accent swatches and logo */
+.swatches { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 12px; }
+.swatches label { display: flex; align-items: center; gap: 6px; cursor: pointer; padding: 4px 10px 4px 6px; border-radius: 16px; border: 1px solid var(--outline-variant); font-size: 13px; }
+.swatches label:has(input:checked) { border: 2px solid var(--primary); padding: 3px 9px 3px 5px; }
+.swatches input { margin: 0; accent-color: var(--primary); }
+img.swatch { width: 18px; height: 18px; border-radius: 50%; vertical-align: middle; flex: none; }
+img.logo-preview { max-width: 160px; max-height: 64px; display: block; margin: 4px 0 8px; border-radius: 8px; background: var(--surface-container); padding: 6px; }
+input[type=file] { font: inherit; font-size: 14px; margin: 4px 0; color: var(--on-surface-variant); }
+.downloads { display: flex; flex-wrap: wrap; gap: 6px; }
+.downloads a.btn { height: 32px; padding: 0 12px; font-size: 13px; }
+.cards.wide-first { grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr); }
+@media (max-width: 900px) { .cards.wide-first { grid-template-columns: 1fr; } }
+
+/* Web client (/web/) */
+[hidden] { display: none !important; }
+.web-client { display: flex; flex-direction: column; gap: 16px; }
+.web-connect { max-width: 640px; }
+.web-client.connecting .web-connect, .web-client.live .web-connect { display: none; }
+.web-msg { margin: 8px 0 0; color: var(--error); }
+.web-msg:empty { display: none; }
+.web-session { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.web-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 12px;
+  border-radius: 16px; background: var(--surface-container); }
+.web-bar input[type=text], .web-bar input[type=password] { flex: 1; min-width: 160px; }
+label.check.compact { min-height: 32px; gap: 8px; }
+.web-bar .grow { flex: 1; }
+.web-screen { position: relative; display: flex; justify-content: center; align-items: flex-start;
+  background: #000; border-radius: 12px; overflow: hidden; min-height: 240px; }
+.web-screen canvas { display: block; width: auto; height: auto; max-width: 100%; max-height: calc(100vh - 250px);
+  outline: none; cursor: default; }
+.web-screen:fullscreen { max-height: none; border-radius: 0; align-items: center; }
+.web-screen:fullscreen canvas { max-height: 100vh; width: auto; }
+.web-client.view-only .web-screen canvas { cursor: not-allowed; }
+.web-client.view-only .web-type, .web-client.view-only #w-cad { display: none; }
+.web-client.connecting .web-screen::after { content: "Connecting…"; position: absolute; inset: 0; display: grid;
+  place-items: center; color: #fff; background: rgba(0, 0, 0, .55); font-size: 16px; }
+.web-anon { max-width: 1200px; margin: 0 auto; padding: 24px; }

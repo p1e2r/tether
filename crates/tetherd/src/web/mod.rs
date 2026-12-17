@@ -8,11 +8,15 @@
 //! destructive actions; everything works without it.
 
 mod control;
+mod custom;
 mod identity;
 mod pages;
+mod relays;
 mod settings;
 mod sso;
+mod webclient;
 pub mod view;
+pub use custom::attachment;
 
 use crate::{
     auth,
@@ -63,6 +67,19 @@ pub fn routes() -> Router<Shared> {
         .route("/settings/ldap/test", post(settings::ldap_test))
         .route("/settings/email", get(settings::email).post(settings::email_save))
         .route("/settings/email/test", post(settings::email_test))
+        .route("/settings/relays", get(relays::list).post(relays::create))
+        .route("/settings/relays/builtin", post(relays::builtin))
+        .route("/settings/relays/{id}", get(relays::edit).post(relays::save))
+        .route("/settings/relays/{id}/{action}", post(relays::action))
+        .route("/settings/clients", get(custom::list).post(custom::create))
+        .route("/settings/clients/{id}", get(custom::edit).post(custom::save))
+        .route("/settings/clients/{id}/delete", post(custom::delete))
+        .route("/settings/clients/{id}/download/{os}", get(custom::download))
+        .route("/settings/web", get(webclient::settings).post(webclient::settings_save))
+        .route("/web", get(webclient::redirect))
+        .route("/web/", get(webclient::index))
+        .route("/web/app.js", get(webclient::app_js))
+        .route("/web/assets/{file}", get(webclient::asset))
         .route("/logout", post(pages::logout))
         .route("/devices", get(pages::devices))
         .route("/devices/bulk", post(control::devices_bulk))

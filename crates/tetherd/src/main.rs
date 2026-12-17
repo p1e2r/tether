@@ -7,6 +7,9 @@
 //! * `/api/...`             REST API (`Authorization: Bearer tth_...`), see README
 //! * `WS   /ws/rendezvous`  devices register and request sessions
 //! * `WS   /ws/relay?t=..`  relay for end-to-end encrypted session traffic
+//!
+//! `tetherd relay` (or `TETHER_MODE=relay`) runs a relay node instead: only
+//! `/ws/relay` and `/api/health`, see `relays`.
 
 mod access;
 mod actions;
@@ -17,9 +20,12 @@ mod idp;
 mod login;
 mod policy;
 mod relay;
+mod relays;
+mod custom;
 mod rendezvous;
 mod store;
 mod web;
+mod webclient;
 
 use axum::{
     extract::Request,
@@ -45,13 +51,19 @@ pub struct AppState {
     pub cfg: Config,
     pub db: db::Db,
     pub hub: rendezvous::Hub,
-    pub relay: relay::Relay,
+    pub relay: Arc<relay::Relay>,
+    /// Relay nodes' health (distributed relays).
+    pub relays: relays::Registry,
     /// Failed logins, per user and per IP address.
     pub limiter: auth::Limiter,
     /// Small rate limits (ID changes, audit events, token creation).
     pub throttle: auth::Throttle,
     /// Sign-in providers: HTTP client and discovery cache.
     pub idp: idp::Runtime,
+    /// Signs custom clients' provisioning files (`<data>/provision_key`).
+    pub provision_key: ed25519_dalek::SigningKey,
+    /// Tickets for the browser client at `/web/`.
+    pub web: webclient::Tickets,
 }
 
 impl AppState {
@@ -64,6 +76,24 @@ impl AppState {
 }
 
 pub type Shared = Arc<AppState>;
+
+/// A server state for unit tests: an in-memory database, a scratch data folder.
+#[cfg(test)]
+pub fn test_state() -> Shared {
+    let data_dir = std::env::temp_dir().join(format!("tetherd-test-{}", tether_proto::crypto::random_token()));
+    Arc::new(AppState {
+        cfg: Config { bind: SocketAddr::from(([127, 0, 0, 1], 0)), data_dir, public_url: None, relay_secret: "test".into() },
+        db: db::Db::open(std::path::Path::new(":memory:")).unwrap(),
+        hub: rendezvous::Hub::default(),
+        relay: Arc::new(relay::Relay::default()),
+        relays: relays::Registry::default(),
+        limiter: auth::Limiter::default(),
+        throttle: auth::Throttle::default(),
+        idp: idp::Runtime::default(),
+        provision_key: ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+        web: webclient::Tickets::default(),
+    })
+}
 
 fn load_config() -> anyhow::Result<Config> {
     let data_dir = PathBuf::from(std::env::var("TETHER_DATA").unwrap_or_else(|_| "./data".into()));
@@ -166,6 +196,16 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
+    let mode = std::env::args().nth(1).or_else(|| std::env::var("TETHER_MODE").ok()).unwrap_or_default();
+    match mode.as_str() {
+        "relay" => return relays::run_node().await,
+        "" | "server" => {}
+        "-h" | "--help" | "help" => {
+            println!("tetherd {}\n\nUsage:\n  tetherd           the server (rendezvous, relay, web console, API)\n  tetherd relay     a relay node (needs TETHER_RELAY_KEY and TETHER_SERVER)\n\nSee the README for the environment variables.", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        other => anyhow::bail!("unknown mode {other:?}: use `tetherd` or `tetherd relay`"),
+    }
     let cfg = load_config()?;
     let db = db::Db::open(&cfg.data_dir.join("tether.db"))?;
     // The database holds password hashes and session data: owner only.
@@ -175,14 +215,18 @@ async fn main() -> anyhow::Result<()> {
         let _ = std::fs::set_permissions(cfg.data_dir.join(f), std::fs::Permissions::from_mode(0o600));
     }
     let bind = cfg.bind;
+    let provision_key = custom::load_key(&cfg.data_dir)?;
     let st: Shared = Arc::new(AppState {
         cfg,
         db,
         hub: rendezvous::Hub::default(),
-        relay: relay::Relay::default(),
+        relay: Arc::new(relay::Relay::default()),
+        relays: relays::Registry::default(),
         limiter: auth::Limiter::default(),
         throttle: auth::Throttle::default(),
         idp: idp::Runtime::default(),
+        provision_key,
+        web: webclient::Tickets::default(),
     });
     first_admin(&st)?;
     let app = Router::new()
@@ -196,9 +240,7 @@ async fn main() -> anyhow::Result<()> {
     info!("tetherd {} listening on {bind}", env!("CARGO_PKG_VERSION"));
     let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(relays::shutdown_signal())
         .await?;
     Ok(())
 }

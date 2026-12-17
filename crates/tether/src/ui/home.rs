@@ -2,7 +2,7 @@
 //! connect box and known computers) and the settings page.
 
 use super::{
-    Windows,
+    Windows, brand,
     theme::{Pref, Theme, c, ca, font, peer_color, shape, tag_color, theme},
     widgets::{
         Btn, HasMenu, MONO, Menu, MenuItem, Submit, TextField, button, checkbox, close_button, dialog, icon, icon_button, icon_filled,
@@ -146,6 +146,10 @@ pub struct MainWindow {
     book: Which,
     /// The person picked it (else "My address book" once logged in).
     book_chosen: bool,
+    /// The system service, as last read (Settings › General).
+    service: Option<crate::service::Status>,
+    /// Installing or removing it.
+    service_busy: bool,
 }
 
 impl HasMenu for MainWindow {
@@ -222,7 +226,56 @@ impl MainWindow {
             sso_cancel: Default::default(),
             book: Which::Local,
             book_chosen: false,
+            service: None,
+            service_busy: false,
         }
+    }
+
+    // --- system service --------------------------------------------------------
+
+    fn refresh_service(&mut self, cx: &mut Context<Self>) {
+        let job = self.core.rt.spawn_blocking(crate::service::status);
+        cx.spawn(async move |this, cx| {
+            if let Ok(st) = job.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.service = Some(st);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_service(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.service_busy {
+            return;
+        }
+        self.service_busy = true;
+        let job = self.core.rt.spawn_blocking(move || -> anyhow::Result<String> {
+            #[cfg(windows)]
+            {
+                crate::service::run_elevated(if on { "install" } else { "uninstall" })?;
+                Ok(String::new())
+            }
+            #[cfg(not(windows))]
+            {
+                if on { crate::service::install() } else { crate::service::uninstall() }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.service_busy = false;
+                match r {
+                    Ok(Ok(_)) => this.toast(if on { "Tether now starts with the system" } else { "The service was removed" }, cx),
+                    Ok(Err(e)) => this.toast(format!("{e:#}"), cx),
+                    Err(_) => {}
+                }
+                this.refresh_service(cx);
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     // --- account and ID ------------------------------------------------------
@@ -553,7 +606,7 @@ impl MainWindow {
                 }
             }
             (true, None) => {
-                let (w, h) = (320., 520.);
+                let (w, h) = (320., 600.);
                 let bounds = match cx.primary_display() {
                     Some(d) => {
                         let b = d.bounds();
@@ -565,7 +618,7 @@ impl MainWindow {
                 let task = cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        titlebar: Some(TitlebarOptions { title: Some("Tether: Connection".into()), ..Default::default() }),
+                        titlebar: Some(TitlebarOptions { title: Some(format!("{}: Connection", brand::name()).into()), ..Default::default() }),
                         window_min_size: Some(size(px(280.), px(420.))),
                         ..Default::default()
                     },
@@ -615,6 +668,10 @@ impl MainWindow {
     }
 
     fn open_settings(&mut self, section: Section, cx: &mut Context<Self>) {
+        if self.core.cfg().settings_hidden() {
+            self.toast("Settings are managed by your organization", cx);
+            return;
+        }
         self.settings_open = true;
         self.page = Page::Settings;
         self.section = section;
@@ -766,7 +823,7 @@ impl MainWindow {
             .bg(c(t.pane))
             .border_b_1()
             .border_color(c(t.border))
-            .child(div().px_4().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::BOLD).text_color(c(t.accent)).child("tether"))
+            .child(div().px_4().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::BOLD).text_color(c(t.accent)).child(if brand::custom() { brand::name() } else { "tether".into() }))
             .child(tab(t, "tab-home", "house", "Home", self.page == Page::Home).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.page = Page::Home;
                 cx.notify();
@@ -831,8 +888,10 @@ impl MainWindow {
                                             this.toast("Copied", cx);
                                         }),
                                         MenuItem::new("Change ID", |this: &mut Self, window, cx| this.open_change_id(window, cx)),
-                                        MenuItem::new("Settings", |this: &mut Self, _, cx| this.open_settings(Section::General, cx)),
-                                    ],
+                                    ]
+                                    .into_iter()
+                                    .chain((!this.core.cfg().settings_hidden()).then(|| MenuItem::new("Settings", |this: &mut Self, _, cx| this.open_settings(Section::General, cx))))
+                                    .collect(),
                                 });
                                 cx.notify();
                             }))),
@@ -900,8 +959,18 @@ impl MainWindow {
             .bg(c(t.pane))
             .flex()
             .flex_col()
-            // Logo spot (the plain name until there is a logo).
-            .child(div().pt(px(26.)).pl(px(20.)).text_size(px(28.)).font_weight(FontWeight::BOLD).text_color(c(t.accent)).child("tether"))
+            // Logo spot: a custom client's logo, else its name.
+            .child(match brand::logo() {
+                Some(logo) => div().pt(px(22.)).pl(px(20.)).pr(px(16.)).child(gpui::img(logo).max_w(px(164.)).max_h(px(48.)).object_fit(gpui::ObjectFit::Contain)),
+                None => div()
+                    .pt(px(26.))
+                    .pl(px(20.))
+                    .pr(px(12.))
+                    .text_size(px(if brand::custom() { 22. } else { 28. }))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(c(t.accent))
+                    .child(if brand::custom() { brand::name() } else { "tether".into() }),
+            })
             .child(
                 div()
                     .pl(px(20.))
@@ -912,10 +981,14 @@ impl MainWindow {
                     .flex_col()
                     .gap(px(10.))
                     .child(div().text_size(px(font::TITLE_LARGE)).text_color(c(t.text)).child("Your Desktop"))
-                    .child(div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child("Your desktop can be accessed with this ID and password.")),
+                    .child(div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child(if self.core.host_mode {
+                        "Your desktop can be accessed with this ID and password."
+                    } else {
+                        "Another Tether process (the service or tether host) shares this desktop. Connect with its permanent password."
+                    })),
             )
             .child(id_board)
-            .child(pw_board)
+            .when(self.core.host_mode, |d| d.child(pw_board))
             .when(cfg.permanent.is_some(), |d| {
                 d.child(
                     div()
@@ -1727,7 +1800,10 @@ impl MainWindow {
                 card = card.child(row("Not allowed in sessions", if off.is_empty() { "Nothing is held back".into() } else { off.join(", ") }));
             }
             if let Some(v) = m.record_incoming {
-                card = card.child(row("Record incoming sessions", if v { "Asked for (recording comes in a later version)".into() } else { "No".into() }));
+                card = card.child(row("Record incoming sessions", if v { "Yes, into the Recordings folder".into() } else { "No".into() }));
+            }
+            if let Some(v) = m.allow_privacy {
+                card = card.child(row("Privacy mode", if v { "Allowed".into() } else { "Not allowed".into() }));
             }
             if locked {
                 card = card.child(row("Settings", "Locked".into()));
@@ -1747,6 +1823,80 @@ impl MainWindow {
                     })));
                 }
                 body = body.child(card);
+                if self.service.is_none() && !self.service_busy {
+                    self.service_busy = true;
+                    let job = self.core.rt.spawn_blocking(crate::service::status);
+                    cx.spawn(async move |this, cx| {
+                        let st = job.await.unwrap_or_default();
+                        let _ = this.update(cx, |this, cx| {
+                            this.service_busy = false;
+                            this.service = Some(st);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                let st = self.service.clone().unwrap_or_default();
+                let how = if cfg!(target_os = "linux") {
+                    "A systemd user service shares this screen whenever you're logged in, without this window. It shares the X11 session you log in to; Wayland and the login screen aren't supported."
+                } else if cfg!(target_os = "macos") {
+                    "A LaunchAgent shares this screen whenever you're logged in, without this window. macOS asks once for Screen Recording and Accessibility."
+                } else {
+                    "A Windows service shares this computer from the moment it starts, without this window. Windows asks for an administrator."
+                };
+                let state = if self.service_busy && self.service.is_some() {
+                    "Working…".to_string()
+                } else if !st.installed {
+                    "Not installed.".to_string()
+                } else if st.running {
+                    "Installed and running. While this window is open, the app shares the screen instead; the service takes over again when you close it.".to_string()
+                } else {
+                    "Installed, not running right now.".to_string()
+                };
+                let svc = Self::card(t, "Start with the system")
+                    .child(
+                        checkbox(t, "service", "Run as a service (unattended access)", st.installed)
+                            .disabled(self.service_busy || locked)
+                            .on_change(cx.listener(|this, on: &CheckboxState, _, cx| this.set_service(*on == CheckboxState::Checked, cx))),
+                    )
+                    .child(muted(how.into()))
+                    .child(muted(state))
+                    .when(!self.core.host_mode, |d| {
+                        d.child(muted("Another Tether process (the service or `tether host`) is sharing this computer right now, so this window only connects to others.".into()))
+                    })
+                    .when(cfg.permanent.is_none(), |d| d.child(muted("Set a permanent password (Security) to connect when nobody is here.".into())));
+                body = body.child(svc);
+                let rec_dir = crate::recording::dir();
+                let recs = Self::card(t, "Recordings")
+                    .child(muted("Sessions you record (the Record button in a session's toolbar) are saved here. Recordings play in Tether and export to an AVI video.".into()))
+                    .when(cfg.record_incoming(), |d| d.child(muted("Your organization asks this computer to record incoming sessions; they are saved here too.".into())))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(shape::SMALL))
+                            .bg(c(t.surface_highest))
+                            .text_size(px(font::BODY_SMALL))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(rec_dir.display().to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(button(t, "rec-open-folder", "Open folder", Btn::Outline).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if let Err(e) = crate::recording::open_folder(&crate::recording::dir()) {
+                                    this.toast(format!("{e:#}"), cx);
+                                }
+                            })))
+                            .child(button(t, "rec-show", "Show recordings", Btn::Primary).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                super::open_recordings(cx);
+                            }))),
+                    );
+                body = body.child(recs);
             }
             Section::Security => {
                 let mut approve = Self::card(t, "Accept incoming connections");
@@ -1953,6 +2103,15 @@ impl MainWindow {
                         .child(div().w(px(120.)).text_color(c(t.muted)).child(k.to_string()))
                         .child(div().flex_1().text_color(c(t.text)).child(v))
                 };
+                let provisioned = cfg.provision_key.as_deref().and_then(|k| hex::decode(k).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok());
+                if let Some(k) = provisioned {
+                    body = body.child(
+                        Self::card(t, &format!("{} settings", brand::name()))
+                            .child(row("Server", cfg.server.clone()).font_family(MONO))
+                            .child(row("Signed by", tether_proto::config::key_fingerprint(&k)).font_family(MONO))
+                            .child(row("Configuration", cfg.provision.client.clone().unwrap_or_default())),
+                    );
+                }
                 body = body.child(
                     Self::card(t, "About tether")
                         .child(row("Version", env!("CARGO_PKG_VERSION").into()))

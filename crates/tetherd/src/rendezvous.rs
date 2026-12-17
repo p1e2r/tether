@@ -80,6 +80,8 @@ struct Asker {
     kind: SessionKind,
     /// Why access control let them in, for the audit log.
     why: String,
+    /// The relay the session was sent through.
+    relay: String,
 }
 
 struct Pending {
@@ -104,6 +106,8 @@ pub struct LiveSession {
     pub kind: String,
     /// Straight over the local network, not through this server's relay.
     pub direct: bool,
+    /// The relay it was sent through ("This server" or a relay node's name).
+    pub relay: String,
     pub started: u64,
 }
 
@@ -248,6 +252,8 @@ struct Me {
     pubkey: Option<Vec<u8>>,
     name: String,
     account: Option<Account>,
+    /// A browser at `/web/` (`WebHello`): it may only connect out.
+    web: bool,
 }
 
 enum Flow {
@@ -271,7 +277,7 @@ async fn handle(st: Shared, sock: WebSocket, ip: String, base: String) -> anyhow
         let _ = sink.close().await;
     });
 
-    let mut me = Me { id: None, pubkey: None, name: String::new(), account: None };
+    let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false };
     let result = async {
         loop {
             let msg = tokio::select! {
@@ -377,6 +383,10 @@ fn on_message(
     base: &str,
     m: ToServer,
 ) -> anyhow::Result<Flow> {
+    if me.web && !matches!(m, ToServer::Ping(_) | ToServer::Connect { .. }) {
+        let _ = tx.send(FromServer::Error("not for a web browser's connection".into()));
+        return Ok(Flow::Close);
+    }
     match m {
         ToServer::Register { uuid, secret, pubkey, hostname, os, username, version, direct_addrs, account_token } => {
             if uuid.is_empty() || uuid.len() > 64 || secret.len() < 16 || pubkey.len() != 32 {
@@ -430,8 +440,32 @@ fn on_message(
             me.account = account_token.as_deref().and_then(|t| bind_account(st, None, t));
             let _ = tx.send(FromServer::HelloOk { account: me.account.as_ref().map(|a| a.name.clone()) });
         }
+        ToServer::WebHello { ticket, pubkey } => {
+            // Only as a connection's first and only hello.
+            if me.id.is_some() || !me.name.is_empty() || pubkey.len() != 32 || ticket.len() > 128 {
+                let _ = tx.send(FromServer::Error("invalid web hello".into()));
+                return Ok(Flow::Close);
+            }
+            match crate::webclient::redeem(st, &ticket) {
+                Ok(account) => {
+                    me.web = true;
+                    me.name = "Web browser".into();
+                    me.pubkey = Some(pubkey);
+                    me.account = account;
+                    let _ = tx.send(FromServer::HelloOk { account: me.account.as_ref().map(|a| a.name.clone()) });
+                }
+                Err(e) => {
+                    let _ = tx.send(FromServer::Error(e));
+                    return Ok(Flow::Close);
+                }
+            }
+        }
         ToServer::Ping(n) => {
             let _ = tx.send(FromServer::Pong(n));
+        }
+        ToServer::Connect { req, target, kind } if me.web && !st.throttle.allow(&format!("web-connect:{ip}"), 30, 600, crate::now()) => {
+            let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::Denied("Too many attempts from this address; wait a few minutes".into()) });
+            let _ = (target, kind);
         }
         ToServer::Connect { req, target, kind } => connect(st, tx, me, ip, base, req, target, kind)?,
         ToServer::Accepted { session } => {
@@ -515,6 +549,12 @@ fn on_message(
                 }
             };
             let _ = tx.send(FromServer::SsoStarted { req, result });
+        }
+        ToServer::Enroll { token } => {
+            let Some(id) = me.id.clone() else { return Ok(Flow::Continue) };
+            if st.throttle.allow(&format!("enroll:{id}"), 5, 600, crate::now()) {
+                crate::custom::enroll(st, &id, &token);
+            }
         }
         ToServer::SsoPoll { req, poll } => {
             let result = sso_poll(st, me, ip, &poll);
@@ -710,6 +750,7 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         controller: Controller { id: me.id.clone(), name: me.name.clone(), user: me.account.as_ref().map(|a| a.name.clone()), ip: ip.to_string() },
         kind,
         why: String::new(),
+        relay: String::new(),
     };
     let Some(target) = tether_proto::id::normalize(&target) else {
         let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::NotFound });
@@ -746,7 +787,10 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
     asker.why = why;
     // The device applies its strategy's permissions too; sending them
     // intersected keeps an old device honest.
-    let perms = role.intersect(strategy.perms.unwrap_or(Permissions::ALL));
+    let mut perms = role.intersect(strategy.perms.unwrap_or(Permissions::ALL));
+    if strategy.allow_privacy == Some(false) {
+        perms.privacy = false;
+    }
     let preauthorized = granted && facts.dev.managed() && me.account.is_some() && strategy.preauthorized == Some(true);
     let online = st.hub.online.lock().unwrap();
     let Some(host) = online.get(&target) else {
@@ -757,9 +801,13 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
     };
     let session = tether_proto::crypto::random_token();
     let now = crate::now();
-    let url = format!("{base}/ws/relay");
-    let host_relay = RelayInfo { url: url.clone(), token: relay_token::issue(&st.cfg.relay_secret, &format!("{session}:h"), now, RELAY_TTL) };
-    let ctl_relay = RelayInfo { url, token: relay_token::issue(&st.cfg.relay_secret, &format!("{session}:c"), now, RELAY_TTL) };
+    // The relay nearest the host (or the least busy), else this server's own.
+    let preferred = st.db.device_relay(&target).ok().flatten();
+    let relay = crate::relays::pick(st, base, &host.ip, ip, preferred);
+    let url = format!("{}/ws/relay", relay.base);
+    let host_relay = RelayInfo { url: url.clone(), token: relay_token::issue_for(&relay.secret, &relay.token_id, &format!("{session}:h"), now, RELAY_TTL) };
+    let ctl_relay = RelayInfo { url, token: relay_token::issue_for(&relay.secret, &relay.token_id, &format!("{session}:c"), now, RELAY_TTL) };
+    asker.relay = relay.name.clone();
     let _ = host.tx.send(FromServer::Incoming {
         session: session.clone(),
         relay: host_relay,
@@ -770,7 +818,7 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         controller_pubkey: me.pubkey.clone(),
     });
     drop(online);
-    info!("session {}: {:?} -> {target} ({kind:?})", &session[..8], me.id);
+    info!("session {}: {:?} -> {target} ({kind:?}) via relay {}", &session[..8], me.id, relay.name);
     st.hub.pending.lock().unwrap().insert(session.clone(), Pending { ctl: tx.clone(), req, relay: ctl_relay, host_id: target, asker });
     let st2 = st.clone();
     tokio::spawn(async move {
@@ -817,6 +865,7 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 ip: ip.clone(),
                 kind: kind_name(kind).into(),
                 direct,
+                relay: if direct { String::new() } else { asked.as_ref().map(|a| a.relay.clone()).unwrap_or_default() },
                 started: crate::now(),
             };
             {
@@ -833,7 +882,11 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 user: user.unwrap_or_default(),
                 ip,
                 session,
-                detail: format!("{}{}", kind_name(kind), if direct { ", direct (LAN)" } else { "" }),
+                detail: match (&asked, direct) {
+                    (_, true) => format!("{}, direct (LAN)", kind_name(kind)),
+                    (Some(a), false) if !a.relay.is_empty() && a.relay != "This server" => format!("{}, relay {}", kind_name(kind), a.relay),
+                    _ => kind_name(kind).to_string(),
+                },
                 ..Default::default()
             });
         }
@@ -876,6 +929,36 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
         AuditEvent::Alarm { kind, detail } => {
             st.audit(NewAudit { category: "alarm", action: kind, device_id: host_id.into(), detail, ..Default::default() });
         }
+        AuditEvent::Recording { session, file, seconds, start } => {
+            let l = live(&session);
+            st.audit(NewAudit {
+                category: "conn",
+                action: if start { "recording_start" } else { "recording_end" }.into(),
+                device_id: host_id.into(),
+                peer_id: l.as_ref().map(|l| l.controller_id.clone().unwrap_or_else(|| l.controller_name.clone())).unwrap_or_default(),
+                user: l.as_ref().and_then(|l| l.user.clone()).unwrap_or_default(),
+                ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
+                session,
+                detail: cut(&file, 200),
+                seconds: (!start).then_some(seconds as i64),
+                ..Default::default()
+            });
+        }
+        AuditEvent::Action { session, action, error } => {
+            let l = live(&session);
+            let action: String = action.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(32).collect();
+            st.audit(NewAudit {
+                category: "conn",
+                action: if action.is_empty() { "action".into() } else { action },
+                device_id: host_id.into(),
+                peer_id: l.as_ref().map(|l| l.controller_id.clone().unwrap_or_else(|| l.controller_name.clone())).unwrap_or_default(),
+                user: l.as_ref().and_then(|l| l.user.clone()).unwrap_or_default(),
+                ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
+                session,
+                detail: error.map(|e| format!("failed: {}", cut(&e, 200))).unwrap_or_default(),
+                ..Default::default()
+            });
+        }
         AuditEvent::Tunnel { session, host, port } => {
             let l = live(&session);
             st.audit(NewAudit {
@@ -891,6 +974,10 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
             });
         }
     }
+}
+
+fn cut(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
 }
 
 /// Only the host the session was meant for can answer it.

@@ -1,0 +1,31 @@
+[package]
+name = "tether-web"
+description = "Tether's web client: controls a computer from a browser (WebAssembly)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The protocol without its async network transports.
+tether-proto = { path = "../tether-proto", default-features = false }
+anyhow.workspace = true
+hex.workspace = true
+
+# Browser bindings, only for the WebAssembly build: natively this crate is the
+# session's state machine, tested with `cargo test`.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+# Randomness from the browser's crypto.getRandomValues (keys, nonces).
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+web-sys = { version = "0.3", features = [
+  "BinaryType", "Blob", "BlobPropertyBag", "CanvasRenderingContext2d", "ClipboardEvent", "CloseEvent", "DataTransfer",
+  "Document", "DomRect", "DomTokenList", "Element", "Event", "EventTarget", "FocusEvent", "HtmlButtonElement", "HtmlCanvasElement",
+  "HtmlElement", "HtmlFormElement", "HtmlInputElement", "ImageBitmap", "KeyboardEvent", "Location", "MessageEvent", "MouseEvent",
+  "Storage", "WebSocket", "WheelEvent", "Window", "console",
+] }

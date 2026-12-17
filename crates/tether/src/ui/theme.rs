@@ -125,8 +125,12 @@ fn build(dark: bool) -> Theme {
     }
 }
 
-/// The Material Baseline scheme, light or dark.
+/// The Material Baseline scheme, light or dark; a custom client's from its
+/// accent color.
 pub fn scheme(dark: bool) -> Scheme {
+    if let Some(seed) = super::brand::accent() {
+        return gpui_kit_material::color::dynamic::SeedScheme::new(seed).dark(dark).scheme();
+    }
     ThemeId::Baseline.scheme(if dark { ThemeMode::Dark } else { ThemeMode::Light }, Contrast::Standard)
 }
 

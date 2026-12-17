@@ -15,6 +15,7 @@ pub enum Nav {
     Access,
     Strategies,
     Books,
+    Web,
     Settings,
     Account,
 }
@@ -159,6 +160,7 @@ pub fn frame(f: Frame, body: Markup) -> Markup {
                                 (dest(Nav::Strategies, "/strategies", "tune", "Strategies"))
                             }
                             (dest(Nav::Books, "/books", "contacts", "Address books"))
+                            (dest(Nav::Web, "/web/", "desktop", "Web client"))
                             @if f.admin { (dest(Nav::Settings, "/settings", "settings", "Settings")) }
                             (dest(Nav::Account, "/account", "account", "Account"))
                         }

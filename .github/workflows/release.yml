@@ -26,7 +26,7 @@ env:
     libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shm0-dev
     libxcb-xkb-dev libxrandr-dev libxi-dev libxtst-dev libxdo-dev libegl-dev
     libgbm-dev libdbus-1-dev libpipewire-0.3-dev libfontconfig-dev
-    libfreetype-dev libssl-dev libvulkan1
+    libfreetype-dev libssl-dev libvulkan1 libasound2-dev cmake
 
 jobs:
   version:
@@ -56,8 +56,14 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p tether -p tetherd
+      - name: Web client
+        run: sh packaging/web/build.sh "$PWD/target/web"
+        env:
+          CARGO_LOCKED: --locked
       - name: Package
         run: |
           mkdir -p dist
@@ -68,6 +74,7 @@ jobs:
           srv=tetherd-$VERSION-linux-x86_64
           mkdir -p $srv
           cp target/release/tetherd LICENSE $srv/
+          cp -r target/web $srv/web
           tar czf dist/$srv.tar.gz $srv
       - uses: actions/upload-artifact@v4
         with:

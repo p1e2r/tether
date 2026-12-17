@@ -1,0 +1,589 @@
+//! The browser glue: the `/web/` page's form and session view, the two
+//! WebSockets, the canvas, mouse and keyboard. All decisions are in
+//! `machine`; this only moves bytes and pixels.
+
+use crate::machine::{Action, Options, Session};
+use std::{
+    cell::RefCell,
+    collections::{HashSet, VecDeque},
+    rc::Rc,
+};
+use tether_proto::msg::{Key, MouseButton, Msg, RemoteAction, Tile};
+use wasm_bindgen::{prelude::*, JsCast};
+use wasm_bindgen_futures::{spawn_local, JsFuture};
+use web_sys::{
+    BinaryType, Blob, CanvasRenderingContext2d, ClipboardEvent, CloseEvent, Document, Element, HtmlCanvasElement, HtmlInputElement,
+    ImageBitmap, KeyboardEvent, MessageEvent, MouseEvent, WebSocket, WheelEvent,
+};
+
+struct Frame {
+    seq: u32,
+    width: u32,
+    height: u32,
+    tiles: Vec<Tile>,
+}
+
+#[derive(Default)]
+struct State {
+    session: Option<Session>,
+    rv: Option<WebSocket>,
+    relay: Option<WebSocket>,
+    frames: VecDeque<Frame>,
+    drawing: bool,
+    /// Keys held down here, released if the canvas loses focus.
+    held: HashSet<String>,
+    /// Ctrl/Cmd+V was pressed: the paste event brings the text.
+    paste_pending: bool,
+    last_move: (i32, i32),
+    wheel: (f64, f64),
+    /// Bumped per session, so callbacks of an old one do nothing.
+    epoch: u32,
+}
+
+type Shared = Rc<RefCell<State>>;
+
+struct Ui {
+    doc: Document,
+    root: Element,
+    canvas: HtmlCanvasElement,
+    ctx: CanvasRenderingContext2d,
+}
+
+thread_local! {
+    static UI: RefCell<Option<Rc<Ui>>> = const { RefCell::new(None) };
+}
+
+fn ui() -> Rc<Ui> {
+    UI.with(|u| u.borrow().clone()).expect("started")
+}
+
+fn el(id: &str) -> Option<Element> {
+    ui().doc.get_element_by_id(id)
+}
+
+fn input(id: &str) -> Option<HtmlInputElement> {
+    el(id).and_then(|e| e.dyn_into().ok())
+}
+
+fn set_text(id: &str, t: &str) {
+    if let Some(e) = el(id) {
+        e.set_text_content(Some(t));
+    }
+}
+
+fn show(id: &str, on: bool) {
+    if let Some(e) = el(id) {
+        if on {
+            let _ = e.remove_attribute("hidden");
+        } else {
+            let _ = e.set_attribute("hidden", "");
+        }
+    }
+}
+
+fn on<E: JsCast + 'static>(target: &web_sys::EventTarget, ev: &str, mut f: impl FnMut(E) + 'static) {
+    let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| f(e.unchecked_into::<E>()));
+    let _ = target.add_event_listener_with_callback(ev, cb.as_ref().unchecked_ref());
+    cb.forget();
+}
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+fn pinned(id: &str) -> Option<Vec<u8>> {
+    storage()?.get_item(&format!("tether.hostkey.{id}")).ok().flatten().and_then(|h| hex::decode(h).ok())
+}
+
+/// Called by the page's loader.
+#[wasm_bindgen]
+pub fn start() -> Result<(), JsValue> {
+    let win = web_sys::window().ok_or("no window")?;
+    let doc = win.document().ok_or("no document")?;
+    let root = doc.get_element_by_id("web").ok_or("no #web")?;
+    let canvas: HtmlCanvasElement = doc.get_element_by_id("w-canvas").ok_or("no canvas")?.dyn_into()?;
+    let ctx: CanvasRenderingContext2d = canvas.get_context("2d")?.ok_or("no 2d")?.dyn_into()?;
+    UI.with(|u| *u.borrow_mut() = Some(Rc::new(Ui { doc: doc.clone(), root, canvas: canvas.clone(), ctx })));
+    let st: Shared = Rc::new(RefCell::new(State::default()));
+
+    // The connect form.
+    if let Some(f) = el("w-connect") {
+        let st = st.clone();
+        on(&f, "submit", move |e: web_sys::Event| {
+            e.prevent_default();
+            connect(&st);
+        });
+    }
+    if let Some(b) = el("w-forget") {
+        on(&b, "click", move |_: MouseEvent| {
+            let id = input("w-id").map(|i| i.value()).unwrap_or_default();
+            if let (Some(s), Some(id)) = (storage(), tether_proto::id::normalize(&id)) {
+                let _ = s.remove_item(&format!("tether.hostkey.{id}"));
+            }
+            show("w-forget", false);
+            set_text("w-msg", "The old key is forgotten. Connect again to trust the computer's new key.");
+        });
+    }
+    // The password the host asked for.
+    if let Some(f) = el("w-pwform") {
+        let st = st.clone();
+        on(&f, "submit", move |e: web_sys::Event| {
+            e.prevent_default();
+            let pw = input("w-pw2").map(|i| i.value()).unwrap_or_default();
+            if let Some(i) = input("w-pw2") {
+                i.set_value("");
+            }
+            let acts = st.borrow_mut().session.as_mut().map(|s| s.password(&pw)).unwrap_or_default();
+            if !acts.is_empty() {
+                show("w-pwform", false);
+                status("Checking the password…");
+            }
+            run(&st, acts);
+        });
+    }
+    // The toolbar.
+    if let Some(c) = input("w-viewonly") {
+        let st = st.clone();
+        let c2 = c.clone();
+        on(&c, "change", move |_: web_sys::Event| {
+            if let Some(s) = st.borrow_mut().session.as_mut() {
+                s.set_view_only(c2.checked());
+            }
+            ui().root.class_list().toggle_with_force("view-only", c2.checked()).ok();
+        });
+    }
+    if let Some(b) = el("w-cad") {
+        let st = st.clone();
+        on(&b, "click", move |_: MouseEvent| {
+            send(&st, Msg::Action(RemoteAction::CtrlAltDel));
+            ui().canvas.focus().ok();
+        });
+    }
+    if let Some(f) = el("w-typeform") {
+        let st = st.clone();
+        on(&f, "submit", move |e: web_sys::Event| {
+            e.prevent_default();
+            if let Some(i) = input("w-type") {
+                let t = i.value();
+                if !t.is_empty() {
+                    send(&st, Msg::Text(t));
+                    i.set_value("");
+                }
+            }
+            ui().canvas.focus().ok();
+        });
+    }
+    if let Some(b) = el("w-full") {
+        on(&b, "click", move |_: MouseEvent| {
+            if let Some(w) = el("w-screen") {
+                let _ = w.request_fullscreen();
+            }
+            ui().canvas.focus().ok();
+        });
+    }
+    if let Some(b) = el("w-bye") {
+        let st = st.clone();
+        on(&b, "click", move |_: MouseEvent| {
+            let acts = st.borrow_mut().session.as_mut().map(|s| s.disconnect()).unwrap_or_default();
+            run(&st, acts);
+        });
+    }
+
+    // Mouse.
+    let target: &web_sys::EventTarget = canvas.as_ref();
+    {
+        let st = st.clone();
+        on(target, "mousemove", move |e: MouseEvent| {
+            let (x, y) = remote_xy(&e);
+            let same = st.borrow().last_move == (x, y);
+            if !same {
+                st.borrow_mut().last_move = (x, y);
+                send(&st, Msg::MouseMove { x, y });
+            }
+        });
+    }
+    for (ev, down) in [("mousedown", true), ("mouseup", false)] {
+        let st = st.clone();
+        on(target, ev, move |e: MouseEvent| {
+            e.prevent_default();
+            if down {
+                ui().canvas.focus().ok();
+            }
+            let button = match e.button() {
+                0 => MouseButton::Left,
+                1 => MouseButton::Middle,
+                2 => MouseButton::Right,
+                3 => MouseButton::Back,
+                4 => MouseButton::Forward,
+                _ => return,
+            };
+            let (x, y) = remote_xy(&e);
+            send(&st, Msg::MouseMove { x, y });
+            send(&st, Msg::MouseButton { button, down });
+        });
+    }
+    on(target, "contextmenu", move |e: MouseEvent| e.prevent_default());
+    {
+        let st = st.clone();
+        on(target, "wheel", move |e: WheelEvent| {
+            e.prevent_default();
+            // Lines, like the app (a pixel delta of 40 is about a line).
+            let k = match e.delta_mode() {
+                0 => 1.0 / 40.0,
+                1 => 1.0,
+                _ => 3.0,
+            };
+            let (dx, dy) = {
+                let mut s = st.borrow_mut();
+                s.wheel.0 += e.delta_x() * k;
+                s.wheel.1 += e.delta_y() * k;
+                let (dx, dy) = (s.wheel.0.trunc(), s.wheel.1.trunc());
+                s.wheel.0 -= dx;
+                s.wheel.1 -= dy;
+                (dx as i32, dy as i32)
+            };
+            if dx != 0 || dy != 0 {
+                send(&st, Msg::Scroll { dx, dy });
+            }
+        });
+    }
+
+    // Keyboard.
+    {
+        let st = st.clone();
+        on(target, "keydown", move |e: KeyboardEvent| {
+            if (e.ctrl_key() || e.meta_key()) && e.code() == "KeyV" {
+                // Let the browser paste; the paste event sends the text.
+                st.borrow_mut().paste_pending = true;
+                return;
+            }
+            e.prevent_default();
+            if let Some(k) = crate::keys::map(&e.code(), &e.key()) {
+                st.borrow_mut().held.insert(e.code());
+                send(&st, Msg::Key { key: k, down: true });
+            }
+        });
+    }
+    {
+        let st = st.clone();
+        on(target, "keyup", move |e: KeyboardEvent| {
+            e.prevent_default();
+            if e.code() == "KeyV" && st.borrow().paste_pending {
+                return;
+            }
+            if let Some(k) = crate::keys::map(&e.code(), &e.key()) {
+                st.borrow_mut().held.remove(&e.code());
+                send(&st, Msg::Key { key: k, down: false });
+            }
+        });
+    }
+    {
+        let st = st.clone();
+        on(target, "blur", move |_: web_sys::FocusEvent| {
+            let held: Vec<String> = st.borrow_mut().held.drain().collect();
+            for code in held {
+                if let Some(k) = crate::keys::map(&code, "") {
+                    send(&st, Msg::Key { key: k, down: false });
+                }
+            }
+        });
+    }
+    {
+        // Paste goes to the focused element and bubbles up to the document.
+        let st2 = st.clone();
+        on(doc.as_ref(), "paste", move |e: ClipboardEvent| {
+            let u = ui();
+            let c: &Element = u.canvas.as_ref();
+            if u.doc.active_element().is_some_and(|a| a == *c) {
+                paste(&st2, e);
+            }
+        });
+    }
+
+    // Prefill from the page (`/web/?id=...`).
+    if let Some(id) = ui().root.get_attribute("data-id").filter(|s| !s.is_empty()) {
+        if let Some(i) = input("w-id") {
+            i.set_value(&id);
+        }
+    }
+    show("w-loading", false);
+    show("w-connect", true);
+    Ok(())
+}
+
+fn paste(st: &Shared, e: ClipboardEvent) {
+    if !st.borrow().paste_pending && !st.borrow().session.as_ref().is_some_and(|s| s.live()) {
+        return;
+    }
+    e.prevent_default();
+    e.stop_propagation();
+    st.borrow_mut().paste_pending = false;
+    let text = e.clipboard_data().and_then(|d| d.get_data("text").ok()).unwrap_or_default();
+    if text.is_empty() {
+        return;
+    }
+    // Put the text on the other computer's clipboard, then press its paste keys.
+    let mac = st.borrow().session.as_ref().is_some_and(|s| s.host_os().contains("mac"));
+    let m = if mac { Key::Meta } else { Key::Control };
+    send(st, Msg::Clipboard(text));
+    for (key, down) in [(m, true), (Key::Char('v'), true), (Key::Char('v'), false), (m, false)] {
+        send(st, Msg::Key { key, down });
+    }
+}
+
+/// Where a mouse event is on the other computer's screen.
+fn remote_xy(e: &MouseEvent) -> (i32, i32) {
+    let c = &ui().canvas;
+    let r = c.get_bounding_client_rect();
+    if r.width() <= 0.0 || r.height() <= 0.0 {
+        return (0, 0);
+    }
+    let x = (e.client_x() as f64 - r.left()) * c.width() as f64 / r.width();
+    let y = (e.client_y() as f64 - r.top()) * c.height() as f64 / r.height();
+    (x.clamp(0.0, c.width().saturating_sub(1) as f64) as i32, y.clamp(0.0, c.height().saturating_sub(1) as f64) as i32)
+}
+
+fn status(t: &str) {
+    set_text("w-status", t);
+}
+
+fn send(st: &Shared, m: Msg) {
+    let acts = st.borrow_mut().session.as_mut().map(|s| s.input(m)).unwrap_or_default();
+    run(st, acts);
+}
+
+fn connect(st: &Shared) {
+    let id = input("w-id").map(|i| i.value()).unwrap_or_default();
+    let pw = input("w-pw").map(|i| i.value()).unwrap_or_default();
+    let view = input("w-view").is_some_and(|i| i.checked());
+    let ticket = ui().root.get_attribute("data-ticket").unwrap_or_default();
+    let target = tether_proto::id::normalize(&id).unwrap_or_default();
+    let session = Session::new(Options { ticket, target: id.clone(), password: pw, view_only: view, pinned: pinned(&target) });
+    show("w-forget", false);
+    set_text("w-msg", "");
+    set_text("w-title", &tether_proto::id::pretty(&target));
+    if let Some(c) = input("w-viewonly") {
+        c.set_checked(view);
+    }
+    ui().root.class_list().toggle_with_force("view-only", view).ok();
+    let epoch = {
+        let mut s = st.borrow_mut();
+        close_sockets(&mut s);
+        s.epoch += 1;
+        s.session = Some(session);
+        s.frames.clear();
+        s.held.clear();
+        s.epoch
+    };
+    show("w-connect", false);
+    show("w-session", true);
+    show("w-pwform", false);
+    ui().root.class_list().add_1("connecting").ok();
+    status("Connecting to the server…");
+    let loc = web_sys::window().unwrap().location();
+    let proto = if loc.protocol().unwrap_or_default() == "https:" { "wss:" } else { "ws:" };
+    let url = format!("{proto}//{}/ws/rendezvous", loc.host().unwrap_or_default());
+    match open_ws(st, &url, false, epoch) {
+        Ok(ws) => st.borrow_mut().rv = Some(ws),
+        Err(_) => ended(st, "Couldn't reach the server"),
+    }
+}
+
+fn open_ws(st: &Shared, url: &str, relay: bool, epoch: u32) -> Result<WebSocket, JsValue> {
+    let ws = WebSocket::new(url)?;
+    ws.set_binary_type(BinaryType::Arraybuffer);
+    let target: &web_sys::EventTarget = ws.as_ref();
+    {
+        let st = st.clone();
+        on(target, "open", move |_: web_sys::Event| {
+            if st.borrow().epoch != epoch {
+                return;
+            }
+            let acts = st.borrow_mut().session.as_mut().map(|s| if relay { s.relay_open() } else { s.rendezvous_open() }).unwrap_or_default();
+            run(&st, acts);
+        });
+    }
+    {
+        let st = st.clone();
+        on(target, "message", move |e: MessageEvent| {
+            if st.borrow().epoch != epoch {
+                return;
+            }
+            let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() else { return };
+            let b = js_sys::Uint8Array::new(&buf).to_vec();
+            let acts = st.borrow_mut().session.as_mut().map(|s| if relay { s.relay_message(&b) } else { s.rendezvous_message(&b) }).unwrap_or_default();
+            run(&st, acts);
+        });
+    }
+    {
+        let st = st.clone();
+        on(target, "close", move |_: CloseEvent| {
+            if st.borrow().epoch != epoch {
+                return;
+            }
+            let acts = st.borrow_mut().session.as_mut().map(|s| s.socket_closed(relay)).unwrap_or_default();
+            run(&st, acts);
+        });
+    }
+    Ok(ws)
+}
+
+fn close_sockets(s: &mut State) {
+    for ws in [s.rv.take(), s.relay.take()].into_iter().flatten() {
+        let _ = ws.close();
+    }
+}
+
+fn ended(st: &Shared, why: &str) {
+    {
+        let mut s = st.borrow_mut();
+        close_sockets(&mut s);
+        s.epoch += 1;
+        s.session = None;
+        s.frames.clear();
+    }
+    let r = &ui().root;
+    r.class_list().remove_2("connecting", "live").ok();
+    show("w-session", false);
+    show("w-connect", true);
+    set_text("w-msg", why);
+    show("w-forget", why.contains("key changed"));
+    if let Some(i) = input("w-pw") {
+        i.set_value("");
+    }
+}
+
+fn run(st: &Shared, acts: Vec<Action>) {
+    for a in acts {
+        match a {
+            Action::SendRendezvous(b) => {
+                if let Some(ws) = st.borrow().rv.as_ref() {
+                    let _ = ws.send_with_u8_array(&b);
+                }
+            }
+            Action::CloseRendezvous => {
+                if let Some(ws) = st.borrow_mut().rv.take() {
+                    let _ = ws.close();
+                }
+            }
+            Action::OpenRelay(url) => {
+                let epoch = st.borrow().epoch;
+                match open_ws(st, &url, true, epoch) {
+                    Ok(ws) => st.borrow_mut().relay = Some(ws),
+                    Err(_) => {
+                        ended(st, "Couldn't reach the relay (on an https page, the relay needs a wss:// address)");
+                        return;
+                    }
+                }
+            }
+            Action::SendRelay(b) => {
+                if let Some(ws) = st.borrow().relay.as_ref() {
+                    let _ = ws.send_with_u8_array(&b);
+                }
+            }
+            Action::Status(t) => status(&t),
+            Action::NeedPassword { error } => {
+                show("w-pwform", true);
+                status(&error.map(|e| format!("{e}. Type the password again.")).unwrap_or_else(|| "This computer wants its password".into()));
+                if let Some(i) = input("w-pw2") {
+                    let _ = i.focus();
+                }
+            }
+            Action::Pin { id, key } => {
+                if let Some(s) = storage() {
+                    let k = format!("tether.hostkey.{id}");
+                    if s.get_item(&k).ok().flatten().is_none() {
+                        let _ = s.set_item(&k, &hex::encode(key));
+                    }
+                }
+            }
+            Action::Connected { name, os, perms, .. } => {
+                let r = &ui().root;
+                r.class_list().remove_1("connecting").ok();
+                r.class_list().add_1("live").ok();
+                show("w-pwform", false);
+                set_text("w-title", &name);
+                let mut note = format!("Connected{}", if os.is_empty() { String::new() } else { format!(" ({os})") });
+                if !perms.input {
+                    note.push_str(": view only (no mouse and keyboard allowed)");
+                }
+                status(&note);
+                if let Some(b) = el("w-cad") {
+                    let _ = b.toggle_attribute_with_force("disabled", !perms.actions);
+                }
+                let _ = ui().canvas.focus();
+            }
+            Action::Frame { seq, width, height, tiles, .. } => {
+                let start = {
+                    let mut s = st.borrow_mut();
+                    s.frames.push_back(Frame { seq, width, height, tiles });
+                    !std::mem::replace(&mut s.drawing, true)
+                };
+                if start {
+                    let st = st.clone();
+                    spawn_local(async move { draw_frames(st).await });
+                }
+            }
+            Action::Clipboard(_) => {}
+            Action::Perms(p) => {
+                if let Some(b) = el("w-cad") {
+                    let _ = b.toggle_attribute_with_force("disabled", !p.actions);
+                }
+            }
+            Action::Closed(why) => {
+                ended(st, &why);
+                return;
+            }
+        }
+    }
+}
+
+/// Draw queued frames in order; acknowledge each once it is on the canvas.
+async fn draw_frames(st: Shared) {
+    loop {
+        let (f, epoch) = {
+            let mut s = st.borrow_mut();
+            match s.frames.pop_front() {
+                Some(f) => (f, s.epoch),
+                None => {
+                    s.drawing = false;
+                    return;
+                }
+            }
+        };
+        let u = ui();
+        if u.canvas.width() != f.width || u.canvas.height() != f.height {
+            u.canvas.set_width(f.width);
+            u.canvas.set_height(f.height);
+        }
+        let win = web_sys::window().unwrap();
+        let mut pending = Vec::with_capacity(f.tiles.len());
+        for t in &f.tiles {
+            let arr = js_sys::Array::new();
+            arr.push(&js_sys::Uint8Array::from(&t.jpeg[..]));
+            let opts = web_sys::BlobPropertyBag::new();
+            opts.set_type("image/jpeg");
+            let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&arr, &opts) else { continue };
+            let Ok(p) = win.create_image_bitmap_with_blob(&blob) else { continue };
+            pending.push((t.x, t.y, p));
+        }
+        let all = js_sys::Array::new();
+        for (_, _, p) in &pending {
+            all.push(p);
+        }
+        if let Ok(bitmaps) = JsFuture::from(js_sys::Promise::all(&all)).await {
+            let bitmaps: js_sys::Array = bitmaps.unchecked_into();
+            for (i, (x, y, _)) in pending.iter().enumerate() {
+                if let Ok(b) = bitmaps.get(i as u32).dyn_into::<ImageBitmap>() {
+                    let _ = u.ctx.draw_image_with_image_bitmap(&b, *x as f64, *y as f64);
+                    b.close();
+                }
+            }
+        }
+        if st.borrow().epoch != epoch {
+            continue;
+        }
+        let acts = st.borrow_mut().session.as_mut().map(|s| s.frame_drawn(f.seq)).unwrap_or_default();
+        run(&st, acts);
+    }
+}

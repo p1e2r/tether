@@ -97,6 +97,8 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
     let mut monitors = xcap::Monitor::all().unwrap_or_default();
     let mut last_list = Instant::now();
     let mut ack_wait_since: Option<Instant> = None;
+    #[cfg(target_os = "linux")]
+    let mut grabber: Option<crate::privacy::Grabber> = None;
     while !ctl.stop.load(Ordering::Acquire) {
         let started = Instant::now();
         let fps = ctl.fps.load(Ordering::Relaxed).clamp(1, 60);
@@ -122,7 +124,24 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
             std::thread::sleep(Duration::from_millis(500));
             continue;
         };
-        let img = match mon.capture_image() {
+        // In privacy mode (Linux) the picture is built without the black window.
+        #[cfg(target_os = "linux")]
+        let shot = if crate::privacy::active() {
+            if grabber.is_none() {
+                grabber = crate::privacy::Grabber::new().map_err(|e| warn!("privacy capture: {e:#}")).ok();
+            }
+            match grabber.as_ref() {
+                Some(g) => g
+                    .grab(mon.x().unwrap_or(0), mon.y().unwrap_or(0), mon.width().unwrap_or(1), mon.height().unwrap_or(1))
+                    .map_err(|e| e.to_string()),
+                None => Err("no privacy capture".to_string()),
+            }
+        } else {
+            mon.capture_image().map_err(|e| e.to_string())
+        };
+        #[cfg(not(target_os = "linux"))]
+        let shot = mon.capture_image();
+        let img = match shot {
             Ok(i) => i,
             Err(e) => {
                 warn!("capture: {e}");

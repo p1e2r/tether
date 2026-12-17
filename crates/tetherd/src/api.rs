@@ -54,6 +54,15 @@ pub fn routes() -> Router<Shared> {
         .route("/api/books/{id}/entries/{peer}", axum::routing::delete(delete_entry))
         .route("/api/books/{id}/shares", get(book_shares).post(share_book))
         .route("/api/books/{id}/shares/{share}", axum::routing::delete(unshare_book))
+        .route("/api/relays", get(relays_list).post(relay_create))
+        .route("/api/relays/heartbeat", post(crate::relays::heartbeat))
+        .route("/api/relays/builtin", post(relay_builtin))
+        .route("/api/relays/{id}", get(relay_get).post(relay_update).delete(relay_delete))
+        .route("/api/relays/{id}/key", post(relay_key))
+        .route("/api/custom-clients", get(cc_list).post(cc_create))
+        .route("/api/custom-clients/{id}", get(cc_get).post(cc_update).delete(cc_delete))
+        .route("/api/custom-clients/{id}/provision", get(cc_provision))
+        .route("/api/custom-clients/{id}/download/{os}", get(cc_download))
 }
 
 fn err(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -856,6 +865,168 @@ async fn share_book(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, J
 async fn unshare_book(State(st): State<Shared>, u: ApiUser, Path((id, share)): Path<(i64, i64)>) -> Response {
     match policy::unshare_book(&st, &u.actor(), id, share) {
         Ok(()) => Json(json!({ "deleted": share })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+// --- round 6: relay nodes ----------------------------------------------------------
+
+async fn relays_list(State(st): State<Shared>, u: ApiUser) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    let nodes: Vec<Value> = st.db.relays().unwrap_or_default().iter().map(|r| crate::relays::node_json(&st, r)).collect();
+    Json(json!({ "builtin": crate::relays::builtin_status(&st), "relays": nodes })).into_response()
+}
+
+async fn relay_get(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    match st.db.relay(id) {
+        Ok(Some(r)) => Json(crate::relays::node_json(&st, &r)).into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "No such relay"),
+        Err(e) => internal_err(e),
+    }
+}
+
+/// Answer with the node and its key (shown once).
+fn with_key(st: &Shared, headers: &HeaderMap, r: &crate::relays::RelayNode) -> Response {
+    let mut v = crate::relays::node_json(st, r);
+    let main = crate::idp::public_url(st).unwrap_or_else(|| crate::idp::web_base(st, headers));
+    v["key"] = json!(r.key());
+    v["env"] = json!(crate::relays::node_env(r, &main));
+    Json(v).into_response()
+}
+
+async fn relay_create(State(st): State<Shared>, u: ApiUser, headers: HeaderMap, Json(b): Json<crate::relays::RelayInput>) -> Response {
+    match crate::relays::add(&st, &u.actor(), &b) {
+        Ok(r) => with_key(&st, &headers, &r),
+        Err(m) => refused(m),
+    }
+}
+
+#[derive(Deserialize)]
+struct RelayPatch {
+    name: Option<String>,
+    url: Option<String>,
+    region: Option<String>,
+    networks: Option<String>,
+    enabled: Option<bool>,
+}
+
+async fn relay_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<RelayPatch>) -> Response {
+    let old = match st.db.relay(id) {
+        Ok(Some(r)) => r,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "No such relay"),
+        Err(e) => return internal_err(e),
+    };
+    let i = crate::relays::RelayInput {
+        name: b.name.unwrap_or(old.name),
+        url: b.url.unwrap_or(old.url),
+        region: b.region.unwrap_or(old.region),
+        networks: b.networks.unwrap_or(old.networks),
+        enabled: b.enabled,
+    };
+    match crate::relays::edit(&st, &u.actor(), id, &i) {
+        Ok(()) => relay_get(State(st), u, Path(id)).await,
+        Err(m) => refused(m),
+    }
+}
+
+async fn relay_delete(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match crate::relays::remove(&st, &u.actor(), id) {
+        Ok(()) => Json(json!({ "deleted": id })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn relay_key(State(st): State<Shared>, u: ApiUser, headers: HeaderMap, Path(id): Path<i64>) -> Response {
+    match crate::relays::new_key(&st, &u.actor(), id) {
+        Ok(r) => with_key(&st, &headers, &r),
+        Err(m) => refused(m),
+    }
+}
+
+#[derive(Deserialize)]
+struct PoolBody {
+    in_pool: bool,
+}
+
+async fn relay_builtin(State(st): State<Shared>, u: ApiUser, Json(b): Json<PoolBody>) -> Response {
+    match crate::relays::set_pool(&st, &u.actor(), b.in_pool) {
+        Ok(()) => Json(crate::relays::builtin_status(&st)).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+// --- custom clients -------------------------------------------------------------------
+
+async fn cc_list(State(st): State<Shared>, u: ApiUser) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    let v: Vec<Value> = st.db.custom_clients().unwrap_or_default().iter().map(|c| crate::custom::client_json(&st, c)).collect();
+    Json(json!({ "key_fingerprint": crate::custom::fingerprint(&st), "custom_clients": v })).into_response()
+}
+
+fn cc_load(st: &Shared, u: &ApiUser, id: i64) -> Result<crate::custom::CustomClient, Response> {
+    admin_only(u)?;
+    match st.db.custom_client(id) {
+        Ok(Some(c)) => Ok(c),
+        Ok(None) => Err(err(StatusCode::NOT_FOUND, "No such custom client")),
+        Err(e) => Err(internal_err(e)),
+    }
+}
+
+async fn cc_get(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match cc_load(&st, &u, id) {
+        Ok(c) => Json(crate::custom::client_json(&st, &c)).into_response(),
+        Err(r) => r,
+    }
+}
+
+async fn cc_create(State(st): State<Shared>, u: ApiUser, Json(b): Json<crate::custom::ClientInput>) -> Response {
+    match crate::custom::save(&st, &u.actor(), None, &b) {
+        Ok(id) => cc_get(State(st), u, Path(id)).await,
+        Err(m) => refused(m),
+    }
+}
+
+async fn cc_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<crate::custom::ClientInput>) -> Response {
+    if let Err(r) = cc_load(&st, &u, id) {
+        return r;
+    }
+    match crate::custom::save(&st, &u.actor(), Some(id), &b) {
+        Ok(id) => cc_get(State(st), u, Path(id)).await,
+        Err(m) => refused(m),
+    }
+}
+
+async fn cc_delete(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match crate::custom::remove(&st, &u.actor(), id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+/// The signed provisioning file alone (`tether.cfg`).
+async fn cc_provision(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    let c = match cc_load(&st, &u, id) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    u.actor().audit(&st, "custom_client_download", "", format!("{} settings file", c.name));
+    ([(axum::http::header::CONTENT_TYPE, "application/json")], crate::custom::signed_file(&st, &c)).into_response()
+}
+
+async fn cc_download(State(st): State<Shared>, u: ApiUser, Path((id, os)): Path<(i64, String)>) -> Response {
+    let Some(t) = crate::custom::Target::parse(&os) else { return err(StatusCode::NOT_FOUND, "os is windows, macos-aarch64, macos-x86_64 or linux") };
+    if !st.throttle.allow(&format!("cc-download-api:{}", u.actor().user.id), 60, 600, crate::now()) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Too many downloads; wait a few minutes");
+    }
+    match crate::custom::download(&st, &u.actor(), id, t) {
+        Ok((name, bytes)) => crate::web::attachment(&name, bytes),
         Err(m) => refused(m),
     }
 }

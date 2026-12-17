@@ -868,7 +868,8 @@ pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>)
                 div.card {
                     h3 { "The app" }
                     (tri("lock_settings", "Lock settings", "The app's settings become read-only, marked as managed by your organization.", b.lock_settings, "Locked", "Not locked"))
-                    (tri("record_incoming", "Record incoming sessions", "Stored and shown now; recording itself comes in a later round.", b.record_incoming, "Record", "Don't record"))
+                    (tri("record_incoming", "Record incoming sessions", "The device records every session it shares into its Recordings folder (the person there sees it), and the audit log notes each recording.", b.record_incoming, "Record", "Don't record"))
+                    (tri("allow_privacy", "Privacy mode", "Lets controllers blank the device's own screen while they work. Off takes the permission away whatever the role says.", b.allow_privacy, "Allowed", "Not allowed"))
                 }
                 div.card.span {
                     h3 { "What controllers may do" }
@@ -919,6 +920,7 @@ fn strategy_from_form(f: &HashMap<String, String>) -> Res<(Strategy, bool)> {
         max_quality: num("max_quality")?,
         max_fps: num("max_fps")?,
         preauthorized: tri("preauthorized"),
+        allow_privacy: tri("allow_privacy"),
     };
     Ok((s, !clear))
 }
