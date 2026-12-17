@@ -356,11 +356,11 @@ impl MainWindow {
                     Ok(Ok(LoginResult::NeedCode)) => {
                         this.need_code = true;
                         this.email_to = None;
-                        this.dialog_error = Some("Enter the code from your authenticator app".into());
+                        this.dialog_error = None;
                     }
                     Ok(Ok(LoginResult::NeedEmailCode { to })) => {
                         this.need_code = true;
-                        this.dialog_error = Some(format!("We emailed a code to {to}. Enter it above."));
+                        this.dialog_error = None;
                         this.email_to = Some(to);
                     }
                     Ok(Ok(LoginResult::Failed(e))) => this.dialog_error = Some(e),
@@ -2136,7 +2136,7 @@ impl MainWindow {
                 let err = self.dialog_error.clone();
                 let busy = self.busy;
                 let need_code = self.need_code;
-                let email = self.email_to.is_some();
+                let email = self.email_to.clone();
                 let sso: Vec<_> = self.sso_buttons.clone();
                 Some(dialog(
                     t,
@@ -2153,12 +2153,12 @@ impl MainWindow {
                             div()
                                 .text_size(px(font::BODY_SMALL))
                                 .text_color(c(t.muted))
-                                .child(if email {
-                                    "The code from the email works once, for 10 minutes."
+                                .child(if let Some(to) = &email {
+                                    format!("We emailed a code to {to}. Enter it above; it works once, for 10 minutes.")
                                 } else if need_code {
-                                    "Two-step verification is on for this account."
+                                    "Two-step verification is on: enter the code from your authenticator app (or a recovery code).".to_string()
                                 } else {
-                                    "Only if two-step verification is on (or the server emails you a code). A recovery code works too."
+                                    "Only if two-step verification is on (or the server emails you a code). A recovery code works too.".to_string()
                                 }),
                         )
                         .when_some(err, |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e)))
