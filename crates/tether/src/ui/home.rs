@@ -881,7 +881,7 @@ impl MainWindow {
     }
 
     /// The address book's tag list: click to filter, menu to rename or delete.
-    fn tag_pane(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
+    fn tag_pane(&mut self, t: Theme, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let all_tags = self.core.cfg().tags;
         let mut wrap = div().flex().flex_wrap().gap(px(6.));
         for (n, tag) in all_tags.clone().into_iter().enumerate() {
@@ -910,8 +910,11 @@ impl MainWindow {
         }
         let any = !self.tag_filter.is_empty();
         div()
+            .id("tag-pane")
             .w(px(180.))
             .flex_none()
+            .min_h_0()
+            .overflow_y_scroll()
             .mt_2()
             .mb_3()
             .mr(px(12.))
@@ -1120,7 +1123,7 @@ impl MainWindow {
             .max_w(px(560.))
             .p(px(16.))
             .rounded(px(shape::MEDIUM))
-            .bg(c(t.bg))
+            .bg(c(t.pane))
             .flex()
             .flex_col()
             .gap_2()
@@ -1143,7 +1146,7 @@ impl MainWindow {
                     .cursor_pointer()
                     .when(sel, |d| d.bg(c(t.tonal)))
                     .hover(move |d| d.bg(if sel { c(t.tonal).blend(t.hover) } else { t.hover }))
-                    .child(icon(ic, 22., if sel { t.on_tonal } else { t.muted }))
+                    .child(if sel { icon_filled(ic, 22., t.on_tonal) } else { icon(ic, 22., t.muted) })
                     .child(
                         div()
                             .text_size(px(font::LABEL_LARGE))
@@ -1158,7 +1161,7 @@ impl MainWindow {
             );
         }
         let cfg = self.core.cfg();
-        let mut body = div().id("settings-body").flex_1().min_w_0().h_full().overflow_y_scroll().bg(c(t.pane)).p(px(20.)).flex().flex_col().gap_4();
+        let mut body = div().id("settings-body").flex_1().min_w_0().h_full().overflow_y_scroll().bg(c(t.bg)).p(px(20.)).flex().flex_col().gap_4();
         let muted = |s: String| div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child(s);
         match self.section {
             Section::General => {

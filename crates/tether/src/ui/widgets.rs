@@ -415,7 +415,7 @@ pub fn dialog(t: Theme, title: impl Into<SharedString>, icon_name: Option<&str>,
                         .flex_col()
                         .when(centered, |d| d.items_center())
                         .gap(px(16.))
-                        .when_some(icon_name, |d, i| d.child(icon(i, 24., t.tertiary)))
+                        .when_some(icon_name, |d, i| d.child(icon(i, 24., t.secondary)))
                         .child(div().text_size(px(font::HEADLINE_SMALL)).line_height(px(32.)).child(title.into())),
                 )
                 .child(div().w_full().text_size(px(font::BODY_MEDIUM)).line_height(px(20.)).text_color(c(t.muted)).child(body))

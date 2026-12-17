@@ -42,8 +42,8 @@ pub struct Theme {
     /// Secondary container and its content (selected nav items, tonal buttons).
     pub tonal: u32,
     pub on_tonal: u32,
-    /// Tertiary.
-    pub tertiary: u32,
+    /// Secondary (a dialog's hero icon).
+    pub secondary: u32,
     /// Surface container low, high and highest.
     pub surface_low: u32,
     pub surface_high: u32,
@@ -118,7 +118,7 @@ fn build(dark: bool) -> Theme {
         on_accent_box: hex(&s, R::ON_PRIMARY_CONTAINER),
         tonal: hex(&s, R::SECONDARY_CONTAINER),
         on_tonal: hex(&s, R::ON_SECONDARY_CONTAINER),
-        tertiary: hex(&s, R::TERTIARY),
+        secondary: hex(&s, R::SECONDARY),
         surface_low: hex(&s, R::SURFACE_CONTAINER_LOW),
         surface_high: hex(&s, R::SURFACE_CONTAINER_HIGH),
         surface_highest: hex(&s, R::SURFACE_CONTAINER_HIGHEST),

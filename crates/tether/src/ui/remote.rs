@@ -5,8 +5,15 @@
 use super::{
     files::FilesView,
     tunnels::TunnelView,
-    theme::{Theme, c, ca, theme},
-    widgets::{Btn, HasMenu, MAC, Menu, MenuItem, Submit, TextField, button, dialog, icon, icon_button, menu_layer, tab, toast},
+    theme::{Theme, c, font, shape, theme},
+    widgets::{
+        Btn, HasMenu, MAC, Menu, MenuItem, Submit, TextField, button, close_button, dialog, icon, icon_button, kit_icon, menu_layer, tab,
+        toast,
+    },
+};
+use gpui_kit_material::{
+    components::{ButtonSize, ButtonTone, IconButton, IconButtonVariant},
+    tokens::elevation,
 };
 use crate::{
     config::Quality,
@@ -522,7 +529,7 @@ impl RemoteWindow {
     // --- views --------------------------------------------------------------
 
     fn tab_bar(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
-        let mut bar = div().h(px(32.)).flex_none().flex().items_center().bg(c(t.pane)).border_b_1().border_color(c(t.border));
+        let mut bar = div().h(px(40.)).flex_none().flex().items_center().bg(c(t.pane)).border_b_1().border_color(c(t.border));
         for (i, s) in self.tabs.iter().enumerate() {
             let sel = i == self.active;
             let ic = match s.kind {
@@ -540,8 +547,8 @@ impl RemoteWindow {
                         }
                         cx.notify();
                     }))
-                    .child(div().size(px(6.)).rounded_full().bg(c(dot)))
-                    .child(icon_button(t, ("close", i), "x", 12.).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    .child(div().size(px(8.)).rounded_full().bg(c(dot)))
+                    .child(close_button(t, ("close", i)).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.close_tab(i, window, cx)
                     }))),
@@ -550,19 +557,17 @@ impl RemoteWindow {
         bar
     }
 
-    /// A blue toolbar button.
-    fn tool(id: impl Into<gpui::ElementId>, ic: &str, bg: u32) -> gpui::Stateful<Div> {
-        div()
-            .id(id)
-            .size(px(30.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(8.))
-            .bg(c(bg))
-            .cursor_pointer()
-            .hover(|s| s.opacity(0.85))
-            .child(icon(ic, 17., 0xffffff))
+    /// A toolbar button: a Material filled tonal icon button (or a filled
+    /// error one, for disconnect).
+    fn tool(id: impl Into<gpui::ElementId>, ic: &str, danger: bool) -> IconButton {
+        let label = ic.replace('-', " ");
+        let b = IconButton::new(id, kit_icon(ic), label).button_size(ButtonSize::ExtraSmall);
+        if danger { b.variant(IconButtonVariant::Filled).tone(ButtonTone::Danger) } else { b.variant(IconButtonVariant::Tonal) }
+    }
+
+    /// A small badge over a toolbar button.
+    fn badged(button: IconButton, badge: Div) -> Div {
+        div().relative().child(button).child(badge)
     }
 
     fn toolbar(&mut self, idx: usize, t: Theme, cx: &mut Context<Self>) -> Div {
@@ -571,27 +576,38 @@ impl RemoteWindow {
             return div().absolute().top_0().left_0().right_0().flex().justify_center().child(
                 div()
                     .id("toolbar-show")
-                    .px_3()
-                    .rounded_b(px(6.))
-                    .bg(c(t.bg))
-                    .border_1()
-                    .border_color(c(t.border))
+                    .px_4()
+                    .rounded_b(px(shape::MEDIUM))
+                    .bg(c(t.surface_high))
+                    .shadow(elevation::level(2))
                     .cursor_pointer()
-                    .child(icon("chevron-down", 16., t.muted))
+                    .hover(move |s| s.bg(c(t.surface_highest)))
+                    .child(icon("chevron-down", 20., t.muted))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.toolbar_open = true;
                         cx.notify();
                     })),
             );
         }
-        let mut bar = div().flex().items_center().gap(px(4.));
+        let mut bar = div().flex().items_center().gap(px(6.));
         // Monitors.
-        bar = bar.child(
-            Self::tool("tb-display", "monitor", t.accent).child(
-                div().absolute().bottom(px(1.)).right(px(3.)).text_size(px(9.)).text_color(gpui::white()).child(format!("{}", s.display + 1)),
-            )
-            .relative()
-            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        let display_no = div()
+            .absolute()
+            .top(px(-2.))
+            .right(px(-2.))
+            .min_w(px(16.))
+            .h(px(16.))
+            .px(px(4.))
+            .rounded_full()
+            .bg(c(t.accent))
+            .text_color(c(t.on_accent))
+            .text_size(px(font::LABEL_SMALL))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(format!("{}", s.display + 1));
+        bar = bar.child(Self::badged(
+            Self::tool("tb-display", "monitor", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 let Some(s) = this.tabs.get(idx) else { return };
                 let cur = s.display;
                 let items = s
@@ -611,9 +627,10 @@ impl RemoteWindow {
                 this.menu = Some(Menu { at: ev.position(), items });
                 cx.notify();
             })),
-        );
+            display_no,
+        ));
         // Display settings.
-        bar = bar.child(Self::tool("tb-quality", "tv-minimal", t.accent).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        bar = bar.child(Self::tool("tb-quality", "tv-minimal", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             let Some(s) = this.tabs.get(idx) else { return };
             let cur = s.quality;
             let mut items: Vec<MenuItem<Self>> = Quality::ALL
@@ -642,7 +659,7 @@ impl RemoteWindow {
         })));
         // Keyboard and actions.
         if s.perms.input {
-            bar = bar.child(Self::tool("tb-keyboard", "keyboard", t.accent).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            bar = bar.child(Self::tool("tb-keyboard", "keyboard", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 let Some(s) = this.tabs.get(idx) else { return };
                 let act = |label: &'static str, a: RemoteAction| {
                     MenuItem::new(label, move |this: &mut Self, _, _| {
@@ -661,10 +678,9 @@ impl RemoteWindow {
         }
         if s.perms.chat {
             let unread = s.unread;
-            bar = bar.child(
-                Self::tool("tb-chat", "message-square", t.accent)
-                    .relative()
-                    .when(unread > 0, |d| d.child(div().absolute().top(px(2.)).right(px(2.)).size(px(8.)).rounded_full().bg(c(t.err))))
+            let dot = div().absolute().top(px(2.)).right(px(2.)).size(px(8.)).rounded_full().bg(c(t.err)).when(unread == 0, |d| d.invisible());
+            bar = bar.child(Self::badged(
+                Self::tool("tb-chat", "message-square", false)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if let Some(t) = this.tabs.get_mut(idx) {
                             t.chat_open = !t.chat_open;
@@ -674,33 +690,37 @@ impl RemoteWindow {
                             cx.notify();
                         }
                     })),
-            );
+                dot,
+            ));
         }
         if s.perms.file_transfer {
-            bar = bar.child(Self::tool("tb-files", "folder", t.accent).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            bar = bar.child(Self::tool("tb-files", "folder", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if let Some(t) = this.tabs.get(idx) {
                     super::open_session(cx, t.target.clone(), t.password.clone(), SessionKind::FileTransfer);
                 }
             })));
         }
-        bar = bar.child(Self::tool("tb-close", "x", t.err).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.close_tab(idx, window, cx))));
+        bar = bar.child(Self::tool("tb-close", "x", true).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.close_tab(idx, window, cx))));
 
         div().absolute().top_0().left_0().right_0().flex().flex_col().items_center().child(
             div()
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(div().px(px(6.)).py(px(5.)).rounded_b(px(8.)).bg(c(t.bg)).border_1().border_color(c(t.border)).shadow_md().child(bar))
+                // A Material floating toolbar: surface container high, fully
+                // rounded, level 3 elevation.
+                .child(div().mt(px(8.)).px(px(8.)).py(px(6.)).rounded_full().bg(c(t.surface_high)).shadow(elevation::level(3)).child(bar))
                 .child(
                     div()
                         .id("toolbar-hide")
+                        .mt(px(4.))
                         .px_3()
-                        .rounded_b(px(6.))
-                        .bg(c(t.bg))
-                        .border_1()
-                        .border_color(c(t.border))
+                        .rounded_full()
+                        .bg(c(t.surface_high))
+                        .shadow(elevation::level(1))
                         .cursor_pointer()
-                        .child(icon("chevron-up", 14., t.muted))
+                        .hover(move |s| s.bg(c(t.surface_highest)))
+                        .child(icon("chevron-up", 18., t.muted))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.toolbar_open = false;
                             cx.notify();
@@ -722,10 +742,10 @@ impl RemoteWindow {
                         .max_w(px(220.))
                         .px_3()
                         .py(px(6.))
-                        .rounded(px(8.))
-                        .text_size(px(13.))
-                        .when(l.mine, |d| d.bg(c(t.accent)).text_color(gpui::white()))
-                        .when(!l.mine, |d| d.bg(c(t.pane)).text_color(c(t.text)))
+                        .rounded(px(shape::LARGE))
+                        .text_size(px(font::BODY_MEDIUM))
+                        .when(l.mine, |d| d.bg(c(t.accent)).text_color(c(t.on_accent)))
+                        .when(!l.mine, |d| d.bg(c(t.surface_highest)).text_color(c(t.text)))
                         .child(l.text.clone()),
                 ),
             );
@@ -736,26 +756,23 @@ impl RemoteWindow {
             .right(px(16.))
             .w(px(300.))
             .h(px(380.))
-            .rounded(px(8.))
-            .bg(c(t.bg))
-            .border_1()
-            .border_color(c(t.border))
-            .shadow_lg()
+            .rounded(px(shape::LARGE))
+            .bg(c(t.surface_low))
+            .shadow(elevation::level(3))
+            .overflow_hidden()
             .occlude()
             .flex()
             .flex_col()
             .text_color(c(t.text))
             .child(
                 div()
-                    .h(px(36.))
-                    .px_3()
+                    .h(px(48.))
+                    .px_4()
                     .flex()
                     .items_center()
-                    .bg(c(t.pane))
-                    .rounded_t(px(8.))
-                    .child(icon("message-square", 14., t.accent))
-                    .child(div().ml_2().flex_1().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child("Chat"))
-                    .child(icon_button(t, "chat-close", "x", 12.).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    .child(icon("message-square", 20., t.accent))
+                    .child(div().ml_3().flex_1().text_size(px(font::TITLE_MEDIUM)).font_weight(FontWeight::MEDIUM).child("Chat"))
+                    .child(close_button(t, "chat-close").on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if let Some(t) = this.tabs.get_mut(idx) {
                             t.chat_open = false;
                             window.focus(&t.focus, cx);
@@ -764,7 +781,7 @@ impl RemoteWindow {
                     }))),
             )
             .child(log)
-            .child(div().p_2().border_t_1().border_color(c(t.border)).child(s.chat_input.clone()))
+            .child(div().p_2().child(s.chat_input.clone()))
     }
 
     /// Dialog for a tab that isn't connected: connecting, password, or error.
@@ -780,7 +797,7 @@ impl RemoteWindow {
                 div().child(capitalize(r)),
                 div()
                     .flex()
-                    .child(button(t, "err-close", "Close", Btn::Outline).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    .child(button(t, "err-close", "Close", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if let Some(i) = this.tabs.iter().position(|t| t.sid == sid) {
                             this.close_tab(i, window, cx);
                         }
@@ -822,7 +839,7 @@ impl RemoteWindow {
                         }
                     })),
                 ))
-                .when_some(n.error.clone(), |d, e| d.child(div().text_size(px(13.)).text_color(c(t.err)).child(e)));
+                .when_some(n.error.clone(), |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e)));
             return Some(dialog(
                 t,
                 "Password Required",
@@ -830,7 +847,7 @@ impl RemoteWindow {
                 body,
                 div()
                     .flex()
-                    .child(button(t, "pw-cancel", "Cancel", Btn::Outline).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    .child(button(t, "pw-cancel", "Cancel", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if let Some(i) = this.tabs.iter().position(|t| t.sid == sid) {
                             this.close_tab(i, window, cx);
                         }
@@ -843,7 +860,7 @@ impl RemoteWindow {
             "Connecting…",
             None,
             div().text_color(c(t.muted)).child(s.status.clone()),
-            div().flex().child(button(t, "conn-cancel", "Cancel", Btn::Outline).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            div().flex().child(button(t, "conn-cancel", "Cancel", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 if let Some(i) = this.tabs.iter().position(|t| t.sid == sid) {
                     this.close_tab(i, window, cx);
                 }
@@ -971,12 +988,13 @@ impl Render for RemoteWindow {
                                 .absolute()
                                 .bottom(px(12.))
                                 .left(px(12.))
-                                .px_3()
-                                .py_2()
-                                .rounded(px(6.))
-                                .bg(ca(t.warn, 0xe0))
-                                .text_color(gpui::black())
-                                .text_size(px(12.))
+                                .px_4()
+                                .py(px(14.))
+                                .rounded(px(shape::XS))
+                                .bg(c(t.err_box))
+                                .text_color(c(t.on_err_box))
+                                .shadow(elevation::level(3))
+                                .text_size(px(font::BODY_MEDIUM))
                                 .child("This computer's key changed since last time. If it wasn't reinstalled, disconnect."),
                         );
                     }
