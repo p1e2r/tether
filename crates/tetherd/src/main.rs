@@ -162,6 +162,12 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cfg = load_config()?;
     let db = db::Db::open(&cfg.data_dir.join("tether.db"))?;
+    // The database holds password hashes and session data: owner only.
+    #[cfg(unix)]
+    for f in ["tether.db", "tether.db-wal", "tether.db-shm"] {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(cfg.data_dir.join(f), std::fs::Permissions::from_mode(0o600));
+    }
     let bind = cfg.bind;
     let st: Shared = Arc::new(AppState {
         cfg,

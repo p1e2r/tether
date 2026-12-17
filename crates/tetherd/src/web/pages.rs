@@ -114,7 +114,10 @@ pub async fn login_submit(State(st): State<Shared>, ConnectInfo(peer): ConnectIn
         Err(_) => return retry("The server couldn't check that; try again"),
     };
     let (user, stage, ttl, to) = match outcome {
-        login::Outcome::Ok(u) => (u, "full", super::IDLE_SECS, "/"),
+        login::Outcome::Ok(u) => {
+            let to = landing(&u);
+            (u, "full", super::IDLE_SECS, to)
+        }
         login::Outcome::NeedCode(u) => (u, "2fa", super::SECOND_STEP_TTL, "/login/2fa"),
         login::Outcome::Failed(m) => return retry(m),
         login::Outcome::Locked => return retry(login::LOCKED),
@@ -131,6 +134,11 @@ pub async fn login_submit(State(st): State<Shared>, ConnectInfo(peer): ConnectIn
         }
         Err(e) => retry(&format!("server error: {e}")),
     }
+}
+
+/// Where a finished login lands: the forced password change, else the devices.
+fn landing(u: &crate::db::User) -> &'static str {
+    if u.must_change { "/account/password" } else { "/devices" }
 }
 
 fn second_step_page(csrf: &str, name: &str, error: Option<&str>) -> Markup {
@@ -174,7 +182,7 @@ pub async fn second_step_submit(State(st): State<Shared>, ConnectInfo(peer): Con
             let _ = st.db.delete_web_session(&hash);
             match super::start_session(&st, u.id, "full", super::IDLE_SECS, &ip, https) {
                 Ok(cookie) => {
-                    let mut r = Redirect::to("/").into_response();
+                    let mut r = Redirect::to(landing(&u)).into_response();
                     r.headers_mut().append(header::SET_COOKIE, cookie);
                     r
                 }
