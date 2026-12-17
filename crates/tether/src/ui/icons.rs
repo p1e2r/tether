@@ -1,4 +1,92 @@
-//! Icons from Lucide (ISC license, see assets/icons/LICENSE), embedded in the binary.
+//! Icons. The app names its icons with Lucide-style names; each draws as the
+//! matching Google Material Symbol (Rounded, Apache-2.0, from
+//! gpui-material-symbols through gpui-kit-material). The Lucide SVGs (ISC
+//! license, see assets/icons/LICENSE) stay embedded as the fallback for any
+//! name without a symbol.
+
+use gpui_kit_material::icons::{Style, Symbol};
+use std::{collections::HashMap, sync::OnceLock};
+
+/// Lucide-style name to Material Symbol name.
+const SYMBOLS: &[(&str, &str)] = &[
+    ("arrow-down", "arrow_downward"),
+    ("arrow-down-up", "swap_vert"),
+    ("arrow-left", "arrow_back"),
+    ("arrow-right", "arrow_forward"),
+    ("arrow-right-left", "swap_horiz"),
+    ("arrow-up", "arrow_upward"),
+    ("book-user", "contacts"),
+    ("cable", "cable"),
+    ("check", "check"),
+    ("chevron-down", "keyboard_arrow_down"),
+    ("chevron-up", "keyboard_arrow_up"),
+    ("circle-dot", "radio_button_checked"),
+    ("circle-help", "help"),
+    ("clipboard", "content_paste"),
+    ("clock", "schedule"),
+    ("compass", "explore"),
+    ("copy", "content_copy"),
+    ("ellipsis", "more_horiz"),
+    ("ellipsis-vertical", "more_vert"),
+    ("eye", "visibility"),
+    ("file", "description"),
+    ("folder", "folder"),
+    ("folder-plus", "create_new_folder"),
+    ("house", "home"),
+    ("info", "info"),
+    ("keyboard", "keyboard"),
+    ("laptop", "laptop_mac"),
+    ("layout-grid", "grid_view"),
+    ("list", "view_list"),
+    ("lock", "lock"),
+    ("log-in", "login"),
+    ("message-square", "chat"),
+    ("monitor", "desktop_windows"),
+    ("monitor-up", "screen_share"),
+    ("mouse-pointer-2", "arrow_selector_tool"),
+    ("network", "lan"),
+    ("palette", "palette"),
+    ("pencil", "edit"),
+    ("phone", "call"),
+    ("pin", "push_pin"),
+    ("pin-off", "keep_off"),
+    ("plus", "add"),
+    ("power", "power_settings_new"),
+    ("refresh-cw", "refresh"),
+    ("rotate-cw", "refresh"),
+    ("search", "search"),
+    ("settings", "settings"),
+    ("shield-check", "verified_user"),
+    ("star", "star"),
+    ("trash", "delete"),
+    ("tv-minimal", "tv"),
+    ("user", "person"),
+    ("video", "videocam"),
+    ("volume-2", "volume_up"),
+    ("x", "close"),
+    ("zap", "bolt"),
+];
+
+/// The Material Symbol for an app icon name, if there is one.
+pub fn symbol(name: &str) -> Option<Symbol> {
+    SYMBOLS.iter().find(|(n, _)| *n == name).and_then(|(_, s)| Symbol::named(s))
+}
+
+/// The asset path to draw an app icon from: its Material Symbol (filled or
+/// not), else its own SVG.
+pub fn path(name: &str, filled: bool) -> String {
+    static PATHS: OnceLock<[HashMap<&'static str, String>; 2]> = OnceLock::new();
+    let maps = PATHS.get_or_init(|| {
+        let make = |fill: bool| {
+            SYMBOLS
+                .iter()
+                .filter_map(|(n, _)| symbol(n).map(|s| (*n, s.icon().style(Style::Rounded).filled(fill).asset_path())))
+                .collect::<HashMap<_, _>>()
+        };
+        [make(false), make(true)]
+    });
+    maps[filled as usize].get(name).cloned().unwrap_or_else(|| format!("icons/{name}.svg"))
+}
 
 pub const ICONS: &[(&str, &[u8])] = &[
     ("icons/arrow-down-up.svg", include_bytes!("../../assets/icons/arrow-down-up.svg")),
@@ -57,3 +145,17 @@ pub const ICONS: &[(&str, &[u8])] = &[
     ("icons/x.svg", include_bytes!("../../assets/icons/x.svg")),
     ("icons/zap.svg", include_bytes!("../../assets/icons/zap.svg")),
 ];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_icon_has_a_symbol() {
+        for (p, _) in super::ICONS {
+            let name = p.trim_start_matches("icons/").trim_end_matches(".svg");
+            assert!(super::symbol(name).is_some(), "no Material Symbol for {name}");
+        }
+        for (n, _) in super::SYMBOLS {
+            assert!(super::symbol(n).is_some(), "unknown symbol for {n}");
+        }
+    }
+}

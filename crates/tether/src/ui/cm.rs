@@ -3,12 +3,12 @@
 //! Disconnect. One tab per person.
 
 use super::{
-    theme::{ACCENT, BUTTON, ERR, Theme, c, ca, theme},
-    widgets::{Btn, Submit, TextField, button, icon},
+    theme::{Theme, c, font, shape, theme},
+    widgets::{Btn, Submit, TextField, button, icon, indicator},
 };
 use crate::core::{ChatLine, CoreRef};
 use gpui::{
-    ClickEvent, Context, Div, Entity, FontWeight, Render, SharedString, Window, div, linear_color_stop, linear_gradient, prelude::*, px,
+    ClickEvent, Context, Div, Entity, FontWeight, Render, SharedString, Window, div, prelude::*, px,
 };
 use std::{collections::HashSet, time::Duration};
 use tether_proto::msg::{Permissions, SessionKind};
@@ -45,7 +45,7 @@ impl CmWindow {
             cx.notify();
         })
         .detach();
-        cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
+        super::prepare_window(window, cx);
         // Tick once a second for the connected-for timer.
         cx.spawn(async move |this, cx| {
             loop {
@@ -88,7 +88,7 @@ impl CmWindow {
         v
     }
 
-    fn card(&self, it: &Item) -> Div {
+    fn card(&self, it: &Item, t: Theme) -> Div {
         let letter = it.who.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
         let what = match (it.ask, it.kind) {
             (true, SessionKind::FileTransfer) => "wants to transfer files with this computer".to_string(),
@@ -102,9 +102,9 @@ impl CmWindow {
         div()
             .m_3()
             .p_4()
-            .rounded(px(10.))
-            .bg(linear_gradient(180., linear_color_stop(c(0x00bfe1), 0.), linear_color_stop(c(ACCENT), 1.)))
-            .text_color(gpui::white())
+            .rounded(px(shape::LARGE))
+            .bg(c(t.accent_box))
+            .text_color(c(t.on_accent_box))
             .flex()
             .items_center()
             .gap_3()
@@ -113,7 +113,8 @@ impl CmWindow {
                     .size(px(48.))
                     .flex_none()
                     .rounded_full()
-                    .bg(ca(0xffffff, 0x40))
+                    .bg(c(t.accent))
+                    .text_color(c(t.on_accent))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -128,8 +129,8 @@ impl CmWindow {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).overflow_hidden().text_ellipsis().child(it.who.clone()))
-                    .child(div().text_size(px(12.)).opacity(0.9).child(what)),
+                    .child(div().text_size(px(font::TITLE_MEDIUM)).font_weight(FontWeight::MEDIUM).overflow_hidden().text_ellipsis().child(it.who.clone()))
+                    .child(div().text_size(px(font::BODY_SMALL)).child(what)),
             )
     }
 
@@ -156,18 +157,29 @@ impl CmWindow {
                     .id(("perm", i))
                     .flex_1()
                     .min_w_0()
-                    .h(px(36.))
-                    .px_2()
+                    .h(px(40.))
+                    .px(px(10.))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(c(if on { BUTTON } else { t.border }))
-                    .bg(if on { ca(BUTTON, 0x22) } else { c(t.bg) })
+                    .rounded(px(shape::SMALL))
+                    // Material filter chip look: secondary container when on,
+                    // an outline when off.
+                    .when(on, |d| d.bg(c(t.tonal)))
+                    .when(!on, |d| d.border_1().border_color(c(t.hint)))
+                    .hover(move |s| s.bg(if on { c(t.tonal).blend(t.hover) } else { t.hover }))
                     .cursor_pointer()
-                    .child(icon(ic, 15., if on { BUTTON } else { t.hint }))
-                    .child(div().min_w_0().overflow_hidden().text_ellipsis().text_size(px(12.)).text_color(c(if on { t.text } else { t.muted })).child(label))
+                    .child(icon(if on { "check" } else { ic }, 18., if on { t.on_tonal } else { t.muted }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(font::LABEL_LARGE))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(if on { t.on_tonal } else { t.muted }))
+                            .child(label),
+                    )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let mut p = cur;
                         let v = get(&mut p);
@@ -201,10 +213,10 @@ impl CmWindow {
                         .max_w(px(220.))
                         .px_3()
                         .py(px(6.))
-                        .rounded(px(8.))
-                        .text_size(px(13.))
-                        .when(l.mine, |d| d.bg(c(ACCENT)).text_color(gpui::white()))
-                        .when(!l.mine, |d| d.bg(c(t.pane)).text_color(c(t.text)))
+                        .rounded(px(shape::LARGE))
+                        .text_size(px(font::BODY_MEDIUM))
+                        .when(l.mine, |d| d.bg(c(t.accent)).text_color(c(t.on_accent)))
+                        .when(!l.mine, |d| d.bg(c(t.surface_highest)).text_color(c(t.text)))
                         .child(l.text.clone()),
                 ),
             );
@@ -214,13 +226,13 @@ impl CmWindow {
             .min_h_0()
             .mx_3()
             .mt_3()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(c(t.border))
+            .rounded(px(shape::MEDIUM))
+            .bg(c(t.surface_low))
+            .overflow_hidden()
             .flex()
             .flex_col()
             .child(log)
-            .child(div().p_2().border_t_1().border_color(c(t.border)).child(self.reply.clone()))
+            .child(div().p_2().child(self.reply.clone()))
     }
 }
 
@@ -243,7 +255,7 @@ impl Render for CmWindow {
         };
 
         // Tabs, when more than one person.
-        let mut tabs = div().h(px(30.)).flex_none().flex().items_center().bg(c(t.pane)).border_b_1().border_color(c(t.border));
+        let mut tabs = div().h(px(36.)).flex_none().flex().items_center().bg(c(t.pane)).border_b_1().border_color(c(t.border));
         if items.len() > 1 {
             for (i, x) in items.iter().enumerate() {
                 let sel = Some(&x.session) == self.selected.as_ref();
@@ -255,17 +267,20 @@ impl Render for CmWindow {
                 tabs = tabs.child(
                     div()
                         .id(("cm-tab", i))
+                        .relative()
                         .h_full()
                         .px_3()
                         .flex()
                         .items_center()
                         .gap_1()
-                        .text_size(px(12.))
+                        .text_size(px(font::LABEL_MEDIUM))
+                        .font_weight(FontWeight::MEDIUM)
                         .cursor_pointer()
-                        .when(sel, |d| d.bg(c(t.bg)).text_color(c(t.text)))
+                        .hover(move |s| s.bg(t.hover))
+                        .when(sel, |d| d.text_color(c(t.text)).child(indicator(t)))
                         .when(!sel, |d| d.text_color(c(t.muted)))
-                        .when(x.ask, |d| d.child(div().size(px(6.)).rounded_full().bg(c(ERR))))
-                        .child(icon(ic, 12., if sel { ACCENT } else { t.hint }))
+                        .when(x.ask, |d| d.child(div().size(px(6.)).rounded_full().bg(c(t.err))))
+                        .child(icon(ic, 14., if sel { t.accent } else { t.muted }))
                         .child(label)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.selected = Some(s.clone());
@@ -276,7 +291,7 @@ impl Render for CmWindow {
         }
 
         let session = it.session.clone();
-        let mut body = div().flex_1().min_h_0().flex().flex_col().child(self.card(it));
+        let mut body = div().flex_1().min_h_0().flex().flex_col().child(self.card(it, t));
         let actions;
         if it.ask {
             body = body.child(
@@ -322,7 +337,7 @@ impl Render for CmWindow {
         }
         root.when(items.len() > 1, |d| d.child(tabs))
             .child(body)
-            .child(div().p_3().border_t_1().border_color(c(t.border)).child(actions))
+            .child(div().p_3().child(actions))
             .child(div().h(px(18.)).px_3().flex().items_center().gap_1().child(icon("shield-check", 11., t.hint)).child(
                 div().text_size(px(10.)).text_color(c(t.hint)).child("End-to-end encrypted"),
             ))

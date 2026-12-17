@@ -3,8 +3,11 @@
 
 use super::{
     Windows,
-    theme::{ACCENT, ERR, OK, Pref, Theme, WARN, c, ca, peer_color, tag_color, theme},
-    widgets::{checkbox, Btn, HasMenu, MONO, Menu, MenuItem, Submit, TextField, button, dialog, icon, icon_button, menu_layer, radio, tab, toast},
+    theme::{Pref, Theme, c, ca, font, peer_color, shape, tag_color, theme},
+    widgets::{
+        Btn, HasMenu, MONO, Menu, MenuItem, Submit, TextField, button, checkbox, close_button, dialog, icon, icon_button, icon_filled,
+        indicator, menu_layer, radio, tab, tag_chip, toast,
+    },
 };
 use crate::{
     config::{Accept, Peer, Quality, ThemePref},
@@ -14,6 +17,10 @@ use futures::channel::mpsc;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FontWeight, Render, SharedString, TitlebarOptions, Window,
     WindowBounds, WindowOptions, div, point, prelude::*, px, size,
+};
+use gpui_kit_material::{
+    components::{CheckboxState, IconButtonVariant, MaterialButton},
+    tokens::elevation,
 };
 use std::time::{Duration, Instant};
 use tether_proto::msg::SessionKind;
@@ -137,7 +144,7 @@ impl MainWindow {
         cx.subscribe(&search, |_, _, _: &Submit, cx| cx.notify()).detach();
         window.focus(&connect_id.read(cx).focus.clone(), cx);
         // Re-render on system light/dark changes.
-        cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
+        super::prepare_window(window, cx);
         MainWindow {
             core,
             page: Page::Home,
@@ -381,14 +388,14 @@ impl MainWindow {
 
     fn tab_bar(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
-            .h(px(32.))
+            .h(px(40.))
             .flex_none()
             .flex()
             .items_center()
             .bg(c(t.pane))
             .border_b_1()
             .border_color(c(t.border))
-            .child(div().px_3().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(c(ACCENT)).child("tether"))
+            .child(div().px_4().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::BOLD).text_color(c(t.accent)).child("tether"))
             .child(tab(t, "tab-home", "house", "Home", self.page == Page::Home).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.page = Page::Home;
                 cx.notify();
@@ -400,7 +407,7 @@ impl MainWindow {
                         this.page = Page::Settings;
                         cx.notify();
                     }))
-                    .child(icon_button(t, "close-settings", "x", 12.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(close_button(t, "close-settings").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.settings_open = false;
                         this.page = Page::Home;
@@ -421,8 +428,8 @@ impl MainWindow {
         let cfg = self.core.cfg();
         let id_text = id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| "...".into());
         let raw = id.clone().unwrap_or_default();
-        let label = |s: &'static str| div().text_size(px(14.)).text_color(ca(t.text & 0xffffff, 0x80)).child(s);
-        let bar = |h: f32| div().w(px(2.)).h(px(h)).mt(px(5.)).bg(c(ACCENT)).flex_none();
+        let label = |s: &'static str| div().text_size(px(font::LABEL_LARGE)).font_weight(FontWeight::MEDIUM).text_color(c(t.muted)).child(s);
+        let bar = |h: f32| div().w(px(3.)).h(px(h)).mt(px(5.)).rounded_full().bg(c(t.accent)).flex_none();
 
         let id_board = div()
             .ml(px(20.))
@@ -461,7 +468,7 @@ impl MainWindow {
                     .child(
                         div()
                             .id("my-id")
-                            .text_size(px(22.))
+                            .text_size(px(font::TITLE_LARGE))
                             .text_color(c(t.text))
                             .cursor_pointer()
                             .child(id_text)
@@ -495,7 +502,7 @@ impl MainWindow {
                                 div()
                                     .id("my-otp")
                                     .flex_1()
-                                    .text_size(px(15.))
+                                    .text_size(px(font::TITLE_MEDIUM))
                                     .text_color(c(t.text))
                                     .cursor_pointer()
                                     .child(if cfg.accept == Accept::Click { "-".to_string() } else { otp })
@@ -522,7 +529,7 @@ impl MainWindow {
             .flex()
             .flex_col()
             // Logo spot (the plain name until there is a logo).
-            .child(div().pt(px(26.)).pl(px(20.)).text_size(px(26.)).font_weight(FontWeight::BOLD).text_color(c(ACCENT)).child("tether"))
+            .child(div().pt(px(26.)).pl(px(20.)).text_size(px(28.)).font_weight(FontWeight::BOLD).text_color(c(t.accent)).child("tether"))
             .child(
                 div()
                     .pl(px(20.))
@@ -532,8 +539,8 @@ impl MainWindow {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(div().text_size(px(19.)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child("Your Desktop"))
-                    .child(div().text_size(px(12.)).text_color(c(t.muted)).child("Your desktop can be accessed with this ID and password.")),
+                    .child(div().text_size(px(font::TITLE_LARGE)).text_color(c(t.text)).child("Your Desktop"))
+                    .child(div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child("Your desktop can be accessed with this ID and password.")),
             )
             .child(id_board)
             .child(pw_board)
@@ -558,9 +565,9 @@ impl MainWindow {
             .pt(px(24.))
             .px(px(20.))
             .pb(px(22.))
-            .rounded(px(13.))
-            .border_1()
-            .border_color(c(t.pane))
+            .rounded(px(shape::MEDIUM))
+            .bg(c(t.surface_low))
+            .shadow(elevation::level(1))
             .flex()
             .flex_col()
             .child(
@@ -569,7 +576,7 @@ impl MainWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_size(px(19.)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child("Control Remote Desktop")),
+                    .child(div().text_size(px(font::TITLE_LARGE)).text_color(c(t.text)).child("Control Remote Desktop")),
             )
             .child(self.connect_id.clone())
             .child(
@@ -583,18 +590,8 @@ impl MainWindow {
                         this.connect(SessionKind::Control, cx)
                     })))
                     .child(
-                        div()
-                            .id("connect-more")
-                            .size(px(28.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(c(t.border))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(c(t.hover)))
-                            .child(icon("ellipsis", 16., t.muted))
+                        icon_button(t, "connect-more", "ellipsis", 16.)
+                            .variant(IconButtonVariant::Outlined)
                             .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
                                 this.menu = Some(Menu {
                                     at: ev.position(),
@@ -762,14 +759,16 @@ impl MainWindow {
             tabs = tabs.child(
                 div()
                     .id(("peer-tab", n))
-                    .h(px(32.))
-                    .px(px(6.))
+                    .relative()
+                    .h(px(40.))
+                    .px(px(10.))
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .border_b_2()
-                    .border_color(if sel { c(ACCENT) } else { gpui::transparent_black() })
-                    .child(icon(ic, 18., if sel { ACCENT } else { t.muted }))
+                    .rounded_t(px(shape::SMALL))
+                    .hover(move |s| s.bg(t.hover))
+                    .child(icon(ic, 20., if sel { t.accent } else { t.muted }))
+                    .when(sel, |d| d.child(indicator(t)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.peer_tab = pt;
                         if pt == PeerTab::Discovered {
@@ -841,8 +840,8 @@ impl MainWindow {
                     .flex_col()
                     .items_center()
                     .gap_2()
-                    .child(icon(PEER_TABS.iter().find(|p| p.0 == self.peer_tab).map(|p| p.1).unwrap_or("clock"), 40., t.hint))
-                    .child(div().text_size(px(13.)).text_color(c(t.hint)).child(msg)),
+                    .child(icon(PEER_TABS.iter().find(|p| p.0 == self.peer_tab).map(|p| p.1).unwrap_or("clock"), 48., t.hint))
+                    .child(div().text_size(px(font::BODY_MEDIUM)).text_color(c(t.muted)).child(msg)),
             );
         } else if self.grid {
             let mut wrap = div().flex().flex_wrap().gap(px(12.));
@@ -869,7 +868,7 @@ impl MainWindow {
                     .items_center()
                     .pr(px(12.))
                     .child(tabs)
-                    .child(div().ml_2().text_size(px(13.)).text_color(c(t.muted)).child(title))
+                    .child(div().ml_3().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child(title))
                     .child(div().flex_1())
                     .when(self.searching, |d| d.child(div().w(px(200.)).mr_1().child(self.search.clone())))
                     .child(actions),
@@ -888,29 +887,18 @@ impl MainWindow {
         for (n, tag) in all_tags.clone().into_iter().enumerate() {
             let on = self.tag_filter.contains(&tag);
             let (a, b) = (tag.clone(), tag.clone());
+            let color = tag_color(&tag, &all_tags);
             wrap = wrap.child(
                 div()
                     .id(("tag", n))
-                    .h(px(24.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded(px(12.))
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .when(on, |d| d.bg(c(ACCENT)).text_color(gpui::white()))
-                    .when(!on, |d| d.bg(c(t.pane)).text_color(c(t.text)).hover(move |s| s.bg(c(t.hover))))
-                    .child(div().size(px(8.)).rounded_full().bg(tag_color(&tag, &all_tags)))
-                    .child(tag)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(tag_chip(("tag-chip", n), tag, color, on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(i) = this.tag_filter.iter().position(|t| *t == a) {
                             this.tag_filter.remove(i);
                         } else {
                             this.tag_filter.push(a.clone());
                         }
                         cx.notify();
-                    }))
+                    })))
                     .on_mouse_down(
                         gpui::MouseButton::Right,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -925,11 +913,11 @@ impl MainWindow {
             .w(px(180.))
             .flex_none()
             .mt_2()
+            .mb_3()
             .mr(px(12.))
-            .p_2()
-            .rounded(px(5.))
-            .border_1()
-            .border_color(c(t.border))
+            .p(px(12.))
+            .rounded(px(shape::MEDIUM))
+            .bg(c(t.surface_low))
             .flex()
             .flex_col()
             .gap_2()
@@ -937,7 +925,7 @@ impl MainWindow {
                 div()
                     .flex()
                     .items_center()
-                    .child(div().flex_1().text_size(px(13.)).text_color(c(t.muted)).child("Tags"))
+                    .child(div().flex_1().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child("Tags"))
                     .child(icon_button(t, "tags-menu", "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         let mut items = vec![MenuItem::new("Add tag", |this: &mut Self, window, cx| {
                             this.tag_name.update(cx, |f, cx| f.set("", cx));
@@ -952,7 +940,7 @@ impl MainWindow {
                     }))),
             )
             .child(wrap)
-            .when(self.core.cfg().tags.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(c(t.hint)).child("No tags yet")))
+            .when(self.core.cfg().tags.is_empty(), |d| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child("No tags yet")))
     }
 
     fn peer_label(id: &str, p: &Peer) -> String {
@@ -980,14 +968,14 @@ impl MainWindow {
             .id(("peer", n))
             .w(px(220.))
             .h(px(140.))
-            .rounded(px(5.))
+            .rounded(px(shape::MEDIUM))
             .overflow_hidden()
-            .border_1()
-            .border_color(c(t.border))
+            .bg(c(t.surface_low))
+            .shadow(elevation::level(1))
             .flex()
             .flex_col()
             .cursor_pointer()
-            .hover(|s| s.border_color(c(ACCENT)))
+            .hover(|s| s.shadow(elevation::level(2)))
             .on_click(cx.listener(move |_, ev: &ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
                     super::open_session(cx, cid.clone(), String::new(), SessionKind::Control);
@@ -1007,16 +995,16 @@ impl MainWindow {
             )
             .child(
                 div()
-                    .h(px(36.))
-                    .px_2()
-                    .bg(c(t.pane))
+                    .h(px(40.))
+                    .pl(px(12.))
+                    .pr(px(4.))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { OK } else { t.hint })))
-                    .child(div().flex_1().overflow_hidden().text_size(px(14.)).text_color(c(t.text)).child(Self::peer_label(&id, &p)))
+                    .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { t.ok } else { t.hint })))
+                    .child(div().flex_1().overflow_hidden().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child(Self::peer_label(&id, &p)))
                     .children(p.tags.iter().take(4).map(|tag| div().size(px(8.)).rounded_full().bg(tag_color(tag, &all_tags))))
-                    .when(p.favorite, |d| d.child(icon("star", 12., WARN)))
+                    .when(p.favorite, |d| d.child(icon_filled("star", 16., t.warn)))
                     .child(icon_button(t, ("peer-menu", n), "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.peer_menu(mid.clone(), ev.position());
@@ -1031,41 +1019,41 @@ impl MainWindow {
         let (cid, mid) = (id.clone(), id.clone());
         div()
             .id(("peer-row", n))
-            .h(px(46.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(c(t.border))
+            .h(px(48.))
+            .rounded(px(shape::MEDIUM))
+            .bg(c(t.surface_low))
             .flex()
             .items_center()
             .gap_3()
             .pr_1()
             .overflow_hidden()
             .cursor_pointer()
-            .hover(|s| s.border_color(c(ACCENT)))
+            .hover(move |s| s.bg(c(t.surface_high)))
             .on_click(cx.listener(move |_, ev: &ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
                     super::open_session(cx, cid.clone(), String::new(), SessionKind::Control);
                 }
             }))
-            .child(div().w(px(46.)).h_full().bg(peer_color(&id, &p.os).opacity(0.5)).flex().items_center().justify_center().child(icon(Self::os_icon(&p.os), 22., 0xffffff)))
-            .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { OK } else { t.hint })))
+            .child(div().w(px(48.)).h_full().bg(peer_color(&id, &p.os).opacity(0.5)).flex().items_center().justify_center().child(icon(Self::os_icon(&p.os), 22., 0xffffff)))
+            .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { t.ok } else { t.hint })))
             .child(div().w(px(160.)).text_size(px(14.)).text_color(c(t.text)).child(Self::peer_label(&id, &p)))
             .child(div().flex_1().text_size(px(12.)).text_color(c(t.muted)).child(who))
             .children(p.tags.iter().take(3).map(|tag| {
                 div()
-                    .h(px(20.))
+                    .h(px(24.))
                     .px_2()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .rounded(px(10.))
-                    .bg(c(t.pane))
-                    .text_size(px(11.))
-                    .text_color(c(t.text))
+                    .rounded(px(shape::SMALL))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .text_size(px(font::LABEL_MEDIUM))
+                    .text_color(c(t.muted))
                     .child(div().size(px(6.)).rounded_full().bg(tag_color(tag, &all_tags)))
                     .child(tag.clone())
             }))
-            .when(p.favorite, |d| d.child(icon("star", 12., WARN)))
+            .when(p.favorite, |d| d.child(icon_filled("star", 16., t.warn)))
             .child(icon_button(t, ("peer-row-menu", n), "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 this.peer_menu(mid.clone(), ev.position());
@@ -1076,21 +1064,21 @@ impl MainWindow {
     fn status_bar(&self, t: Theme) -> Div {
         let link = self.core.state.lock().unwrap().link.clone();
         let (dot, label) = match &link {
-            Link::Online => (OK, "Ready".to_string()),
-            Link::Connecting => (WARN, "Connecting to the server…".to_string()),
-            Link::Offline(e) => (ERR, format!("Not ready. Please check your connection ({e})")),
+            Link::Online => (t.ok, "Ready".to_string()),
+            Link::Connecting => (t.warn, "Connecting to the server…".to_string()),
+            Link::Offline(e) => (t.err, format!("Not ready. Please check your connection ({e})")),
         };
         div()
             .h(px(40.))
             .flex_none()
             .border_t_1()
-            .border_color(c(t.pane))
+            .border_color(c(t.border))
             .px(px(12.))
             .flex()
             .items_center()
             .gap(px(8.))
             .child(div().size(px(8.)).rounded_full().bg(c(dot)).flex_none())
-            .child(div().text_size(px(13.)).text_color(c(t.text)).overflow_hidden().child(label))
+            .child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
     }
 
     fn home(&mut self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1131,33 +1119,38 @@ impl MainWindow {
             .w_full()
             .max_w(px(560.))
             .p(px(16.))
-            .rounded(px(6.))
+            .rounded(px(shape::MEDIUM))
             .bg(c(t.bg))
-            .border_1()
-            .border_color(c(t.border))
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c(t.text)).mb_1().child(title.to_string()))
+            .child(div().text_size(px(font::TITLE_MEDIUM)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).mb_1().child(title.to_string()))
     }
 
     fn settings(&mut self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut nav = div().w(px(200.)).flex_none().h_full().bg(c(t.pane)).pt_3().flex().flex_col();
+        let mut nav = div().w(px(200.)).flex_none().h_full().bg(c(t.pane)).pt_3().px(px(12.)).flex().flex_col().gap(px(2.));
         for (n, (s, ic, label)) in SECTIONS.into_iter().enumerate() {
             let sel = self.section == s;
             nav = nav.child(
                 div()
                     .id(("section", n))
-                    .h(px(40.))
-                    .px(px(20.))
+                    .h(px(48.))
+                    .px(px(16.))
                     .flex()
                     .items_center()
                     .gap_3()
+                    .rounded_full()
                     .cursor_pointer()
-                    .when(sel, |d| d.bg(c(t.bg)))
-                    .hover(move |d| d.bg(c(t.hover)))
-                    .child(icon(ic, 18., if sel { ACCENT } else { t.muted }))
-                    .child(div().text_size(px(14.)).text_color(c(if sel { ACCENT } else { t.text })).child(label))
+                    .when(sel, |d| d.bg(c(t.tonal)))
+                    .hover(move |d| d.bg(if sel { c(t.tonal).blend(t.hover) } else { t.hover }))
+                    .child(icon(ic, 22., if sel { t.on_tonal } else { t.muted }))
+                    .child(
+                        div()
+                            .text_size(px(font::LABEL_LARGE))
+                            .font_weight(if sel { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                            .text_color(c(if sel { t.on_tonal } else { t.muted }))
+                            .child(label),
+                    )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.section = s;
                         cx.notify();
@@ -1166,14 +1159,15 @@ impl MainWindow {
         }
         let cfg = self.core.cfg();
         let mut body = div().id("settings-body").flex_1().min_w_0().h_full().overflow_y_scroll().bg(c(t.pane)).p(px(20.)).flex().flex_col().gap_4();
-        let muted = |s: String| div().text_size(px(12.)).text_color(c(t.muted)).child(s);
+        let muted = |s: String| div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child(s);
         match self.section {
             Section::General => {
                 let mut card = Self::card(t, "Theme");
                 for (n, (v, label)) in [(ThemePref::Light, "Light"), (ThemePref::Dark, "Dark"), (ThemePref::System, "Follow system")].into_iter().enumerate() {
-                    card = card.child(radio(t, ("theme", n), label, cfg.theme == v).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    card = card.child(radio(t, ("theme", n), label, cfg.theme == v).on_change(cx.listener(move |this, _: &bool, window, cx| {
                         this.core.update_cfg(|c| c.theme = v);
                         cx.set_global(Pref(v));
+                        super::theme::sync(cx);
                         cx.refresh_windows();
                         let _ = window;
                     })));
@@ -1190,7 +1184,7 @@ impl MainWindow {
                 .into_iter()
                 .enumerate()
                 {
-                    approve = approve.child(radio(t, ("accept", n), label, cfg.accept == mode).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    approve = approve.child(radio(t, ("accept", n), label, cfg.accept == mode).on_change(cx.listener(move |this, _: &bool, _, cx| {
                         this.core.update_cfg(|c| c.accept = mode);
                         cx.notify();
                     })));
@@ -1256,9 +1250,10 @@ impl MainWindow {
                         },
                     ))));
                 let lan = Self::card(t, "Local network")
-                    .child(checkbox(t, "direct-access", "Enable direct IP access", cfg.direct_access).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.core.update_cfg(|c| c.direct_access = !c.direct_access);
+                    .child(checkbox(t, "direct-access", "Enable direct IP access", cfg.direct_access).on_change(cx.listener(
+                        |this, on: &CheckboxState, _, cx| {
+                            let on = *on == CheckboxState::Checked;
+                            this.core.update_cfg(|c| c.direct_access = on);
                             cx.notify();
                         },
                     )))
@@ -1266,9 +1261,10 @@ impl MainWindow {
                         "Computers on your network can connect by typing this computer's IP address, without the server. They still need the password or your Accept. Port {}.",
                         cfg.direct_port
                     )))
-                    .child(checkbox(t, "lan-discovery", "Let other computers on this network find this one", cfg.lan_discovery).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.core.update_cfg(|c| c.lan_discovery = !c.lan_discovery);
+                    .child(checkbox(t, "lan-discovery", "Let other computers on this network find this one", cfg.lan_discovery).on_change(
+                        cx.listener(|this, on: &CheckboxState, _, cx| {
+                            let on = *on == CheckboxState::Checked;
+                            this.core.update_cfg(|c| c.lan_discovery = on);
                             cx.notify();
                         }),
                     ))
@@ -1278,7 +1274,7 @@ impl MainWindow {
             Section::Display => {
                 let mut card = Self::card(t, "Default image quality");
                 for (n, q) in Quality::ALL.into_iter().enumerate() {
-                    card = card.child(radio(t, ("quality", n), q.label(), cfg.quality == q).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    card = card.child(radio(t, ("quality", n), q.label(), cfg.quality == q).on_change(cx.listener(move |this, _: &bool, _, cx| {
                         this.core.update_cfg(|c| c.quality = q);
                         cx.notify();
                     })));
@@ -1289,7 +1285,7 @@ impl MainWindow {
                 body = body.child(
                     Self::card(t, "Account")
                         .child(muted("Signing in to your tether server (including with GitHub) comes with the web console.".into()))
-                        .child(div().flex().child(button(t, "login", "Login", Btn::Primary).opacity(0.5))),
+                        .child(div().flex().child(button(t, "login", "Login", Btn::Primary).disabled(true))),
                 );
             }
             Section::About => {
@@ -1298,7 +1294,7 @@ impl MainWindow {
                     div()
                         .flex()
                         .gap_3()
-                        .text_size(px(13.))
+                        .text_size(px(font::BODY_MEDIUM))
                         .child(div().w(px(120.)).text_color(c(t.muted)).child(k.to_string()))
                         .child(div().flex_1().text_color(c(t.text)).child(v))
                 };
@@ -1307,7 +1303,8 @@ impl MainWindow {
                         .child(row("Version", env!("CARGO_PKG_VERSION").into()))
                         .child(row("License", "MIT, free for any use".into()))
                         .child(row("Key fingerprint", fp).font_family(MONO))
-                        .child(row("Icons", "Lucide (ISC license)".into())),
+                        .child(row("Look", "Material 3 (gpui-kit-material, MIT)".into()))
+                        .child(row("Icons", "Material Symbols (Apache-2.0)".into())),
                 );
             }
         }
@@ -1321,37 +1318,21 @@ impl MainWindow {
         for (n, tag) in all_tags.clone().into_iter().enumerate() {
             let on = self.pick_tags.contains(&tag);
             let a = tag.clone();
-            wrap = wrap.child(
-                div()
-                    .id(("pick-tag", n))
-                    .h(px(26.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded(px(13.))
-                    .border_1()
-                    .cursor_pointer()
-                    .text_size(px(13.))
-                    .when(on, |d| d.bg(c(ACCENT)).border_color(c(ACCENT)).text_color(gpui::white()))
-                    .when(!on, |d| d.border_color(c(t.border)).text_color(c(t.text)).hover(move |s| s.bg(c(t.hover))))
-                    .child(div().size(px(8.)).rounded_full().bg(tag_color(&tag, &all_tags)))
-                    .child(tag)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(i) = this.pick_tags.iter().position(|t| *t == a) {
-                            this.pick_tags.remove(i);
-                        } else {
-                            this.pick_tags.push(a.clone());
-                        }
-                        cx.notify();
-                    })),
-            );
+            let color = tag_color(&tag, &all_tags);
+            wrap = wrap.child(tag_chip(("pick-tag", n), tag, color, on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(i) = this.pick_tags.iter().position(|t| *t == a) {
+                    this.pick_tags.remove(i);
+                } else {
+                    this.pick_tags.push(a.clone());
+                }
+                cx.notify();
+            })));
         }
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_size(px(13.)).text_color(c(t.muted)).child("Tags"))
+            .child(div().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child("Tags"))
             .child(wrap)
             .child(
                 div()
@@ -1363,8 +1344,8 @@ impl MainWindow {
             )
     }
 
-    fn cancel_btn(t: Theme, id: &'static str, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        button(t, id, "Cancel", Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+    fn cancel_btn(t: Theme, id: &'static str, cx: &mut Context<Self>) -> MaterialButton {
+        button(t, id, "Cancel", Btn::Text).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
             this.dialog = None;
             cx.notify();
         }))
@@ -1455,7 +1436,7 @@ impl MainWindow {
                 div().flex().flex_col().gap_2().child(format!("A name for {}", tether_proto::id::pretty(id))).child(self.rename.clone()),
                 div()
                     .flex()
-                    .child(button(t, "rename-cancel", "Cancel", Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .child(button(t, "rename-cancel", "Cancel", Btn::Text).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.dialog = None;
                         cx.notify();
                     })))
@@ -1470,7 +1451,7 @@ impl MainWindow {
                     div().child(format!("Remove {} from this list?", tether_proto::id::pretty(&id))),
                     div()
                         .flex()
-                        .child(button(t, "rm-cancel", "Cancel", Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(button(t, "rm-cancel", "Cancel", Btn::Text).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.dialog = None;
                             cx.notify();
                         })))

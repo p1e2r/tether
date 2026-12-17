@@ -5,7 +5,7 @@
 use super::{
     files::FilesView,
     tunnels::TunnelView,
-    theme::{ACCENT, BUTTON, RED, Theme, WARN, c, ca, theme},
+    theme::{Theme, c, ca, theme},
     widgets::{Btn, HasMenu, MAC, Menu, MenuItem, Submit, TextField, button, dialog, icon, icon_button, menu_layer, tab, toast},
 };
 use crate::{
@@ -350,7 +350,7 @@ impl RemoteWindow {
     pub fn new(core: CoreRef, files_mode: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (wake, rx) = mpsc::unbounded();
         super::spawn_wake(rx, cx, Self::poll);
-        cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
+        super::prepare_window(window, cx);
         RemoteWindow { core, files_mode, wake, tabs: vec![], active: 0, next_sid: 0, toolbar_open: true, menu: None, toast: None }
     }
 
@@ -530,7 +530,7 @@ impl RemoteWindow {
                 SessionKind::Tunnel => "cable",
                 _ => "monitor",
             };
-            let dot = if s.connected { super::theme::OK } else if s.closed.is_some() { super::theme::ERR } else { WARN };
+            let dot = if s.connected { t.ok } else if s.closed.is_some() { t.err } else { t.warn };
             bar = bar.child(
                 tab(t, ("tab", i), ic, s.label(&self.core), sel)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -587,7 +587,7 @@ impl RemoteWindow {
         let mut bar = div().flex().items_center().gap(px(4.));
         // Monitors.
         bar = bar.child(
-            Self::tool("tb-display", "monitor", BUTTON).child(
+            Self::tool("tb-display", "monitor", t.accent).child(
                 div().absolute().bottom(px(1.)).right(px(3.)).text_size(px(9.)).text_color(gpui::white()).child(format!("{}", s.display + 1)),
             )
             .relative()
@@ -613,7 +613,7 @@ impl RemoteWindow {
             })),
         );
         // Display settings.
-        bar = bar.child(Self::tool("tb-quality", "tv-minimal", BUTTON).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        bar = bar.child(Self::tool("tb-quality", "tv-minimal", t.accent).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             let Some(s) = this.tabs.get(idx) else { return };
             let cur = s.quality;
             let mut items: Vec<MenuItem<Self>> = Quality::ALL
@@ -642,7 +642,7 @@ impl RemoteWindow {
         })));
         // Keyboard and actions.
         if s.perms.input {
-            bar = bar.child(Self::tool("tb-keyboard", "keyboard", BUTTON).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            bar = bar.child(Self::tool("tb-keyboard", "keyboard", t.accent).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 let Some(s) = this.tabs.get(idx) else { return };
                 let act = |label: &'static str, a: RemoteAction| {
                     MenuItem::new(label, move |this: &mut Self, _, _| {
@@ -662,9 +662,9 @@ impl RemoteWindow {
         if s.perms.chat {
             let unread = s.unread;
             bar = bar.child(
-                Self::tool("tb-chat", "message-square", BUTTON)
+                Self::tool("tb-chat", "message-square", t.accent)
                     .relative()
-                    .when(unread > 0, |d| d.child(div().absolute().top(px(2.)).right(px(2.)).size(px(8.)).rounded_full().bg(c(RED))))
+                    .when(unread > 0, |d| d.child(div().absolute().top(px(2.)).right(px(2.)).size(px(8.)).rounded_full().bg(c(t.err))))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if let Some(t) = this.tabs.get_mut(idx) {
                             t.chat_open = !t.chat_open;
@@ -677,13 +677,13 @@ impl RemoteWindow {
             );
         }
         if s.perms.file_transfer {
-            bar = bar.child(Self::tool("tb-files", "folder", BUTTON).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            bar = bar.child(Self::tool("tb-files", "folder", t.accent).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if let Some(t) = this.tabs.get(idx) {
                     super::open_session(cx, t.target.clone(), t.password.clone(), SessionKind::FileTransfer);
                 }
             })));
         }
-        bar = bar.child(Self::tool("tb-close", "x", RED).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.close_tab(idx, window, cx))));
+        bar = bar.child(Self::tool("tb-close", "x", t.err).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.close_tab(idx, window, cx))));
 
         div().absolute().top_0().left_0().right_0().flex().flex_col().items_center().child(
             div()
@@ -724,7 +724,7 @@ impl RemoteWindow {
                         .py(px(6.))
                         .rounded(px(8.))
                         .text_size(px(13.))
-                        .when(l.mine, |d| d.bg(c(ACCENT)).text_color(gpui::white()))
+                        .when(l.mine, |d| d.bg(c(t.accent)).text_color(gpui::white()))
                         .when(!l.mine, |d| d.bg(c(t.pane)).text_color(c(t.text)))
                         .child(l.text.clone()),
                 ),
@@ -753,7 +753,7 @@ impl RemoteWindow {
                     .items_center()
                     .bg(c(t.pane))
                     .rounded_t(px(8.))
-                    .child(icon("message-square", 14., ACCENT))
+                    .child(icon("message-square", 14., t.accent))
                     .child(div().ml_2().flex_1().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child("Chat"))
                     .child(icon_button(t, "chat-close", "x", 12.).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if let Some(t) = this.tabs.get_mut(idx) {
@@ -822,7 +822,7 @@ impl RemoteWindow {
                         }
                     })),
                 ))
-                .when_some(n.error.clone(), |d, e| d.child(div().text_size(px(13.)).text_color(c(super::theme::ERR)).child(e)));
+                .when_some(n.error.clone(), |d, e| d.child(div().text_size(px(13.)).text_color(c(t.err)).child(e)));
             return Some(dialog(
                 t,
                 "Password Required",
@@ -974,7 +974,7 @@ impl Render for RemoteWindow {
                                 .px_3()
                                 .py_2()
                                 .rounded(px(6.))
-                                .bg(ca(WARN, 0xe0))
+                                .bg(ca(t.warn, 0xe0))
                                 .text_color(gpui::black())
                                 .text_size(px(12.))
                                 .child("This computer's key changed since last time. If it wasn't reinstalled, disconnect."),

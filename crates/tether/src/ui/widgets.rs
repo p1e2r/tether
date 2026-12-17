@@ -1,10 +1,20 @@
-//! Small building blocks shared by every window.
+//! Small building blocks shared by every window, in Material 3 style.
+//!
+//! Buttons, icon buttons, checkboxes, radios and chips are gpui-kit-material
+//! components. The text field, menus, dialogs, snackbars and tabs stay this
+//! app's own (they carry behavior the kit's versions don't: the Submit event,
+//! a secret field with reveal, select-all, menus at the pointer, dialogs and
+//! tabs drawn in the window itself), drawn with Material's roles and shapes.
 
-use super::theme::{ACCENT, BUTTON, ERR, Theme, c, ca, theme};
+use super::theme::{Theme, c, ca, font, shape, theme};
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, ElementId, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
     MouseDownEvent, Pixels, Point, Render, SharedString, Stateful, Svg, Window, anchored, deferred, div, prelude::*, px, svg,
 };
+use gpui_kit_material::components::{
+    ButtonSize, ButtonTone, ButtonVariant, IconButton, InputChip, MaterialButton, MaterialCheckbox, MaterialRadio,
+};
+use gpui_kit_material::tokens::elevation;
 use std::rc::Rc;
 
 pub const MAC: bool = cfg!(target_os = "macos");
@@ -16,8 +26,23 @@ pub const MONO: &str = "Consolas";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub const MONO: &str = "DejaVu Sans Mono";
 
+/// An app icon (a Material Symbol) in a color.
 pub fn icon(name: &str, size: f32, color: u32) -> Svg {
-    svg().path(SharedString::from(format!("icons/{name}.svg"))).size(px(size)).flex_none().text_color(c(color))
+    icon_hsla(name, size, c(color))
+}
+
+pub fn icon_hsla(name: &str, size: f32, color: gpui::Hsla) -> Svg {
+    svg().path(SharedString::from(super::icons::path(name, false))).size(px(size)).flex_none().text_color(color)
+}
+
+/// The filled form of an icon (a favorite's star).
+pub fn icon_filled(name: &str, size: f32, color: u32) -> Svg {
+    svg().path(SharedString::from(super::icons::path(name, true))).size(px(size)).flex_none().text_color(c(color))
+}
+
+/// A Material Symbol for a kit component.
+pub fn kit_icon(name: &str) -> gpui_kit_material::icons::Icon {
+    super::icons::symbol(name).unwrap_or_else(|| gpui_kit_material::icons::Symbol::named("help").expect("help symbol")).icon().into()
 }
 
 // ---------------------------------------------------------------------------
@@ -25,9 +50,9 @@ pub fn icon(name: &str, size: f32, color: u32) -> Svg {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum FieldStyle {
-    /// A bordered box.
+    /// Material outlined text field.
     Boxed,
-    /// The big remote ID field: large text over a line.
+    /// The big remote ID field: a Material filled text field with large text.
     Big,
 }
 
@@ -141,7 +166,8 @@ impl Render for TextField {
         let focused = self.focus.is_focused(window);
         let shown = if self.secret && !self.reveal { "•".repeat(self.text.chars().count()) } else { self.text.clone() };
         let big = self.style == FieldStyle::Big;
-        let caret = move || div().w(px(1.5)).h(px(if big { 26. } else { 16. })).bg(c(t.text));
+        // Material's caret is primary.
+        let caret = move || div().w(px(2.)).h(px(if big { 28. } else { 18. })).bg(c(t.accent));
         let empty = shown.is_empty();
         let base = div()
             .id("field")
@@ -155,19 +181,28 @@ impl Render for TextField {
             .cursor_text()
             .when(self.mono, |d| d.font_family(MONO));
         let base = if big {
-            base.h(px(42.)).text_size(px(22.)).border_b_1().border_color(c(if focused { ACCENT } else { t.border }))
+            // Filled text field: a container with top corners and an active
+            // indicator line, 1px at rest and 2px primary when focused.
+            base.h(px(52.))
+                .px(px(16.))
+                .text_size(px(font::TITLE_LARGE))
+                .bg(c(t.surface_highest))
+                .rounded_t(px(shape::XS))
+                .when(focused, |d| d.border_b_2().border_color(c(t.accent)))
+                .when(!focused, |d| d.border_b_1().border_color(c(t.muted)).hover(move |s| s.bg(c(t.surface_highest)).border_color(c(t.text))))
         } else {
-            base.h(px(32.))
-                .px_2()
-                .text_size(px(14.))
-                .rounded(px(4.))
-                .bg(c(t.field))
-                .border_1()
-                .border_color(c(if focused { ACCENT } else { t.border }))
+            // Outlined text field: a 1px outline at rest, 2px primary when
+            // focused, extra-small corners.
+            base.h(px(40.))
+                .px(px(if focused { 11. } else { 12. }))
+                .text_size(px(font::BODY_MEDIUM))
+                .rounded(px(shape::XS))
+                .when(focused, |d| d.border_2().border_color(c(t.accent)))
+                .when(!focused, |d| d.border_1().border_color(c(t.hint)).hover(move |s| s.border_color(c(t.text))))
         };
         base.when(empty && focused, |d| d.child(caret()))
-            .when(empty, |d| d.child(div().text_color(c(t.hint)).child(self.placeholder.clone())))
-            .when(!empty, |d| d.child(div().text_color(c(t.text)).when(self.all && focused, |d| d.bg(ca(ACCENT, 0x40))).child(shown)))
+            .when(empty, |d| d.child(div().text_color(c(t.muted)).child(self.placeholder.clone())))
+            .when(!empty, |d| d.child(div().text_color(c(t.text)).when(self.all && focused, |d| d.bg(ca(t.accent, 0x40))).child(shown)))
             .when(!empty && focused, |d| d.child(caret()))
     }
 }
@@ -177,92 +212,66 @@ impl Render for TextField {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Btn {
-    /// Filled blue.
+    /// Material filled button (primary).
     Primary,
-    /// Outlined.
+    /// Material outlined button.
     Outline,
-    /// Filled red.
+    /// Material filled button in the error roles.
     Danger,
+    /// Material text button.
+    Text,
 }
 
-pub fn button(t: Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Btn) -> Stateful<Div> {
-    let d = div()
-        .id(id)
-        .h(px(28.))
-        .px(px(14.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.))
-        .text_size(px(13.))
-        .cursor_pointer()
-        .child(label.into());
+/// A Material 3 common button (pill shape, label-large text), at the kit's
+/// extra-small size (32px) so it sits where RustDesk's buttons do.
+pub fn button(_t: Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Btn) -> MaterialButton {
+    let b = MaterialButton::new(id).button_size(ButtonSize::ExtraSmall).flex_none().child(label.into());
     match kind {
-        Btn::Primary => d.bg(c(ACCENT)).text_color(gpui::white()).hover(|s| s.bg(c(BUTTON))),
-        Btn::Danger => d.bg(c(ERR)).text_color(gpui::white()).hover(|s| s.bg(ca(ERR, 0xd0))),
-        Btn::Outline => d.border_1().border_color(c(t.border)).text_color(c(t.text)).hover(move |s| s.bg(c(t.hover))),
+        Btn::Primary => b.variant(ButtonVariant::Filled),
+        Btn::Outline => b.variant(ButtonVariant::Outlined),
+        Btn::Danger => b.variant(ButtonVariant::Filled).tone(ButtonTone::Danger),
+        Btn::Text => b.variant(ButtonVariant::Text),
     }
 }
 
-/// A plain icon that lights up on hover.
-pub fn icon_button(t: Theme, id: impl Into<ElementId>, name: &str, size: f32) -> Stateful<Div> {
+/// A Material 3 standard icon button (32px, 20px symbol). `size` is the
+/// app's old icon size, kept only to pick the label.
+pub fn icon_button(_t: Theme, id: impl Into<ElementId>, name: &str, _size: f32) -> IconButton {
+    let label = name.replace('-', " ");
+    IconButton::new(id, kit_icon(name), label).button_size(ButtonSize::ExtraSmall).flex_none()
+}
+
+/// A small round close button for tabs, chips and panels: too small for a
+/// Material icon button, so drawn here with Material's state layer.
+pub fn close_button(t: Theme, id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(size + 8.))
+        .size(px(20.))
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(px(4.))
+        .rounded_full()
         .cursor_pointer()
-        .hover(move |s| s.bg(c(t.hover)))
-        .child(icon(name, size, t.muted))
+        .hover(move |s| s.bg(t.hover))
+        .active(move |s| s.bg(t.press))
+        .child(icon("x", 14., t.muted))
 }
 
-pub fn radio(t: Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap_2()
-        .py_1()
-        .cursor_pointer()
-        .child(
-            div()
-                .size(px(16.))
-                .rounded_full()
-                .border_2()
-                .border_color(c(if on { ACCENT } else { t.hint }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(on, |d| d.child(div().size(px(8.)).rounded_full().bg(c(ACCENT)))),
-        )
-        .child(div().text_size(px(14.)).text_color(c(t.text)).child(label.into()))
+/// A Material radio button with its label.
+pub fn radio(_t: Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> MaterialRadio {
+    MaterialRadio::new(id, label).visible_label(true).selected(on)
 }
 
-pub fn checkbox(t: Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap_2()
-        .py_1()
-        .cursor_pointer()
-        .child(
-            div()
-                .size(px(16.))
-                .rounded(px(3.))
-                .border_2()
-                .border_color(c(if on { ACCENT } else { t.hint }))
-                .when(on, |d| d.bg(c(ACCENT)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(on, |d| d.child(icon("check", 12., 0xffffff))),
-        )
-        .child(div().text_size(px(14.)).text_color(c(t.text)).child(label.into()))
+/// A Material checkbox with its label.
+pub fn checkbox(_t: Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> MaterialCheckbox {
+    MaterialCheckbox::new(id, label).show_label(true).checked(on)
+}
+
+/// An address book tag as a Material input chip: its color dot, selected
+/// when picked.
+pub fn tag_chip(id: impl Into<ElementId>, tag: impl Into<SharedString>, color: gpui::Hsla, on: bool) -> InputChip {
+    InputChip::new(id, tag).avatar(div().size(px(10.)).m(px(7.)).rounded_full().bg(color)).selected(on)
 }
 
 // ---------------------------------------------------------------------------
@@ -304,41 +313,47 @@ pub trait HasMenu: Sized + 'static {
     fn menu_slot(&mut self) -> &mut Option<Menu<Self>>;
 }
 
-/// Draws the open menu (if any) over the whole window.
+/// Draws the open menu (if any) over the whole window: a Material menu
+/// (surface container, extra-small corners, level 2 elevation).
 pub fn menu_layer<V: HasMenu + Render>(view: &mut V, cx: &mut Context<V>) -> Option<AnyElement> {
     let t = theme(cx);
     let menu = view.menu_slot().as_ref()?;
+    let any_check = menu.items.iter().any(|i| i.checked.is_some());
     let mut list = div()
         .id("menu")
         .occlude()
         .min_w(px(180.))
-        .py_1()
-        .rounded(px(5.))
-        .bg(c(t.bg))
-        .border_1()
-        .border_color(c(t.border))
-        .shadow_lg()
+        .max_w(px(280.))
+        .py(px(8.))
+        .rounded(px(shape::XS))
+        .bg(c(t.pane))
+        .shadow(elevation::level(2))
         .flex()
         .flex_col();
     for (n, item) in menu.items.iter().enumerate() {
         if item.divider {
-            list = list.child(div().my_1().h(px(1.)).bg(c(t.border)));
+            list = list.child(div().my(px(8.)).h(px(1.)).bg(c(t.border)));
         }
         let on = item.on.clone();
+        let color = if item.danger { t.err } else { t.text };
         list = list.child(
             div()
                 .id(("menu-item", n))
-                .h(px(30.))
-                .px_3()
+                .h(px(40.))
+                .px(px(12.))
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(12.))
                 .cursor_pointer()
-                .text_size(px(14.))
-                .text_color(c(if item.danger { ERR } else { t.text }))
-                .hover(move |s| s.bg(c(t.hover)))
+                .text_size(px(font::LABEL_LARGE))
+                .text_color(c(color))
+                .hover(move |s| s.bg(t.hover))
+                .active(move |s| s.bg(t.press))
+                // Checkable items lead with the check, as Material menus do.
+                .when(any_check, |d| {
+                    d.child(div().w(px(20.)).flex_none().when(item.checked == Some(true), |d| d.child(icon("check", 20., t.accent))))
+                })
                 .child(div().flex_1().child(item.label.clone()))
-                .when_some(item.checked, |d, on| d.child(div().w(px(16.)).when(on, |d| d.child(icon("check", 14., ACCENT)))))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     *this.menu_slot() = None;
                     on(this, window, cx);
@@ -368,13 +383,15 @@ pub fn menu_layer<V: HasMenu + Render>(view: &mut V, cx: &mut Context<V>) -> Opt
 // ---------------------------------------------------------------------------
 // Dialogs.
 
-/// A RustDesk-style dialog: title, body, buttons on the right, over a dim
-/// backdrop.
+/// A Material basic dialog in RustDesk's place: over a scrim, 28px corners,
+/// surface container high, headline title (with its icon above, centered,
+/// when there is one), body text, actions at the end.
 pub fn dialog(t: Theme, title: impl Into<SharedString>, icon_name: Option<&str>, body: impl IntoElement, actions: Div) -> Div {
+    let centered = icon_name.is_some();
     div()
         .absolute()
         .inset_0()
-        .bg(ca(0x000000, 0x80))
+        .bg(ca(0x000000, 0x52))
         .occlude()
         .flex()
         .items_center()
@@ -384,58 +401,72 @@ pub fn dialog(t: Theme, title: impl Into<SharedString>, icon_name: Option<&str>,
                 .id("dialog")
                 .occlude()
                 .w(px(400.))
-                .rounded(px(10.))
-                .bg(c(t.bg))
-                .border_1()
-                .border_color(c(t.border))
-                .shadow_lg()
+                .rounded(px(shape::XL))
+                .bg(c(t.surface_high))
+                .shadow(elevation::level(3))
                 .p(px(24.))
                 .flex()
                 .flex_col()
-                .gap_4()
+                .gap(px(16.))
                 .text_color(c(t.text))
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap_2()
-                        .when_some(icon_name, |d, i| d.child(icon(i, 20., ACCENT)))
-                        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(title.into())),
+                        .flex_col()
+                        .when(centered, |d| d.items_center())
+                        .gap(px(16.))
+                        .when_some(icon_name, |d, i| d.child(icon(i, 24., t.tertiary)))
+                        .child(div().text_size(px(font::HEADLINE_SMALL)).line_height(px(32.)).child(title.into())),
                 )
-                .child(div().w_full().text_size(px(14.)).child(body))
-                .child(actions.flex().justify_end().gap_2()),
+                .child(div().w_full().text_size(px(font::BODY_MEDIUM)).line_height(px(20.)).text_color(c(t.muted)).child(body))
+                .child(actions.pt(px(8.)).flex().justify_end().gap(px(8.))),
         )
 }
 
+/// A Material snackbar: inverse surface, at the bottom.
 pub fn toast(t: Theme, text: SharedString) -> Div {
     div().absolute().bottom(px(40.)).left_0().right_0().flex().justify_center().child(
         div()
-            .px_4()
-            .py_2()
-            .rounded(px(6.))
-            .bg(c(if t.dark { 0x3a3b42 } else { 0x333333 }))
-            .text_color(gpui::white())
-            .text_size(px(13.))
+            .min_w(px(200.))
+            .max_w(px(560.))
+            .px(px(16.))
+            .py(px(14.))
+            .rounded(px(shape::XS))
+            .bg(c(t.inverse))
+            .shadow(elevation::level(3))
+            .text_color(c(t.on_inverse))
+            .text_size(px(font::BODY_MEDIUM))
             .child(text),
     )
 }
 
-/// One row of a window's top tab bar.
+/// One tab of a window's top tab bar: a Material secondary tab (label and
+/// icon, a primary indicator under the selected one) that can also hold a
+/// status dot and a close button, as RustDesk's tabs do.
 pub fn tab(t: Theme, id: impl Into<ElementId>, icon_name: &str, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .relative()
         .h_full()
-        .pl(px(10.))
-        .pr(px(6.))
+        .pl(px(12.))
+        .pr(px(8.))
         .flex()
         .items_center()
-        .gap(px(5.))
+        .gap(px(6.))
         .cursor_pointer()
-        .text_size(px(13.))
-        .when(selected, |d| d.bg(c(t.bg)))
+        .text_size(px(font::TITLE_SMALL))
+        .font_weight(FontWeight::MEDIUM)
+        .hover(move |s| s.bg(t.hover))
         .text_color(c(if selected { t.selected_tab_text } else { t.tab_text }))
-        .child(icon(icon_name, 14., if selected { ACCENT } else { t.tab_text }))
+        .child(icon(icon_name, 18., if selected { t.accent } else { t.tab_text }))
         .child(label.into())
+        .when(selected, |d| d.child(indicator(t)))
+}
+
+/// Material's primary tab indicator: a 3px bar with rounded top corners
+/// along the bottom of a (relative) tab.
+pub fn indicator(t: Theme) -> Div {
+    div().absolute().bottom_0().left(px(4.)).right(px(4.)).h(px(3.)).rounded_t(px(3.)).bg(c(t.accent))
 }
 
 /// "3 MB" style sizes.

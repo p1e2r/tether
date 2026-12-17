@@ -3,6 +3,10 @@
 //! The windows follow RustDesk's desktop layout: a main window (home and
 //! settings), a window of remote sessions, a window of file transfers, and a
 //! small connection window on the computer being controlled.
+//!
+//! The look is Material 3, from gpui-kit-material (on Longbridge GPUI Kit):
+//! its color roles, shapes and type scale, its buttons, selection controls
+//! and chips, and Google's Material Symbols for icons.
 
 mod cm;
 mod files;
@@ -19,6 +23,7 @@ use gpui::{App, AppContext, AssetSource, Bounds, Global, SharedString, TitlebarO
 use std::borrow::Cow;
 use tether_proto::msg::SessionKind;
 
+/// The app's own SVG icons (the fallback behind Material Symbols).
 struct Assets;
 
 impl AssetSource for Assets {
@@ -51,8 +56,11 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
             let _ = tx.unbounded_send(());
         }));
     }
-    gpui_platform::application().with_assets(Assets).run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(gpui_kit_material::icons::Assets::with(Assets)).run(move |cx: &mut App| {
+        gpui_kit::init(cx);
+        gpui_kit_material::init(cx);
         cx.set_global(theme::Pref(core.cfg().theme));
+        theme::sync(cx);
         cx.set_global(Windows { core: core.clone(), remote: None, files: None, tunnels: None, cm: None, cm_opening: false });
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -74,6 +82,17 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
         cx.activate(true);
     });
     Ok(())
+}
+
+/// Every window: Material's 14px rem (the kit's components are sized in
+/// rems), and the kit's colors follow system light/dark changes.
+fn prepare_window<V: 'static>(window: &mut gpui::Window, cx: &mut gpui::Context<V>) {
+    window.set_rem_size(px(gpui_kit_material::tokens::typography::BASE_PX));
+    cx.observe_window_appearance(window, |_, _, cx| {
+        theme::sync(cx);
+        cx.notify();
+    })
+    .detach();
 }
 
 /// Keeps the UI in step with the core: one wake per change.

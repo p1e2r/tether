@@ -3,7 +3,7 @@
 
 use super::{
     remote::RemoteWindow,
-    theme::{ERR, OK, Theme, c},
+    theme::{Theme, c},
     widgets::{TextField, icon, icon_button},
 };
 use crate::{controller::TunnelCmd, tunnel::Forward};
@@ -123,7 +123,7 @@ impl RemoteWindow {
                     .border_b_1()
                     .border_color(c(t.border))
                     .text_size(px(13.))
-                    .child(cell(130.).flex().flex_row().items_center().gap_2().child(div().size(px(7.)).rounded_full().bg(c(OK))).child(port.to_string()))
+                    .child(cell(130.).flex().flex_row().items_center().gap_2().child(div().size(px(7.)).rounded_full().bg(c(t.ok))).child(port.to_string()))
                     .child(div().flex_1().px_3().child(r.fwd.host.clone()))
                     .child(cell(130.).child(r.fwd.port.to_string()))
                     .child(cell(70.).child(icon_button(t, ("fwd-del", i), "trash", 15.).on_click(cx.listener(
@@ -152,7 +152,7 @@ impl RemoteWindow {
             );
         }
         let hint = match (&v.error, v.rows.first()) {
-            (Some(e), _) => div().text_color(c(ERR)).child(e.clone()),
+            (Some(e), _) => div().text_color(c(t.err)).child(e.clone()),
             (None, Some(r)) => div().child(format!(
                 "Programs on this computer can reach {}:{} on the other computer through localhost:{}.",
                 r.fwd.host, r.fwd.port, r.bound

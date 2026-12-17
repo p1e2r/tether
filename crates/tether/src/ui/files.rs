@@ -3,9 +3,10 @@
 
 use super::{
     remote::RemoteWindow,
-    theme::{ACCENT, ERR, OK, Theme, c, ca},
-    widgets::{Btn, TextField, button, fmt_size, fmt_time, icon, icon_button},
+    theme::{Theme, c, font, shape},
+    widgets::{Btn, TextField, button, close_button, fmt_size, fmt_time, icon, icon_button, kit_icon},
 };
+use gpui_kit_material::components::ButtonIconPosition;
 use crate::controller;
 use gpui::{ClickEvent, Context, Div, Entity, FontWeight, div, prelude::*, px};
 use tether_proto::msg::{FileEntry, Msg};
@@ -297,20 +298,20 @@ impl RemoteWindow {
             let up = r.label.starts_with('↑');
             let name = r.label.trim_start_matches(['↑', '↓', ' ']).to_string();
             let (color, state) = match (&r.error, r.done) {
-                (Some(e), _) => (ERR, e.clone()),
-                (None, true) => (OK, format!("Done, {}", fmt_size(r.bytes))),
+                (Some(e), _) => (t.err, e.clone()),
+                (None, true) => (t.ok, format!("Done, {}", fmt_size(r.bytes))),
                 (None, false) => (t.muted, format!("{}  {}", fmt_size(r.bytes), r.file)),
             };
             let xfer = r.xfer;
             list = list.child(
                 div()
                     .p_2()
-                    .rounded(px(5.))
+                    .rounded(px(shape::MEDIUM))
                     .bg(c(t.bg))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(icon(if up { "arrow-up" } else { "arrow-down" }, 16., ACCENT))
+                    .child(icon(if up { "arrow-up" } else { "arrow-down" }, 16., t.accent))
                     .child(
                         div()
                             .flex_1()
@@ -321,7 +322,7 @@ impl RemoteWindow {
                             .child(div().text_size(px(11.)).text_color(c(color)).overflow_hidden().child(state)),
                     )
                     .when(!r.done, |d| {
-                        d.child(icon_button(t, ("job-cancel", xfer as usize), "x", 12.).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
+                        d.child(close_button(t, ("job-cancel", xfer as usize)).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
                             if let Some(s) = this.tabs.get(idx) {
                                 let _ = s.handle.files.send(controller::FileCmd::Cancel(xfer));
                             }
@@ -371,7 +372,7 @@ impl RemoteWindow {
             .flex()
             .items_center()
             .gap_2()
-            .child(icon(if side == Side::Local { "laptop" } else { "monitor" }, 18., ACCENT))
+            .child(icon(if side == Side::Local { "laptop" } else { "monitor" }, 18., t.accent))
             .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(title));
 
         let send_label = match side {
@@ -395,16 +396,15 @@ impl RemoteWindow {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(28.))
-                    .px_2()
-                    .rounded(px(4.))
-                    .bg(c(t.bg))
-                    .border_1()
-                    .border_color(c(t.border))
+                    .h(px(32.))
+                    .px_3()
+                    .rounded_full()
+                    .bg(c(t.surface_highest))
+                    .text_color(c(t.muted))
                     .flex()
                     .items_center()
                     .overflow_hidden()
-                    .text_size(px(12.))
+                    .text_size(px(font::BODY_SMALL))
                     .child(if pane.path.is_empty() { "…".to_string() } else { pane.path.clone() }),
             )
             .child(act(cx, "refresh", "rotate-cw", |f, h, s| f.refresh(h, s)))
@@ -425,30 +425,20 @@ impl RemoteWindow {
                     }
                     cx.notify();
                 }))
+                .into_any_element()
             } else {
                 act(cx, "del", "trash", |f, _, s| {
                     if f.pane(s).selected.is_some() {
                         f.confirm_delete = Some(s)
                     }
                 })
+                .into_any_element()
             })
             .child(
-                div()
-                    .id(("send", k))
-                    .h(px(28.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded(px(4.))
-                    .bg(c(ACCENT))
-                    .text_color(gpui::white())
-                    .text_size(px(13.))
-                    .when(!has_sel, |d| d.opacity(0.5))
-                    .cursor_pointer()
-                    .when(side == Side::Remote, |d| d.child(icon("arrow-left", 14., 0xffffff)))
-                    .child(send_label)
-                    .when(side == Side::Local, |d| d.child(icon("arrow-right", 14., 0xffffff)))
+                button(t, ("send", k), send_label, Btn::Primary)
+                    .icon(kit_icon(if side == Side::Remote { "arrow-left" } else { "arrow-right" }))
+                    .when(side == Side::Local, |b| b.icon_position(ButtonIconPosition::Trailing))
+                    .disabled(!has_sel)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(s) = this.tabs.get_mut(idx) {
                             if let Some(f) = s.files.as_mut() {
@@ -507,9 +497,10 @@ impl RemoteWindow {
                     .gap_2()
                     .text_size(px(13.))
                     .cursor_pointer()
-                    .when(sel, |d| d.bg(ca(ACCENT, 0x40)))
-                    .when(!sel, |d| d.hover(move |s| s.bg(c(t.hover))))
-                    .child(icon(if is_dir { "folder" } else { "file" }, 16., if is_dir { ACCENT } else { t.muted }))
+                    .rounded(px(shape::SMALL))
+                    .when(sel, |d| d.bg(c(t.tonal)).text_color(c(t.on_tonal)))
+                    .when(!sel, |d| d.hover(move |s| s.bg(t.hover)))
+                    .child(icon(if is_dir { "folder" } else { "file" }, 16., if is_dir { t.accent } else { t.muted }))
                     .child(div().flex_1().min_w_0().overflow_hidden().child(e.name.clone()))
                     .child(div().w(px(120.)).text_size(px(12.)).text_color(c(t.muted)).child(fmt_time(e.modified)))
                     .child(div().w(px(70.)).flex().justify_end().text_size(px(12.)).text_color(c(t.muted)).child(if is_dir {
@@ -544,8 +535,8 @@ impl RemoteWindow {
             .child(header)
             .child(tools)
             .when_some(naming, |d, n| d.child(n))
-            .when_some(pane.error.clone(), |d, e| d.child(div().px_3().pb_1().text_size(px(12.)).text_color(c(ERR)).child(e)))
-            .child(div().flex_1().min_h_0().mx_2().mb_2().rounded(px(5.)).bg(c(t.bg)).flex().flex_col().child(cols).child(list))
+            .when_some(pane.error.clone(), |d, e| d.child(div().px_3().pb_1().text_size(px(12.)).text_color(c(t.err)).child(e)))
+            .child(div().flex_1().min_h_0().mx_2().mb_2().p_1().rounded(px(shape::MEDIUM)).bg(c(t.bg)).flex().flex_col().child(cols).child(list))
     }
 }
 
