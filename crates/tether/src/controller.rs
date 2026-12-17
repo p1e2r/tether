@@ -100,30 +100,34 @@ async fn run(
     mut pw_rx: mpsc::UnboundedReceiver<String>,
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<String> {
-    let target = tether_proto::id::normalize(target).ok_or_else(|| anyhow!("that doesn't look like an ID"))?;
-    emit(Event::Status("Asking the server…".into()));
-    let (relay, pubkey) = match core.request(&target, kind).await? {
-        ConnectResult::Ok { relay, pubkey, .. } => (relay, pubkey),
-        ConnectResult::Offline => bail!("that computer is offline"),
-        ConnectResult::NotFound => bail!("no computer has that ID"),
-        ConnectResult::Denied(r) => bail!("{r}"),
-    };
-    // Trust on first use: remember the host key, warn if it changes.
-    let fp = crypto::fingerprint(&pubkey);
-    let mut key_changed = false;
-    core.update_cfg(|c| {
-        let b64 = hex_encode(&pubkey);
-        if let Some(old) = c.known_hosts.get(&target) {
-            key_changed = *old != b64;
-        }
-        c.known_hosts.insert(target.clone(), b64);
-        c.add_recent(&target);
-    });
-
-    emit(Event::Status("Connecting…".into()));
     let cfg = core.cfg();
-    let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
-    let mut e = transport::handshake(sink, stream, &cfg.keypair, true, Some(&pubkey)).await?;
+    let (mut e, target, fp, key_changed) = if let Some(addr) = parse_direct(target) {
+        // An IP address: go straight to the computer on the local network.
+        emit(Event::Status("Connecting directly…".into()));
+        let tcp = tokio::time::timeout(Duration::from_secs(6), tokio::net::TcpStream::connect(addr))
+            .await
+            .map_err(|_| anyhow!("{addr} didn't answer. Direct access may be off on that computer"))?
+            .map_err(|err| anyhow!("can't reach {addr}: {err}"))?;
+        let (sink, stream) = transport::tcp_frames(tcp);
+        let e = transport::handshake(sink, stream, &cfg.keypair, true, None).await?;
+        let label = if addr.port() == tether_proto::DEFAULT_DIRECT_PORT { addr.ip().to_string() } else { addr.to_string() };
+        let (fp, changed) = trust(core, &label, &e.remote_key);
+        (e, label, fp, changed)
+    } else {
+        let target = tether_proto::id::normalize(target).ok_or_else(|| anyhow!("that doesn't look like an ID or an IP address"))?;
+        emit(Event::Status("Asking the server…".into()));
+        let (relay, pubkey) = match core.request(&target, kind).await? {
+            ConnectResult::Ok { relay, pubkey, .. } => (relay, pubkey),
+            ConnectResult::Offline => bail!("that computer is offline"),
+            ConnectResult::NotFound => bail!("no computer has that ID"),
+            ConnectResult::Denied(r) => bail!("{r}"),
+        };
+        let (fp, changed) = trust(core, &target, &pubkey);
+        emit(Event::Status("Connecting…".into()));
+        let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
+        let e = transport::handshake(sink, stream, &cfg.keypair, true, Some(&pubkey)).await?;
+        (e, target, fp, changed)
+    };
     let my_id = core.state.lock().unwrap().id.clone();
     e.tx.send(&Msg::Hello {
         kind,
@@ -306,6 +310,30 @@ async fn run(
             }
         }
     }
+}
+
+/// An IP address, with or without a port, means a direct connection.
+pub fn parse_direct(target: &str) -> Option<std::net::SocketAddr> {
+    let t = target.trim();
+    if let Ok(a) = t.parse::<std::net::SocketAddr>() {
+        return Some(a);
+    }
+    let ip = t.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().ok()?;
+    Some(std::net::SocketAddr::new(ip, tether_proto::DEFAULT_DIRECT_PORT))
+}
+
+/// Trust on first use: remember the host key, report whether it changed.
+fn trust(core: &CoreRef, label: &str, key: &[u8]) -> (String, bool) {
+    let mut changed = false;
+    core.update_cfg(|c| {
+        let hex = hex_encode(key);
+        if let Some(old) = c.known_hosts.get(label) {
+            changed = *old != hex;
+        }
+        c.known_hosts.insert(label.to_string(), hex);
+        c.add_recent(label);
+    });
+    (crypto::fingerprint(key), changed)
 }
 
 /// Largest screen side we accept from a host (16K is above any real display).

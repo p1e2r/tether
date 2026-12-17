@@ -152,6 +152,16 @@ impl Core {
         });
         let c = core.clone();
         rt.spawn(async move { c.rendezvous_loop().await });
+        // Direct sessions report to the server whenever it is reachable.
+        let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<ToServer>();
+        let c = core.clone();
+        rt.spawn(async move {
+            while let Some(m) = direct_rx.recv().await {
+                c.send(m);
+            }
+        });
+        rt.spawn(crate::host::direct_listener(core.clone(), direct_tx));
+        rt.spawn(crate::lan::responder(core.clone()));
         core
     }
 

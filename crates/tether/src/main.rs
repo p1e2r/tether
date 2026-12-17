@@ -20,6 +20,7 @@ mod files;
 mod core;
 mod host;
 mod input;
+mod lan;
 mod ui;
 
 use anyhow::{bail, Context, Result};

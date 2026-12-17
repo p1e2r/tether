@@ -39,6 +39,22 @@ pub struct Config {
     /// Image quality new sessions start with.
     #[serde(default)]
     pub quality: Quality,
+    /// Let computers on the local network connect by IP address, without the server.
+    #[serde(default)]
+    pub direct_access: bool,
+    #[serde(default = "default_direct_port")]
+    pub direct_port: u16,
+    /// Answer "who's there?" from other tether apps on the local network.
+    #[serde(default = "yes")]
+    pub lan_discovery: bool,
+}
+
+fn default_direct_port() -> u16 {
+    tether_proto::DEFAULT_DIRECT_PORT
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +111,12 @@ pub struct Peer {
     /// Unix seconds of the last connection.
     #[serde(default)]
     pub last: u64,
+    /// Network cards' MAC addresses, for Wake-on-LAN.
+    #[serde(default)]
+    pub macs: Vec<String>,
+    /// Last address seen on the local network.
+    #[serde(default)]
+    pub lan_ip: String,
 }
 
 /// How an incoming session is let in.
@@ -163,6 +185,9 @@ impl Config {
                 last_id: None,
                 provision: ProvisionConfig::default(),
                 accept: Accept::default(),
+                direct_access: false,
+                direct_port: tether_proto::DEFAULT_DIRECT_PORT,
+                lan_discovery: true,
             },
         };
         if prov != ProvisionConfig::default() && prov != cfg.provision {
