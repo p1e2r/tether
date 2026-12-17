@@ -87,3 +87,29 @@ full feature list and rounds.
 - "Remember password" for a computer isn't there yet; you type it each time
   unless the other side clicks Accept.
 - The audio and recording permissions exist in the protocol but do nothing yet.
+
+## Material 3 look
+
+The windows use the Material 3 Baseline colors, shapes and type scale, and
+gpui-kit-material's buttons, icon buttons, radios, checkboxes and input chips.
+What's still not Material, or rough:
+
+- Text boxes, menus, dialogs, tabs and the toast are tether's own widgets
+  restyled to look Material, not the kit's. The kit's text field has no
+  Submit event, secret field with a reveal button or big ID field; its menus,
+  dialogs and snackbar need the kit's Root and overlay system, which the app
+  doesn't use yet.
+- Roboto isn't bundled, so text falls back to the system font (DejaVu Sans on
+  the Linux test machine). Bundling Roboto (Apache-2.0) would make the type
+  match the Material spec.
+- Only the Baseline (purple) scheme; no dynamic color or scheme picker yet.
+- No state animations (ripples, sliding tab indicator); hover and press are
+  flat state layers.
+- Peer card colors are RustDesk's (a hash of the ID at half opacity), not
+  Material tonal colors, so in light mode the white icon on a pale card has
+  low contrast.
+- The window's rem size is now 14px (the kit's base) instead of 16px, so the
+  spacing is a little tighter than before.
+- gpui-kit-material is pre-release (0.7); a newer version may change names.
+- In the file manager, Send / Receive moved up to the pane's title row so the
+  path box has room next to the kit's 32px icon buttons.

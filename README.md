@@ -15,7 +15,10 @@ sessions, and a server that runs in Docker.
 - `tetherd`: the server (rendezvous and relay) on one port, 21800.
 - `tether`: the desktop app for macOS, Windows and Linux. The window UI is
   native, built with [GPUI](https://www.gpui.rs) (Apache-2.0), the Rust UI
-  framework from the Zed editor.
+  framework from the Zed editor. It keeps RustDesk's layout with a Material 3
+  look (colors, shapes, type and controls from
+  [gpui-kit-material](https://github.com/mizorewww/gpui-kit-material), MIT;
+  icons are Material Symbols, Apache-2.0).
 - `tether-proto`: the shared protocol (Noise_XX with X25519, ChaCha20-Poly1305
   and BLAKE2s over WebSockets). The server only relays ciphertext.
 
