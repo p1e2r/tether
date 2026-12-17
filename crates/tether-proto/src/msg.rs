@@ -340,9 +340,10 @@ pub enum Msg {
     AudioOn(bool),
     /// Host -> controller: the sound can't be sent, and why.
     AudioUnavailable(String),
-    /// Controller -> host: the controller records this session (shown to
-    /// the person at the host).
-    Recording(bool),
+    /// Controller -> host: the controller started or stopped recording this
+    /// session (shown to the person at the host, and audited). `file` is the
+    /// recording's file name; `seconds` its length once it stops.
+    Recording { on: bool, file: String, seconds: u64 },
     /// Host -> controller: the host records this session itself (its
     /// organization's strategy asks it to).
     HostRecording(bool),

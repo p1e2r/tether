@@ -42,6 +42,12 @@ pub struct Incoming {
     /// What the session could do at most (set when it started).
     pub allowed: tether_proto::msg::Permissions,
     pub started: std::time::Instant,
+    /// Privacy mode is on for this session.
+    pub privacy: bool,
+    /// The controller records this session.
+    pub recording: bool,
+    /// This computer records this session (its strategy asks it to).
+    pub host_recording: bool,
 }
 
 #[derive(Clone, Debug)]

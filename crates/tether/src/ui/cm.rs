@@ -34,6 +34,9 @@ struct Item {
     allowed: Permissions,
     secs: u64,
     chat: Vec<ChatLine>,
+    privacy: bool,
+    /// Recorded by the controller, by this computer.
+    recording: (bool, bool),
 }
 
 impl CmWindow {
@@ -76,6 +79,8 @@ impl CmWindow {
                 allowed: Permissions::NONE,
                 secs: 0,
                 chat: vec![],
+                privacy: false,
+                recording: (false, false),
             })
             .collect();
         v.extend(st.incoming.iter().map(|i| Item {
@@ -88,6 +93,8 @@ impl CmWindow {
             allowed: i.allowed,
             secs: i.started.elapsed().as_secs(),
             chat: i.chat.clone(),
+            privacy: i.privacy,
+            recording: (i.recording, i.host_recording),
         }));
         v
     }
@@ -147,17 +154,47 @@ impl CmWindow {
                                 .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("Signed in as {u}"))),
                         )
                     })
-                    .child(div().text_size(px(font::BODY_SMALL)).child(what)),
+                    .child(div().text_size(px(font::BODY_SMALL)).child(what))
+                    .when(it.privacy || it.recording.0 || it.recording.1, |d| {
+                        let chip = |ic: &str, text: &str| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .px_2()
+                                .h(px(22.))
+                                .rounded_full()
+                                .bg(c(t.surface_low))
+                                .text_color(c(t.text))
+                                .text_size(px(font::LABEL_SMALL))
+                                .child(icon(ic, 12., if ic == "record" { t.err } else { t.accent }))
+                                .child(text.to_string())
+                        };
+                        let mut row = div().mt_1().flex().flex_wrap().gap_1();
+                        if it.privacy {
+                            row = row.child(chip("eye-off", "Privacy mode: your screen is black"));
+                        }
+                        if it.recording.0 {
+                            row = row.child(chip("record", "They are recording"));
+                        }
+                        if it.recording.1 {
+                            row = row.child(chip("record", "Recorded here"));
+                        }
+                        d.child(row)
+                    }),
             )
     }
 
     fn perm_grid(&self, it: &Item, t: Theme, cx: &mut Context<Self>) -> Div {
         type Get = fn(&mut Permissions) -> &mut bool;
-        let rows: [(&str, &str, Get); 5] = [
+        let rows: [(&str, &str, Get); 8] = [
             ("keyboard", "Keyboard & mouse", |p| &mut p.input),
             ("clipboard", "Clipboard", |p| &mut p.clipboard),
+            ("volume-2", "Sound", |p| &mut p.audio),
             ("folder", "File transfer", |p| &mut p.file_transfer),
             ("cable", "TCP tunnel", |p| &mut p.tunnel),
+            ("record", "Recording", |p| &mut p.recording),
+            ("eye-off", "Privacy mode", |p| &mut p.privacy),
             ("power", "Remote restart", |p| &mut p.actions),
         ];
         let mut tiles = Vec::new();

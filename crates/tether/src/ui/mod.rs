@@ -12,6 +12,7 @@ mod cm;
 mod files;
 mod home;
 mod icons;
+mod recordings;
 mod remote;
 mod theme;
 mod tunnels;
@@ -42,6 +43,7 @@ pub struct Windows {
     pub files: Option<WindowHandle<remote::RemoteWindow>>,
     pub tunnels: Option<WindowHandle<remote::RemoteWindow>>,
     pub cm: Option<WindowHandle<cm::CmWindow>>,
+    pub recordings: Option<WindowHandle<recordings::RecordingsWindow>>,
     /// The connection window is being opened.
     pub cm_opening: bool,
 }
@@ -61,7 +63,7 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
         gpui_kit_material::init(cx);
         cx.set_global(theme::Pref(core.cfg().theme));
         theme::sync(cx);
-        cx.set_global(Windows { core: core.clone(), remote: None, files: None, tunnels: None, cm: None, cm_opening: false });
+        cx.set_global(Windows { core: core.clone(), remote: None, files: None, tunnels: None, cm: None, recordings: None, cm_opening: false });
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -104,6 +106,31 @@ fn spawn_wake<V: 'static>(mut rx: mpsc::UnboundedReceiver<()>, cx: &mut gpui::Co
             if this.update(cx, |this, cx| on(this, cx)).is_err() {
                 break;
             }
+        }
+    })
+    .detach();
+}
+
+/// Open the Recordings window, or bring it to the front.
+pub fn open_recordings(cx: &mut App) {
+    if let Some(h) = cx.global::<Windows>().recordings {
+        if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            return;
+        }
+    }
+    let bounds = Bounds::centered(None, size(px(1100.), px(680.)), cx);
+    let task = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some("Recordings".into()), ..Default::default() }),
+            window_min_size: Some(size(px(720.), px(420.))),
+            ..Default::default()
+        },
+        |window, cx| cx.new(|cx| recordings::RecordingsWindow::new(window, cx)),
+    );
+    cx.spawn(async move |cx| {
+        if let Ok(h) = task.await {
+            let _ = cx.update_global::<Windows, _>(|w, _| w.recordings = Some(h));
         }
     })
     .detach();

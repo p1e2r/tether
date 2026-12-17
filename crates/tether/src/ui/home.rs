@@ -1784,7 +1784,10 @@ impl MainWindow {
                 card = card.child(row("Not allowed in sessions", if off.is_empty() { "Nothing is held back".into() } else { off.join(", ") }));
             }
             if let Some(v) = m.record_incoming {
-                card = card.child(row("Record incoming sessions", if v { "Asked for (recording comes in a later version)".into() } else { "No".into() }));
+                card = card.child(row("Record incoming sessions", if v { "Yes, into the Recordings folder".into() } else { "No".into() }));
+            }
+            if let Some(v) = m.allow_privacy {
+                card = card.child(row("Privacy mode", if v { "Allowed".into() } else { "Not allowed".into() }));
             }
             if locked {
                 card = card.child(row("Settings", "Locked".into()));
@@ -1847,6 +1850,37 @@ impl MainWindow {
                     })
                     .when(cfg.permanent.is_none(), |d| d.child(muted("Set a permanent password (Security) to connect when nobody is here.".into())));
                 body = body.child(svc);
+                let rec_dir = crate::recording::dir();
+                let recs = Self::card(t, "Recordings")
+                    .child(muted("Sessions you record (the Record button in a session's toolbar) are saved here. Recordings play in Tether and export to an AVI video.".into()))
+                    .when(cfg.record_incoming(), |d| d.child(muted("Your organization asks this computer to record incoming sessions; they are saved here too.".into())))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(shape::SMALL))
+                            .bg(c(t.surface_highest))
+                            .text_size(px(font::BODY_SMALL))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(rec_dir.display().to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(button(t, "rec-open-folder", "Open folder", Btn::Outline).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if let Err(e) = crate::recording::open_folder(&crate::recording::dir()) {
+                                    this.toast(format!("{e:#}"), cx);
+                                }
+                            })))
+                            .child(button(t, "rec-show", "Show recordings", Btn::Primary).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                super::open_recordings(cx);
+                            }))),
+                    );
+                body = body.child(recs);
             }
             Section::Security => {
                 let mut approve = Self::card(t, "Accept incoming connections");

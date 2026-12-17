@@ -404,7 +404,16 @@ impl Config {
 
     /// What controllers may do at most on this computer.
     pub fn host_perms(&self) -> Permissions {
-        self.managed.perms.unwrap_or(Permissions::ALL)
+        let mut p = self.managed.perms.unwrap_or(Permissions::ALL);
+        if self.managed.allow_privacy == Some(false) {
+            p.privacy = false;
+        }
+        p
+    }
+
+    /// The strategy asks this computer to record its incoming sessions.
+    pub fn record_incoming(&self) -> bool {
+        self.managed.record_incoming == Some(true)
     }
 
     /// Length of the one-time password (0: none).

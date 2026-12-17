@@ -25,12 +25,17 @@
 //!                                the server's address books (when logged in)
 //! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--ls dir] [--get path --into dir] [--put path --into dir]
-//!                [--forward local_port:host:port]...
+//!                [--forward local_port:host:port]... [--record] [--privacy] [--wait seconds]
+//!                [--action lock|restart|log-out|ctrl-alt-del]
 //!                                connect without a window (scripting, tunnels and tests)
+//! tether recordings [export <file.tether-rec> [out.avi] [--fps n]]
+//!                                list session recordings, or turn one into a video
 //! ```
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod actions;
+mod audio;
 mod books;
 mod capture;
 mod clipboard;
@@ -42,6 +47,8 @@ mod host;
 mod hostlock;
 mod input;
 mod lan;
+mod privacy;
+mod recording;
 mod service;
 mod sso;
 mod tunnel;
@@ -49,7 +56,7 @@ mod ui;
 
 use anyhow::{bail, Context, Result};
 use std::time::Duration;
-use tether_proto::msg::{MouseButton, Msg, SessionKind};
+use tether_proto::msg::{MouseButton, Msg, RemoteAction, SessionKind};
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -75,6 +82,7 @@ fn main() -> Result<()> {
         }
         Some("host") => {
             let service = args.iter().any(|a| a == "--service");
+            actions::AS_SERVICE.store(service, std::sync::atomic::Ordering::Relaxed);
             let lock = hostlock::acquire_blocking(|| eprintln!("waiting: the Tether app (or another host) is sharing this computer"));
             let core = core::Core::start(config::Config::load()?, rt.handle().clone());
             let r = rt.block_on(headless_host(core, service));
@@ -82,6 +90,7 @@ fn main() -> Result<()> {
             r
         }
         Some("service") => service::cli(&args[1..]),
+        Some("recordings") => recordings_cli(&args[1..]),
         Some("set-server") => {
             let mut c = config::Config::load()?;
             c.server = args.get(1).context("usage: tether set-server <url>")?.clone();
@@ -476,6 +485,30 @@ fn prompt(q: &str) -> Result<String> {
     Ok(s.trim().to_string())
 }
 
+/// `tether recordings [export <file> [out.avi] [--fps n]]`
+fn recordings_cli(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        None => {
+            let dir = recording::dir();
+            println!("{}", dir.display());
+            for r in recording::list(&dir) {
+                let len = recording::Recording::open(&r.path).map(|x| recording::clock(x.duration_ms())).unwrap_or_else(|e| format!("({e})"));
+                println!("  {}  {len}  {} KiB", r.name, r.size / 1024);
+            }
+            Ok(())
+        }
+        Some("export") => {
+            let src = std::path::PathBuf::from(args.get(1).context("usage: tether recordings export <file.tether-rec> [out.avi] [--fps n]")?);
+            let out = args.get(2).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| src.with_extension("avi"));
+            let fps = flag(args, "--fps").and_then(|f| f.parse().ok()).unwrap_or(10);
+            let n = recording::export_avi(&src, &out, fps, |_| true)?;
+            println!("wrote {} ({n} frames at {fps} a second)", out.display());
+            Ok(())
+        }
+        Some(x) => bail!("unknown: recordings {x}"),
+    }
+}
+
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
@@ -517,6 +550,16 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
     let get = flag(args, "--get").map(str::to_string);
     let put = flag(args, "--put").map(std::path::PathBuf::from);
     let into = flag(args, "--into").map(str::to_string);
+    let record = args.iter().any(|a| a == "--record");
+    let privacy_on = args.iter().any(|a| a == "--privacy");
+    let action = match flag(args, "--action") {
+        None => None,
+        Some("lock") => Some(RemoteAction::LockScreen),
+        Some("restart") => Some(RemoteAction::Restart),
+        Some("log-out") => Some(RemoteAction::LogOut),
+        Some("ctrl-alt-del") => Some(RemoteAction::CtrlAltDel),
+        Some(a) => bail!("--action {a}: use lock, restart, log-out or ctrl-alt-del"),
+    };
     let mut pending = 0usize;
     let mut canvas: Option<image::RgbaImage> = None;
     let mut frames = 0;
@@ -588,6 +631,17 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 if let Some(t) = &chat {
                     h.to_host.send(Msg::Chat(t.clone()))?;
                 }
+                if record {
+                    h.record.send(true)?;
+                }
+                if privacy_on {
+                    h.to_host.send(Msg::Action(RemoteAction::PrivacyOn))?;
+                    pending += 1;
+                }
+                if let Some(a) = action {
+                    h.to_host.send(Msg::Action(a))?;
+                    pending += 1;
+                }
                 if let Some(p) = &ls {
                     h.to_host.send(Msg::ListDir { req: 1, path: p.clone() })?;
                     pending += 1;
@@ -651,6 +705,31 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 (_, e) => bail!("can't forward port {}: {}", fwd.local_port, e.unwrap_or_default()),
             },
             controller::Event::Tunnels(n) => println!("{n} tunnel connection(s) open"),
+            controller::Event::Recording { on, file, error } => match (on, file, error) {
+                (_, _, Some(e)) => println!("can't record: {e}"),
+                (true, Some(f), _) => println!("recording to {}", f.display()),
+                (false, Some(f), _) => println!("recording saved: {}", f.display()),
+                _ => {}
+            },
+            controller::Event::HostRecording(on) => println!("the other computer {} this session", if on { "records" } else { "stopped recording" }),
+            controller::Event::Sound { on, error } => match error {
+                Some(e) => println!("no sound: {e}"),
+                None => println!("sound {}", if on { "on" } else { "off" }),
+            },
+            controller::Event::Privacy { on, error } => {
+                pending = pending.saturating_sub(1);
+                match error {
+                    Some(e) => println!("privacy mode: {e}"),
+                    None => println!("privacy mode {}", if on { "on" } else { "off" }),
+                }
+            }
+            controller::Event::ActionDone { action, error } => {
+                pending = pending.saturating_sub(1);
+                match error {
+                    Some(e) => println!("{action:?} failed: {e}"),
+                    None => println!("{action:?} done"),
+                }
+            }
             controller::Event::Closed(r) => bail!("closed: {r}"),
         }
     }

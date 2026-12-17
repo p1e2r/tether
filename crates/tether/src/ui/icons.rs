@@ -68,6 +68,16 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("volume-2", "volume_up"),
     ("x", "close"),
     ("zap", "bolt"),
+    ("record", "fiber_manual_record"),
+    ("square", "stop"),
+    ("volume-x", "volume_off"),
+    ("eye-off", "visibility_off"),
+    ("rotate-ccw", "restart_alt"),
+    ("play", "play_arrow"),
+    ("pause", "pause"),
+    ("film", "movie"),
+    ("download", "download"),
+    ("folder-open", "folder_open"),
 ];
 
 /// The Material Symbol for an app icon name, if there is one.
