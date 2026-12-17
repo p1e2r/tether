@@ -40,6 +40,8 @@ pub struct TextField {
     mono: bool,
     style: FieldStyle,
     pub focus: FocusHandle,
+    /// The whole text is selected (Ctrl/Cmd+A): typing replaces it.
+    all: bool,
 }
 
 pub struct Submit;
@@ -55,6 +57,7 @@ impl TextField {
             mono: false,
             style: FieldStyle::Boxed,
             focus: cx.focus_handle(),
+            all: false,
         }
     }
 
@@ -70,6 +73,13 @@ impl TextField {
 
     pub fn set(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.text = text.into();
+        self.all = false;
+        cx.notify();
+    }
+
+    /// Select the whole text, so typing replaces it (for rename boxes).
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.all = !self.text.is_empty();
         cx.notify();
     }
 
@@ -82,14 +92,19 @@ impl TextField {
         let k = &ev.keystroke;
         let m = k.modifiers;
         let cmd = if MAC { m.platform } else { m.control };
+        let all = std::mem::take(&mut self.all);
         match k.key.as_str() {
-            "backspace" if cmd => self.text.clear(),
+            "a" if cmd => self.all = !self.text.is_empty(),
+            "backspace" if cmd || all => self.text.clear(),
             "backspace" => {
                 self.text.pop();
             }
             "enter" => cx.emit(Submit),
             "v" if cmd => {
                 if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    if all {
+                        self.text.clear();
+                    }
                     self.text.push_str(t.trim());
                 }
             }
@@ -97,10 +112,22 @@ impl TextField {
             "x" if cmd && !self.secret => {
                 cx.write_to_clipboard(ClipboardItem::new_string(std::mem::take(&mut self.text)));
             }
-            _ if m.control || m.platform => return,
+            "escape" | "left" | "right" | "home" | "end" => {}
+            _ if m.control || m.platform => {
+                self.all = all;
+                return;
+            }
             _ => match &k.key_char {
-                Some(ch) if !ch.is_empty() && !ch.chars().any(char::is_control) => self.text.push_str(ch),
-                _ => return,
+                Some(ch) if !ch.is_empty() && !ch.chars().any(char::is_control) => {
+                    if all {
+                        self.text.clear();
+                    }
+                    self.text.push_str(ch)
+                }
+                _ => {
+                    self.all = all;
+                    return;
+                }
             },
         }
         cx.stop_propagation();
@@ -140,7 +167,7 @@ impl Render for TextField {
         };
         base.when(empty && focused, |d| d.child(caret()))
             .when(empty, |d| d.child(div().text_color(c(t.hint)).child(self.placeholder.clone())))
-            .when(!empty, |d| d.child(div().text_color(c(t.text)).child(shown)))
+            .when(!empty, |d| d.child(div().text_color(c(t.text)).when(self.all && focused, |d| d.bg(ca(ACCENT, 0x40))).child(shown)))
             .when(!empty && focused, |d| d.child(caret()))
     }
 }

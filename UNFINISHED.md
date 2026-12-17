@@ -29,7 +29,8 @@ full feature list and rounds.
 - [x] Window rebuilt to match RustDesk's layout and colors, light and dark
 - [x] Connection window on the host: accept, live permissions, chat,
       disconnect
-- [ ] Address book
+- [x] Address book with tags, kept on this computer (`tether book` on the
+      command line too). Sharing it through the server comes with accounts.
 - [ ] TCP tunnels (port forwarding)
 
 ## Later rounds (not started)
@@ -64,7 +65,10 @@ full feature list and rounds.
 - The logo is a placeholder (the word "tether") until there's a real one.
 - Peer cards: no online/offline dot yet, and the OS icon only shows after a
   first connection.
-- The Address book tab stays empty until that piece lands in this round.
+- The address book lives on one computer for now. Syncing it between your
+  computers and sharing it with a team needs accounts (round 3).
+- Text boxes have no cursor you can move: you type and delete at the end,
+  and Ctrl/Cmd+A selects everything.
 - `tether direct-access on|off` changes the saved setting, but a `tether host`
   that is already running keeps its old setting until it restarts. The
   toggle in Settings → Network takes effect at once.

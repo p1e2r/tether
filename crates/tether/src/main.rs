@@ -8,6 +8,8 @@
 //! tether direct-access on|off    let the local network connect by IP address (port 21801)
 //! tether discover                list tether computers on the local network
 //! tether wake <id or MAC>        send a Wake-on-LAN signal
+//! tether book [add <id or IP> [--name n] [--tag t]... | remove <id> | tag <id> <t,t>]
+//!                                list or change the address book
 //! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                                connect without a window (scripting and tests)
@@ -107,12 +109,72 @@ fn main() -> Result<()> {
             println!("sent {n} wake-up packets for {}", macs.join(", "));
             Ok(())
         }
+        Some("book") => {
+            let mut c = config::Config::load()?;
+            let usage = "usage: tether book [add <id or IP> [--name n] [--tag t]... | remove <id> | tag <id> <tag,tag>]";
+            let target = |s: Option<&String>| -> Result<String> {
+                let s = s.context(usage)?;
+                match tether_proto::id::normalize(s) {
+                    Some(id) => Ok(id),
+                    None if controller::parse_direct(s).is_some() => Ok(s.clone()),
+                    None => bail!("{s:?} isn't an ID or an IP address"),
+                }
+            };
+            match args.get(1).map(String::as_str) {
+                None => {
+                    if c.book.is_empty() {
+                        println!("the address book is empty");
+                    }
+                    for id in &c.book {
+                        let p = c.peers.get(id).cloned().unwrap_or_default();
+                        println!("{:<16} {:<20} {}", tether_proto::id::pretty(id), p.alias, p.tags.join(", "));
+                    }
+                    return Ok(());
+                }
+                Some("add") => {
+                    let id = target(args.get(2))?;
+                    let (mut name, mut tags) = (None, Vec::new());
+                    let mut it = args[3..].iter();
+                    while let Some(a) = it.next() {
+                        match a.as_str() {
+                            "--name" => name = Some(it.next().context(usage)?.clone()),
+                            "--tag" => tags.push(it.next().context(usage)?.trim().to_string()),
+                            _ => bail!(usage),
+                        }
+                    }
+                    tags.retain(|t| !t.is_empty());
+                    c.book_add(&id, name.as_deref(), &tags);
+                }
+                Some("remove") => {
+                    let id = target(args.get(2))?;
+                    if !c.book.contains(&id) {
+                        bail!("{} isn't in the address book", tether_proto::id::pretty(&id));
+                    }
+                    c.book_remove(&id);
+                }
+                Some("tag") => {
+                    let id = target(args.get(2))?;
+                    if !c.book.contains(&id) {
+                        bail!("{} isn't in the address book", tether_proto::id::pretty(&id));
+                    }
+                    let tags: Vec<String> = args.get(3).context(usage)?.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+                    if let Some(p) = c.peers.get_mut(&id) {
+                        p.tags.clear();
+                    }
+                    c.book_add(&id, None, &tags);
+                }
+                _ => bail!(usage),
+            }
+            c.save()?;
+            println!("address book saved ({} computers)", c.book.len());
+            Ok(())
+        }
         Some("connect") => {
             let core = core::Core::start(config::Config::load()?, rt.handle().clone());
             rt.block_on(headless_connect(core, &args[1..]))
         }
         Some("-h" | "--help" | "help") => {
-            println!("{}", include_str!("main.rs").lines().skip(3).take(10).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
+            println!("{}", include_str!("main.rs").lines().skip(3).take(12).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
             Ok(())
         }
         Some(other) => bail!("unknown command {other:?}; try `tether help`"),

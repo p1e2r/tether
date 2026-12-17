@@ -91,3 +91,18 @@ pub fn peer_color(id: &str, os: &str) -> Hsla {
     h ^= h >> 15;
     gpui::hsla((h % 360) as f32 / 360.0, 0.5, 0.55, 1.0)
 }
+
+/// A color for an address book tag, from its place in the tag list, so the
+/// first dozen or so tags all look different.
+pub fn tag_color(tag: &str, all: &[String]) -> Hsla {
+    let n = all.iter().position(|t| t == tag).unwrap_or_else(|| {
+        let mut h: u32 = 0x811c_9dc5;
+        for b in tag.bytes() {
+            h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+        }
+        h as usize
+    });
+    // Golden-ratio steps around the color wheel, starting at blue.
+    let hue = (0.6 + n as f32 * 0.618_034).fract();
+    gpui::hsla(hue, 0.65, if n % 2 == 0 { 0.5 } else { 0.42 }, 1.0)
+}

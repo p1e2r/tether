@@ -44,7 +44,7 @@ which it gets from the server, and shows its fingerprint.
 - [x] Chat
 - [ ] TCP tunnels (port forwarding)
 - [x] Accept / deny prompt on the host (Settings: password, click to accept, or either)
-- [ ] Recent sessions and local address book
+- [x] Recent sessions and local address book
 - [ ] Session recording
 - [ ] Ctrl+Alt+Del, lock screen, restart
 - [ ] Privacy mode (blank host screen)

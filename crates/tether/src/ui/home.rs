@@ -3,7 +3,7 @@
 
 use super::{
     Windows,
-    theme::{ACCENT, ERR, OK, Pref, Theme, WARN, c, ca, peer_color, theme},
+    theme::{ACCENT, ERR, OK, Pref, Theme, WARN, c, ca, peer_color, tag_color, theme},
     widgets::{checkbox, Btn, HasMenu, MONO, Menu, MenuItem, Submit, TextField, button, dialog, icon, icon_button, menu_layer, radio, tab, toast},
 };
 use crate::{
@@ -69,6 +69,15 @@ enum Sort {
 enum Dialog {
     Rename(String),
     Remove(String),
+    /// Add a computer to the address book.
+    AddToBook,
+    /// Pick the tags on one computer in the address book.
+    EditTags(String),
+    NewTag,
+    RenameTag(String),
+    RemoveTag(String),
+    /// Take a computer out of the address book.
+    Unbook(String),
 }
 
 pub struct MainWindow {
@@ -92,6 +101,13 @@ pub struct MainWindow {
     /// Computers found on the local network, by what to type to reach them.
     discovered: Vec<(String, Peer)>,
     scanning: bool,
+    book_id: Entity<TextField>,
+    book_alias: Entity<TextField>,
+    tag_name: Entity<TextField>,
+    /// Address book tags picked to filter the list (any of them matches).
+    tag_filter: Vec<String>,
+    /// Tags ticked in the add and edit dialogs.
+    pick_tags: Vec<String>,
 }
 
 impl HasMenu for MainWindow {
@@ -109,6 +125,12 @@ impl MainWindow {
         let perm2 = cx.new(|cx| TextField::new("Confirm password", true, cx));
         let rename = cx.new(|cx| TextField::new("Name", false, cx));
         let search = cx.new(|cx| TextField::new("Search ID, name or user", false, cx));
+        let book_id = cx.new(|cx| TextField::new("ID or IP address", false, cx));
+        let book_alias = cx.new(|cx| TextField::new("Name (optional)", false, cx));
+        let tag_name = cx.new(|cx| TextField::new("Tag name", false, cx));
+        cx.subscribe_in(&book_id, window, |this, _, _: &Submit, _, cx| this.finish_add(cx)).detach();
+        cx.subscribe_in(&book_alias, window, |this, _, _: &Submit, _, cx| this.finish_add(cx)).detach();
+        cx.subscribe_in(&tag_name, window, |this, _, _: &Submit, _, cx| this.finish_tag(cx)).detach();
         server.update(cx, |f, cx| f.set(core.cfg().server, cx));
         cx.subscribe_in(&connect_id, window, |this, _, _: &Submit, _, cx| this.connect(SessionKind::Control, cx)).detach();
         cx.subscribe_in(&rename, window, |this, _, _: &Submit, _, cx| this.finish_rename(cx)).detach();
@@ -136,6 +158,11 @@ impl MainWindow {
             toast: None,
             discovered: Vec::new(),
             scanning: false,
+            book_id,
+            book_alias,
+            tag_name,
+            tag_filter: Vec::new(),
+            pick_tags: Vec::new(),
         }
     }
 
@@ -216,8 +243,8 @@ impl MainWindow {
 
     fn connect(&mut self, kind: SessionKind, cx: &mut Context<Self>) {
         let id = self.connect_id.read(cx).text.trim().to_string();
-        if tether_proto::id::normalize(&id).is_none() {
-            self.toast("Enter the remote computer's ID", cx);
+        if tether_proto::id::normalize(&id).is_none() && crate::controller::parse_direct(&id).is_none() {
+            self.toast("Enter the remote computer's ID or IP address", cx);
             return;
         }
         super::open_session(cx, id, String::new(), kind);
@@ -237,6 +264,117 @@ impl MainWindow {
         let name = self.rename.update(cx, |f, cx| f.take(cx)).trim().to_string();
         self.core.update_cfg(|c| c.peers.entry(id).or_default().alias = name);
         cx.notify();
+    }
+
+    fn open_add(&mut self, prefill: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let alias = prefill.as_ref().and_then(|id| self.core.cfg().peers.get(id).map(|p| p.alias.clone())).unwrap_or_default();
+        let has_id = prefill.is_some();
+        self.book_id.update(cx, |f, cx| f.set(prefill.unwrap_or_default(), cx));
+        self.book_alias.update(cx, |f, cx| f.set(alias, cx));
+        self.pick_tags = self.tag_filter.clone();
+        let focus = if has_id { self.book_alias.read(cx).focus.clone() } else { self.book_id.read(cx).focus.clone() };
+        window.focus(&focus, cx);
+        self.dialog = Some(Dialog::AddToBook);
+        cx.notify();
+    }
+
+    fn finish_add(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.dialog, Some(Dialog::AddToBook)) {
+            return;
+        }
+        let raw = self.book_id.read(cx).text.trim().to_string();
+        let id = match tether_proto::id::normalize(&raw) {
+            Some(id) => id,
+            None if crate::controller::parse_direct(&raw).is_some() => raw,
+            None => {
+                self.toast("Enter an ID or an IP address", cx);
+                return;
+            }
+        };
+        let alias = self.book_alias.update(cx, |f, cx| f.take(cx)).trim().to_string();
+        let tags = std::mem::take(&mut self.pick_tags);
+        self.core.update_cfg(|c| c.book_add(&id, (!alias.is_empty()).then_some(alias.as_str()), &tags));
+        self.book_id.update(cx, |f, cx| f.set("", cx));
+        self.dialog = None;
+        self.peer_tab = PeerTab::AddressBook;
+        self.toast(format!("Added {} to the address book", tether_proto::id::pretty(&id)), cx);
+    }
+
+    fn open_tags(&mut self, id: String, cx: &mut Context<Self>) {
+        self.pick_tags = self.core.cfg().peers.get(&id).map(|p| p.tags.clone()).unwrap_or_default();
+        self.tag_name.update(cx, |f, cx| f.set("", cx));
+        self.dialog = Some(Dialog::EditTags(id));
+        cx.notify();
+    }
+
+    /// The tag name field: makes a tag, renames one, or (in Edit tags) adds one
+    /// and ticks it.
+    fn finish_tag(&mut self, cx: &mut Context<Self>) {
+        let name = self.tag_name.read(cx).text.trim().to_string();
+        match self.dialog.take() {
+            Some(Dialog::NewTag) => {
+                if !name.is_empty() {
+                    self.core.update_cfg(|c| {
+                        if !c.tags.contains(&name) {
+                            c.tags.push(name.clone());
+                        }
+                    });
+                }
+            }
+            Some(Dialog::RenameTag(old)) => {
+                self.core.update_cfg(|c| c.tag_rename(&old, &name));
+                for t in &mut self.tag_filter {
+                    if *t == old {
+                        *t = name.clone();
+                    }
+                }
+            }
+            Some(d @ (Dialog::EditTags(_) | Dialog::AddToBook)) => {
+                if !name.is_empty() {
+                    self.core.update_cfg(|c| {
+                        if !c.tags.contains(&name) {
+                            c.tags.push(name.clone());
+                        }
+                    });
+                    if !self.pick_tags.contains(&name) {
+                        self.pick_tags.push(name);
+                    }
+                }
+                self.dialog = Some(d);
+            }
+            d => self.dialog = d,
+        }
+        self.tag_name.update(cx, |f, cx| f.set("", cx));
+        cx.notify();
+    }
+
+    fn save_tags(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::EditTags(id)) = self.dialog.take() else { return };
+        let tags = std::mem::take(&mut self.pick_tags);
+        self.core.update_cfg(|c| {
+            let order = c.tags.clone();
+            let p = c.peers.entry(id).or_default();
+            p.tags = order.into_iter().filter(|t| tags.contains(t)).collect();
+        });
+        cx.notify();
+    }
+
+    fn tag_menu(&mut self, tag: String, at: gpui::Point<gpui::Pixels>) {
+        let (a, b) = (tag.clone(), tag);
+        self.menu = Some(Menu {
+            at,
+            items: vec![
+                MenuItem::new("Rename", move |this: &mut Self, window, cx| {
+                    this.tag_name.update(cx, |f, cx| {
+                        f.set(a.clone(), cx);
+                        f.select_all(cx);
+                    });
+                    window.focus(&this.tag_name.read(cx).focus.clone(), cx);
+                    this.dialog = Some(Dialog::RenameTag(a.clone()));
+                }),
+                MenuItem::new("Delete", move |this: &mut Self, _, _| this.dialog = Some(Dialog::RemoveTag(b.clone()))).danger(),
+            ],
+        });
     }
 
     // --- tab bar -----------------------------------------------------------
@@ -511,6 +649,7 @@ impl MainWindow {
                                 last: saved.last,
                                 macs: f.macs,
                                 lan_ip: f.ip.to_string(),
+                                tags: saved.tags,
                             },
                         ))
                     })
@@ -540,7 +679,12 @@ impl MainWindow {
             PeerTab::Recent => cfg.recent.iter().map(|id| (id.clone(), cfg.peers.get(id).cloned().unwrap_or_default())).collect(),
             PeerTab::Favorites => cfg.peers.iter().filter(|(_, p)| p.favorite).map(|(i, p)| (i.clone(), p.clone())).collect(),
             PeerTab::Discovered => self.discovered.clone(),
-            PeerTab::AddressBook => vec![],
+            PeerTab::AddressBook => cfg
+                .book
+                .iter()
+                .map(|id| (id.clone(), cfg.peers.get(id).cloned().unwrap_or_default()))
+                .filter(|(_, p)| self.tag_filter.is_empty() || p.tags.iter().any(|t| self.tag_filter.contains(t)))
+                .collect(),
         };
         if self.searching && !q.is_empty() {
             list.retain(|(id, p)| {
@@ -569,7 +713,10 @@ impl MainWindow {
                 MenuItem::new("View only", move |_, _, cx| super::open_session(cx, c2.clone(), String::new(), SessionKind::View)),
                 MenuItem::new("Rename", move |this: &mut Self, window, cx| {
                     let alias = this.core.cfg().peers.get(&d).map(|p| p.alias.clone()).unwrap_or_default();
-                    this.rename.update(cx, |f, cx| f.set(alias, cx));
+                    this.rename.update(cx, |f, cx| {
+                        f.set(alias, cx);
+                        f.select_all(cx);
+                    });
                     window.focus(&this.rename.read(cx).focus.clone(), cx);
                     this.dialog = Some(Dialog::Rename(d.clone()));
                 })
@@ -583,6 +730,16 @@ impl MainWindow {
                 MenuItem::new("Remove", move |this: &mut Self, _, _| this.dialog = Some(Dialog::Remove(f.clone()))).danger(),
             ],
         });
+        let items = &mut self.menu.as_mut().unwrap().items;
+        let (g, h) = (id.clone(), id.clone());
+        if self.peer_tab == PeerTab::AddressBook {
+            // Address book: tags, and Remove takes it out of the book only.
+            items.insert(4, MenuItem::new("Edit tags", move |this: &mut Self, _, cx| this.open_tags(g.clone(), cx)));
+            items.pop();
+            items.push(MenuItem::new("Remove from address book", move |this: &mut Self, _, _| this.dialog = Some(Dialog::Unbook(h.clone()))).danger());
+        } else if !cfg.book.contains(&id) {
+            items.insert(4, MenuItem::new("Add to address book", move |this: &mut Self, window, cx| this.open_add(Some(g.clone()), window, cx)));
+        }
         if !known.macs.is_empty() {
             let name = Self::peer_label(&id, &known);
             let items = &mut self.menu.as_mut().unwrap().items;
@@ -622,6 +779,9 @@ impl MainWindow {
             .flex()
             .items_center()
             .gap_1()
+            .when(self.peer_tab == PeerTab::AddressBook, |d| {
+                d.child(icon_button(t, "book-add", "plus", 16.).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_add(None, window, cx))))
+            })
             .child(icon_button(t, "peers-refresh", "rotate-cw", 16.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 if this.peer_tab == PeerTab::Discovered {
                     this.scan(cx);
@@ -666,7 +826,8 @@ impl MainWindow {
                 PeerTab::Favorites => "Add computers to your favorites from their menu.",
                 PeerTab::Discovered if self.scanning => "Looking for computers on this network…",
                 PeerTab::Discovered => "No tether computers answered on this network.",
-                PeerTab::AddressBook => "Your address book is empty.",
+                PeerTab::AddressBook if !self.tag_filter.is_empty() => "No computers have these tags.",
+                PeerTab::AddressBook => "Your address book is empty. Add a computer with the + button.",
             };
             body = body.child(
                 div()
@@ -708,7 +869,85 @@ impl MainWindow {
                     .when(self.searching, |d| d.child(div().w(px(200.)).mr_1().child(self.search.clone())))
                     .child(actions),
             )
-            .child(body)
+            .child(if self.peer_tab == PeerTab::AddressBook {
+                div().flex_1().min_h_0().flex().flex_row().child(self.tag_pane(t, cx)).child(body.flex_1().min_w_0()).into_any_element()
+            } else {
+                body.into_any_element()
+            })
+    }
+
+    /// The address book's tag list: click to filter, menu to rename or delete.
+    fn tag_pane(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
+        let all_tags = self.core.cfg().tags;
+        let mut wrap = div().flex().flex_wrap().gap(px(6.));
+        for (n, tag) in all_tags.clone().into_iter().enumerate() {
+            let on = self.tag_filter.contains(&tag);
+            let (a, b) = (tag.clone(), tag.clone());
+            wrap = wrap.child(
+                div()
+                    .id(("tag", n))
+                    .h(px(24.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(12.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .when(on, |d| d.bg(c(ACCENT)).text_color(gpui::white()))
+                    .when(!on, |d| d.bg(c(t.pane)).text_color(c(t.text)).hover(move |s| s.bg(c(t.hover))))
+                    .child(div().size(px(8.)).rounded_full().bg(tag_color(&tag, &all_tags)))
+                    .child(tag)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(i) = this.tag_filter.iter().position(|t| *t == a) {
+                            this.tag_filter.remove(i);
+                        } else {
+                            this.tag_filter.push(a.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.tag_menu(b.clone(), ev.position);
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+        let any = !self.tag_filter.is_empty();
+        div()
+            .w(px(180.))
+            .flex_none()
+            .mt_2()
+            .mr(px(12.))
+            .p_2()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(c(t.border))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().text_size(px(13.)).text_color(c(t.muted)).child("Tags"))
+                    .child(icon_button(t, "tags-menu", "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        let mut items = vec![MenuItem::new("Add tag", |this: &mut Self, window, cx| {
+                            this.tag_name.update(cx, |f, cx| f.set("", cx));
+                            window.focus(&this.tag_name.read(cx).focus.clone(), cx);
+                            this.dialog = Some(Dialog::NewTag);
+                        })];
+                        if any {
+                            items.push(MenuItem::new("Unselect all tags", |this: &mut Self, _, _| this.tag_filter.clear()));
+                        }
+                        this.menu = Some(Menu { at: ev.position(), items });
+                        cx.notify();
+                    }))),
+            )
+            .child(wrap)
+            .when(self.core.cfg().tags.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(c(t.hint)).child("No tags yet")))
     }
 
     fn peer_label(id: &str, p: &Peer) -> String {
@@ -730,6 +969,7 @@ impl MainWindow {
             _ => String::new(),
         };
         let top = peer_color(&id, &p.os).opacity(0.5);
+        let all_tags = self.core.cfg().tags;
         let (cid, mid) = (id.clone(), id.clone());
         div()
             .id(("peer", n))
@@ -770,6 +1010,7 @@ impl MainWindow {
                     .gap_2()
                     .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { OK } else { t.hint })))
                     .child(div().flex_1().overflow_hidden().text_size(px(14.)).text_color(c(t.text)).child(Self::peer_label(&id, &p)))
+                    .children(p.tags.iter().take(4).map(|tag| div().size(px(8.)).rounded_full().bg(tag_color(tag, &all_tags))))
                     .when(p.favorite, |d| d.child(icon("star", 12., WARN)))
                     .child(icon_button(t, ("peer-menu", n), "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         cx.stop_propagation();
@@ -781,6 +1022,7 @@ impl MainWindow {
 
     fn peer_row(&mut self, t: Theme, n: usize, id: String, p: Peer, cx: &mut Context<Self>) -> impl IntoElement {
         let who = if p.hostname.is_empty() { String::new() } else { format!("{}@{}", p.username, p.hostname) };
+        let all_tags = self.core.cfg().tags;
         let (cid, mid) = (id.clone(), id.clone());
         div()
             .id(("peer-row", n))
@@ -804,6 +1046,20 @@ impl MainWindow {
             .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { OK } else { t.hint })))
             .child(div().w(px(160.)).text_size(px(14.)).text_color(c(t.text)).child(Self::peer_label(&id, &p)))
             .child(div().flex_1().text_size(px(12.)).text_color(c(t.muted)).child(who))
+            .children(p.tags.iter().take(3).map(|tag| {
+                div()
+                    .h(px(20.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded(px(10.))
+                    .bg(c(t.pane))
+                    .text_size(px(11.))
+                    .text_color(c(t.text))
+                    .child(div().size(px(6.)).rounded_full().bg(tag_color(tag, &all_tags)))
+                    .child(tag.clone())
+            }))
             .when(p.favorite, |d| d.child(icon("star", 12., WARN)))
             .child(icon_button(t, ("peer-row-menu", n), "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 cx.stop_propagation();
@@ -1053,8 +1309,140 @@ impl MainWindow {
         div().flex_1().min_h_0().flex().flex_row().child(nav).child(div().w(px(1.)).h_full().bg(c(t.border))).child(body).into_any_element()
     }
 
+    /// Tags to tick in the add and edit dialogs, with a field to make a new one.
+    fn tag_picker(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
+        let all_tags = self.core.cfg().tags;
+        let mut wrap = div().flex().flex_wrap().gap(px(6.));
+        for (n, tag) in all_tags.clone().into_iter().enumerate() {
+            let on = self.pick_tags.contains(&tag);
+            let a = tag.clone();
+            wrap = wrap.child(
+                div()
+                    .id(("pick-tag", n))
+                    .h(px(26.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(13.))
+                    .border_1()
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .when(on, |d| d.bg(c(ACCENT)).border_color(c(ACCENT)).text_color(gpui::white()))
+                    .when(!on, |d| d.border_color(c(t.border)).text_color(c(t.text)).hover(move |s| s.bg(c(t.hover))))
+                    .child(div().size(px(8.)).rounded_full().bg(tag_color(&tag, &all_tags)))
+                    .child(tag)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(i) = this.pick_tags.iter().position(|t| *t == a) {
+                            this.pick_tags.remove(i);
+                        } else {
+                            this.pick_tags.push(a.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_size(px(13.)).text_color(c(t.muted)).child("Tags"))
+            .child(wrap)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(self.tag_name.clone()))
+                    .child(button(t, "pick-new-tag", "Add tag", Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.finish_tag(cx)))),
+            )
+    }
+
+    fn cancel_btn(t: Theme, id: &'static str, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        button(t, id, "Cancel", Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.dialog = None;
+            cx.notify();
+        }))
+    }
+
     fn dialog_layer(&mut self, t: Theme, cx: &mut Context<Self>) -> Option<Div> {
         match self.dialog.as_ref()? {
+            Dialog::AddToBook => {
+                let picker = self.tag_picker(t, cx);
+                Some(dialog(
+                    t,
+                    "Add to address book",
+                    Some("book-user"),
+                    div().flex().flex_col().gap_3().child(self.book_id.clone()).child(self.book_alias.clone()).child(picker),
+                    div().flex().child(Self::cancel_btn(t, "add-cancel", cx)).child(
+                        button(t, "add-ok", "OK", Btn::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.finish_add(cx))),
+                    ),
+                ))
+            }
+            Dialog::EditTags(id) => {
+                let title = format!("Tags for {}", tether_proto::id::pretty(id));
+                let picker = self.tag_picker(t, cx);
+                Some(dialog(
+                    t,
+                    title,
+                    Some("pencil"),
+                    picker,
+                    div().flex().child(Self::cancel_btn(t, "tags-cancel", cx)).child(
+                        button(t, "tags-ok", "OK", Btn::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_tags(cx))),
+                    ),
+                ))
+            }
+            Dialog::NewTag | Dialog::RenameTag(_) => {
+                let title = if matches!(self.dialog, Some(Dialog::NewTag)) { "Add tag" } else { "Rename tag" };
+                Some(dialog(
+                    t,
+                    title,
+                    Some("pencil"),
+                    div().child(self.tag_name.clone()),
+                    div().flex().child(Self::cancel_btn(t, "tag-cancel", cx)).child(
+                        button(t, "tag-ok", "OK", Btn::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.finish_tag(cx))),
+                    ),
+                ))
+            }
+            Dialog::RemoveTag(tag) => {
+                let tag = tag.clone();
+                let n = self.core.cfg().peers.values().filter(|p| p.tags.contains(&tag)).count();
+                let text = match n {
+                    0 => format!("Delete the tag \"{tag}\"?"),
+                    1 => format!("Delete the tag \"{tag}\"? 1 computer has it. The computer stays in the address book."),
+                    n => format!("Delete the tag \"{tag}\"? {n} computers have it. They stay in the address book."),
+                };
+                Some(dialog(
+                    t,
+                    "Delete tag",
+                    Some("trash"),
+                    div().child(text),
+                    div().flex().child(Self::cancel_btn(t, "rmtag-cancel", cx)).child(button(t, "rmtag-ok", "Delete", Btn::Danger).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.core.update_cfg(|c| c.tag_remove(&tag));
+                            this.tag_filter.retain(|t| *t != tag);
+                            this.dialog = None;
+                            cx.notify();
+                        },
+                    ))),
+                ))
+            }
+            Dialog::Unbook(id) => {
+                let id = id.clone();
+                Some(dialog(
+                    t,
+                    "Remove from address book",
+                    Some("trash"),
+                    div().child(format!("Remove {} from the address book?", tether_proto::id::pretty(&id))),
+                    div().flex().child(Self::cancel_btn(t, "unbook-cancel", cx)).child(button(t, "unbook-ok", "Remove", Btn::Danger).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.core.update_cfg(|c| c.book_remove(&id));
+                            this.dialog = None;
+                            cx.notify();
+                        },
+                    ))),
+                ))
+            }
             Dialog::Rename(id) => Some(dialog(
                 t,
                 "Rename",
@@ -1084,6 +1472,7 @@ impl MainWindow {
                         .child(button(t, "rm-ok", "Remove", Btn::Danger).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.core.update_cfg(|c| {
                                 c.recent.retain(|r| *r != id);
+                                c.book.retain(|r| *r != id);
                                 c.peers.remove(&id);
                             });
                             this.dialog = None;

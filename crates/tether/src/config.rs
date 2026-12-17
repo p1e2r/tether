@@ -36,6 +36,12 @@ pub struct Config {
     /// What we know about computers we connected to, by ID.
     #[serde(default)]
     pub peers: BTreeMap<String, Peer>,
+    /// The address book: IDs (or IP addresses) in the order they were added.
+    #[serde(default)]
+    pub book: Vec<String>,
+    /// Address book tags, in the order they were made.
+    #[serde(default)]
+    pub tags: Vec<String>,
     /// Image quality new sessions start with.
     #[serde(default)]
     pub quality: Quality,
@@ -117,6 +123,9 @@ pub struct Peer {
     /// Last address seen on the local network.
     #[serde(default)]
     pub lan_ip: String,
+    /// Address book tags on this computer.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// How an incoming session is let in.
@@ -181,6 +190,8 @@ impl Config {
                 recent: Vec::new(),
                 theme: ThemePref::default(),
                 peers: BTreeMap::new(),
+                book: Vec::new(),
+                tags: Vec::new(),
                 quality: Quality::default(),
                 last_id: None,
                 provision: ProvisionConfig::default(),
@@ -234,6 +245,60 @@ impl Config {
         p.last = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     }
 
+    /// Put a computer in the address book (no-op if it's there already).
+    pub fn book_add(&mut self, id: &str, alias: Option<&str>, tags: &[String]) {
+        if !self.book.iter().any(|b| b == id) {
+            self.book.push(id.to_string());
+        }
+        let p = self.peers.entry(id.to_string()).or_default();
+        if let Some(a) = alias {
+            p.alias = a.to_string();
+        }
+        for t in tags {
+            if !self.tags.contains(t) {
+                self.tags.push(t.clone());
+            }
+            if !p.tags.contains(t) {
+                p.tags.push(t.clone());
+            }
+        }
+    }
+
+    /// Take a computer out of the address book. Its history stays.
+    pub fn book_remove(&mut self, id: &str) {
+        self.book.retain(|b| b != id);
+        if let Some(p) = self.peers.get_mut(id) {
+            p.tags.clear();
+        }
+    }
+
+    pub fn tag_rename(&mut self, old: &str, new: &str) {
+        let new = new.trim();
+        if new.is_empty() || old == new {
+            return;
+        }
+        if self.tags.iter().any(|t| t == new) {
+            self.tags.retain(|t| t != old);
+        } else if let Some(t) = self.tags.iter_mut().find(|t| *t == old) {
+            *t = new.to_string();
+        }
+        for p in self.peers.values_mut() {
+            if p.tags.iter().any(|t| t == old) {
+                p.tags.retain(|t| t != old);
+                if !p.tags.iter().any(|t| t == new) {
+                    p.tags.push(new.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn tag_remove(&mut self, tag: &str) {
+        self.tags.retain(|t| t != tag);
+        for p in self.peers.values_mut() {
+            p.tags.retain(|t| t != tag);
+        }
+    }
+
     pub fn add_recent(&mut self, id: &str) {
         self.recent.retain(|r| r != id);
         self.recent.insert(0, id.to_string());
@@ -254,5 +319,44 @@ impl Config {
         } else {
             format!("wss://{s}")
         }
+    }
+}
+
+#[cfg(test)]
+mod book_tests {
+    use super::*;
+
+    fn cfg() -> Config {
+        serde_json::from_value(serde_json::json!({
+            "server": "ws://x", "uuid": "u", "secret": "s",
+            "keypair": crypto::KeyPair::generate(), "salt": [1, 2]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn book_and_tags() {
+        let mut c = cfg();
+        c.book_add("123456789", Some("Office"), &["work".into()]);
+        c.book_add("192.168.1.5", None, &["work".into(), "home".into()]);
+        c.book_add("123456789", None, &[]);
+        assert_eq!(c.book, ["123456789", "192.168.1.5"]);
+        assert_eq!(c.tags, ["work", "home"]);
+        assert_eq!(c.peers["123456789"].alias, "Office");
+
+        c.tag_rename("work", "office");
+        assert_eq!(c.tags, ["office", "home"]);
+        assert_eq!(c.peers["192.168.1.5"].tags, ["home", "office"]);
+        // Renaming onto an existing tag merges them.
+        c.tag_rename("office", "home");
+        assert_eq!(c.tags, ["home"]);
+        assert_eq!(c.peers["192.168.1.5"].tags, ["home"]);
+        assert_eq!(c.peers["123456789"].tags, ["home"]);
+
+        c.tag_remove("home");
+        assert!(c.tags.is_empty() && c.peers["123456789"].tags.is_empty());
+        c.book_remove("123456789");
+        assert_eq!(c.book, ["192.168.1.5"]);
+        assert_eq!(c.peers["123456789"].alias, "Office");
     }
 }
