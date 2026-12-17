@@ -10,6 +10,7 @@ mod home;
 mod icons;
 mod remote;
 mod theme;
+mod tunnels;
 mod widgets;
 
 use crate::core::CoreRef;
@@ -34,6 +35,7 @@ pub struct Windows {
     pub core: CoreRef,
     pub remote: Option<WindowHandle<remote::RemoteWindow>>,
     pub files: Option<WindowHandle<remote::RemoteWindow>>,
+    pub tunnels: Option<WindowHandle<remote::RemoteWindow>>,
     pub cm: Option<WindowHandle<cm::CmWindow>>,
     /// The connection window is being opened.
     pub cm_opening: bool,
@@ -51,7 +53,7 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
     }
     gpui_platform::application().with_assets(Assets).run(move |cx: &mut App| {
         cx.set_global(theme::Pref(core.cfg().theme));
-        cx.set_global(Windows { core: core.clone(), remote: None, files: None, cm: None, cm_opening: false });
+        cx.set_global(Windows { core: core.clone(), remote: None, files: None, tunnels: None, cm: None, cm_opening: false });
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -91,10 +93,12 @@ fn spawn_wake<V: 'static>(mut rx: mpsc::UnboundedReceiver<()>, cx: &mut gpui::Co
 /// Open a session to `target` in the remote window (or the file transfer
 /// window), making the window if it isn't open.
 pub fn open_session(cx: &mut App, target: String, password: String, kind: SessionKind) {
+    // File transfer and port forwarding each get a window of their own, as in RustDesk.
     let files = kind == SessionKind::FileTransfer;
+    let tunnel = kind == SessionKind::Tunnel;
     let w = cx.global::<Windows>();
     let core = w.core.clone();
-    let existing = if files { w.files } else { w.remote };
+    let existing = if files { w.files } else if tunnel { w.tunnels } else { w.remote };
     if let Some(h) = existing {
         let (t, p) = (target.clone(), password.clone());
         let ok = h.update(cx, move |view, window, cx| {
@@ -105,12 +109,19 @@ pub fn open_session(cx: &mut App, target: String, password: String, kind: Sessio
             return;
         }
     }
-    let bounds = Bounds::centered(None, size(px(if files { 1000. } else { 1200. }), px(if files { 640. } else { 760. })), cx);
+    let (wd, ht, title) = if files {
+        (1000., 640., "File Transfer")
+    } else if tunnel {
+        (760., 480., "Port Forward")
+    } else {
+        (1200., 760., "Remote Desktop")
+    };
+    let bounds = Bounds::centered(None, size(px(wd), px(ht)), cx);
     let task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some(if files { "File Transfer" } else { "Remote Desktop" }.into()), ..Default::default() }),
-            window_min_size: Some(size(px(640.), px(420.))),
+            titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
+            window_min_size: Some(size(px(560.), px(360.))),
             ..Default::default()
         },
         move |window, cx| {
@@ -123,7 +134,15 @@ pub fn open_session(cx: &mut App, target: String, password: String, kind: Sessio
     );
     cx.spawn(async move |cx| {
         if let Ok(h) = task.await {
-            let _ = cx.update_global::<Windows, _>(|w, _| if files { w.files = Some(h) } else { w.remote = Some(h) });
+            let _ = cx.update_global::<Windows, _>(|w, _| {
+                if files {
+                    w.files = Some(h)
+                } else if tunnel {
+                    w.tunnels = Some(h)
+                } else {
+                    w.remote = Some(h)
+                }
+            });
         }
     })
     .detach();

@@ -59,6 +59,8 @@ pub enum AuditEvent {
     File { session: String, path: String, size: u64, upload: bool },
     /// Failed password attempts, lockouts, etc.
     Alarm { kind: String, detail: String },
+    /// The controller opened a TCP tunnel to `host:port` as seen from the host.
+    Tunnel { session: String, host: String, port: u16 },
 }
 
 /// Device -> server.

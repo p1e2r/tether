@@ -12,7 +12,8 @@
 //!                                list or change the address book
 //! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--ls dir] [--get path --into dir] [--put path --into dir]
-//!                                connect without a window (scripting and tests)
+//!                [--forward local_port:host:port]...
+//!                                connect without a window (scripting, tunnels and tests)
 //! ```
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -26,6 +27,7 @@ mod core;
 mod host;
 mod input;
 mod lan;
+mod tunnel;
 mod ui;
 
 use anyhow::{bail, Context, Result};
@@ -174,7 +176,7 @@ fn main() -> Result<()> {
             rt.block_on(headless_connect(core, &args[1..]))
         }
         Some("-h" | "--help" | "help") => {
-            println!("{}", include_str!("main.rs").lines().skip(3).take(12).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
+            println!("{}", include_str!("main.rs").lines().skip(3).take(13).map(|l| l.trim_start_matches("//! ")).collect::<Vec<_>>().join("\n"));
             Ok(())
         }
         Some(other) => bail!("unknown command {other:?}; try `tether help`"),
@@ -216,7 +218,22 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let kind = if args.iter().any(|a| a == "--view-only") { SessionKind::View } else { SessionKind::Control };
+    let forwards: Vec<tunnel::Forward> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--forward")
+        .map(|(i, _)| {
+            let s = args.get(i + 1).map(String::as_str).unwrap_or("");
+            tunnel::Forward::parse(s).with_context(|| format!("{s:?}: use --forward local_port:host:port, e.g. 8080:localhost:80"))
+        })
+        .collect::<Result<_>>()?;
+    let kind = if !forwards.is_empty() {
+        SessionKind::Tunnel
+    } else if args.iter().any(|a| a == "--view-only") {
+        SessionKind::View
+    } else {
+        SessionKind::Control
+    };
     let h = controller::start(core.clone(), target, password, kind, false, || {});
     let snapshot = flag(args, "--snapshot").map(str::to_string);
     let mv = flag(args, "--move").and_then(|s| s.split_once(',')).and_then(|(x, y)| Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?)));
@@ -268,6 +285,13 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
             controller::Event::Perms(p) => println!("permissions changed: {p:?}"),
             controller::Event::Connected { displays, fingerprint, info, .. } => {
                 println!("connected; host key {fingerprint}; {} display(s); {:?}", displays.len(), info.map(|i| i.hostname));
+                for f in &forwards {
+                    h.tunnels.send(controller::TunnelCmd::Add(f.clone()))?;
+                }
+                if !forwards.is_empty() {
+                    // Stay connected until the session ends or we're stopped.
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(u32::MAX as u64);
+                }
                 if let Some((x, y)) = mv {
                     h.to_host.send(Msg::MouseMove { x, y })?;
                     h.to_host.send(Msg::MouseButton { button: MouseButton::Left, down: true })?;
@@ -340,6 +364,11 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 finish_at = Some(tokio::time::Instant::now() + Duration::from_millis(500));
                 deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             }
+            controller::Event::Forward { fwd, bound, error } => match (bound, error) {
+                (Some(p), _) => println!("forwarding 127.0.0.1:{p} to {}:{} on the other computer", fwd.host, fwd.port),
+                (_, e) => bail!("can't forward port {}: {}", fwd.local_port, e.unwrap_or_default()),
+            },
+            controller::Event::Tunnels(n) => println!("{n} tunnel connection(s) open"),
             controller::Event::Closed(r) => bail!("closed: {r}"),
         }
     }

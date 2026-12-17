@@ -4,6 +4,7 @@
 
 use super::{
     files::FilesView,
+    tunnels::TunnelView,
     theme::{ACCENT, BUTTON, RED, Theme, WARN, c, ca, theme},
     widgets::{Btn, HasMenu, MAC, Menu, MenuItem, Submit, TextField, button, dialog, icon, icon_button, menu_layer, tab, toast},
 };
@@ -38,7 +39,7 @@ pub struct Session {
     password: String,
     pub(super) handle: controller::Handle,
     status: String,
-    connected: bool,
+    pub(super) connected: bool,
     closed: Option<String>,
     need_pw: Option<NeedPassword>,
     pw_field: Entity<TextField>,
@@ -65,6 +66,7 @@ pub struct Session {
     unread: usize,
     chat_input: Entity<TextField>,
     pub(super) files: Option<FilesView>,
+    pub(super) tunnel: Option<TunnelView>,
 }
 
 impl Drop for Session {
@@ -108,7 +110,7 @@ impl Session {
                 self.info = info;
                 self.key_changed = key_changed;
                 self.status.clear();
-                if self.kind != SessionKind::FileTransfer {
+                if !matches!(self.kind, SessionKind::FileTransfer | SessionKind::Tunnel) {
                     let (quality, fps) = self.quality.preset();
                     self.send(Msg::SetQuality { quality, fps });
                 }
@@ -161,6 +163,16 @@ impl Session {
                     if let Some(side) = f.on_transfer(xfer, file, bytes, done, error) {
                         f.refresh(&self.handle, side);
                     }
+                }
+            }
+            Event::Forward { fwd, bound, error } => {
+                if let Some(v) = self.tunnel.as_mut() {
+                    v.on_forward(fwd, bound, error);
+                }
+            }
+            Event::Tunnels(n) => {
+                if let Some(v) = self.tunnel.as_mut() {
+                    v.conns = n;
                 }
             }
             Event::Chat(t) => {
@@ -410,6 +422,7 @@ impl RemoteWindow {
             .detach();
             FilesView::new(None, input)
         });
+        let tunnel = (kind == SessionKind::Tunnel).then(|| TunnelView::new(cx));
         let s = Session {
             target,
             kind,
@@ -441,6 +454,7 @@ impl RemoteWindow {
             unread: 0,
             chat_input,
             files,
+            tunnel,
         };
         let focus = s.focus.clone();
         let idx = match at {
@@ -511,7 +525,11 @@ impl RemoteWindow {
         let mut bar = div().h(px(32.)).flex_none().flex().items_center().bg(c(t.pane)).border_b_1().border_color(c(t.border));
         for (i, s) in self.tabs.iter().enumerate() {
             let sel = i == self.active;
-            let ic = if s.kind == SessionKind::FileTransfer { "folder" } else { "monitor" };
+            let ic = match s.kind {
+                SessionKind::FileTransfer => "folder",
+                SessionKind::Tunnel => "cable",
+                _ => "monitor",
+            };
             let dot = if s.connected { super::theme::OK } else if s.closed.is_some() { super::theme::ERR } else { WARN };
             bar = bar.child(
                 tab(t, ("tab", i), ic, s.label(&self.core), sel)
@@ -941,6 +959,8 @@ impl Render for RemoteWindow {
             let files = self.tabs[idx].kind == SessionKind::FileTransfer;
             if files {
                 body = body.child(self.files_tab(idx, t, cx));
+            } else if self.tabs[idx].kind == SessionKind::Tunnel {
+                body = body.child(self.tunnel_tab(idx, t, cx));
             } else {
                 body = body.child(self.screen(idx, window, cx));
                 if self.tabs[idx].connected {

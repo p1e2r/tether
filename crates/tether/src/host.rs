@@ -226,6 +226,7 @@ async fn serve(
     let mut downloads: std::collections::HashMap<u32, std::sync::Arc<crate::files::Progress>> = Default::default();
     let mut uploads = crate::files::Receiver::default();
     let mut upload_failed = std::collections::HashSet::<u32>::new();
+    let (mut tunnels, mut tunnel_rx) = crate::tunnel::Tunnels::new();
 
     let mut tx = e.tx;
     let mut rx = e.rx;
@@ -244,6 +245,26 @@ async fn serve(
                 Some(t) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
                     if live.lock().unwrap().clipboard { tx.send(&Msg::Clipboard(t)).await? }
                 }
+                Some(ev) = tunnel_rx.recv() => {
+                    use crate::tunnel::Ev;
+                    match ev {
+                        Ev::Connected { id, stream } => {
+                            if live.lock().unwrap().tunnel {
+                                tunnels.attach(id, stream);
+                                tx.send(&Msg::TunnelOpened { id }).await?;
+                            } else {
+                                tx.send(&Msg::TunnelClose { id }).await?;
+                            }
+                        }
+                        Ev::Failed { id, error } => {
+                            info!("tunnel {id} for {who} failed: {error}");
+                            tx.send(&Msg::TunnelClose { id }).await?;
+                        }
+                        Ev::Data { id, data } => tx.send(&Msg::TunnelData { id, data }).await?,
+                        Ev::Closed { id } => if tunnels.close(id) { tx.send(&Msg::TunnelClose { id }).await? },
+                        Ev::Incoming { .. } => {}
+                    }
+                }
                 f = frame_rx.recv() => match f {
                     Some(f) => tx.send(&f).await?,
                     None => if perms.view { bail!("capture stopped") },
@@ -251,6 +272,12 @@ async fn serve(
                 m = rx.recv() => {
                     let Some(m) = m? else { break };
                     let perms = *live.lock().unwrap();
+                    if !perms.tunnel && !tunnels.is_empty() {
+                        // The person here turned tunnels off.
+                        for id in tunnels.close_all() {
+                            tx.send(&Msg::TunnelClose { id }).await?;
+                        }
+                    }
                     match m {
                         Msg::FrameAck { .. } => ctl.ack(),
                         Msg::SelectDisplay(i) => {
@@ -326,6 +353,16 @@ async fn serve(
                                     }
                                 }
                             }
+                        }
+                        Msg::TunnelOpen { id, host, port } if perms.tunnel => {
+                            info!("{who} opens a tunnel to {host}:{port}");
+                            let _ = to_server.send(ToServer::Audit(AuditEvent::Tunnel { session: session.to_string(), host: host.clone(), port }));
+                            crate::tunnel::connect(id, host, port, tunnels.ev_tx.clone());
+                        }
+                        Msg::TunnelOpen { id, .. } => tx.send(&Msg::TunnelClose { id }).await?,
+                        Msg::TunnelData { id, data } if perms.tunnel => tunnels.data(id, data),
+                        Msg::TunnelClose { id } => {
+                            tunnels.close(id);
                         }
                         Msg::Ping(n) => tx.send(&Msg::Pong(n)).await?,
                         Msg::Bye(_) => break,

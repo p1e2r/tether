@@ -360,7 +360,7 @@ pub fn menu_layer<V: HasMenu + Render>(view: &mut V, cx: &mut Context<V>) -> Opt
                     }),
                 ),
             )
-            .child(deferred(anchored().position(at).snap_to_window().child(list)))
+            .child(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(list)))
             .into_any_element(),
     )
 }

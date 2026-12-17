@@ -601,6 +601,7 @@ impl MainWindow {
                                     items: vec![
                                         MenuItem::new("Transfer file", |this: &mut Self, _, cx| this.connect(SessionKind::FileTransfer, cx)),
                                         MenuItem::new("View only", |this: &mut Self, _, cx| this.connect(SessionKind::View, cx)),
+                                        MenuItem::new("TCP tunneling", |this: &mut Self, _, cx| this.connect(SessionKind::Tunnel, cx)),
                                     ],
                                 });
                                 cx.notify();
@@ -711,6 +712,10 @@ impl MainWindow {
                 MenuItem::new("Connect", move |_, _, cx| super::open_session(cx, a.clone(), String::new(), SessionKind::Control)),
                 MenuItem::new("Transfer file", move |_, _, cx| super::open_session(cx, b.clone(), String::new(), SessionKind::FileTransfer)),
                 MenuItem::new("View only", move |_, _, cx| super::open_session(cx, c2.clone(), String::new(), SessionKind::View)),
+                MenuItem::new("TCP tunneling", {
+                    let id = id.clone();
+                    move |_, _, cx| super::open_session(cx, id.clone(), String::new(), SessionKind::Tunnel)
+                }),
                 MenuItem::new("Rename", move |this: &mut Self, window, cx| {
                     let alias = this.core.cfg().peers.get(&d).map(|p| p.alias.clone()).unwrap_or_default();
                     this.rename.update(cx, |f, cx| {
@@ -734,17 +739,17 @@ impl MainWindow {
         let (g, h) = (id.clone(), id.clone());
         if self.peer_tab == PeerTab::AddressBook {
             // Address book: tags, and Remove takes it out of the book only.
-            items.insert(4, MenuItem::new("Edit tags", move |this: &mut Self, _, cx| this.open_tags(g.clone(), cx)));
+            items.insert(5, MenuItem::new("Edit tags", move |this: &mut Self, _, cx| this.open_tags(g.clone(), cx)));
             items.pop();
             items.push(MenuItem::new("Remove from address book", move |this: &mut Self, _, _| this.dialog = Some(Dialog::Unbook(h.clone()))).danger());
         } else if !cfg.book.contains(&id) {
-            items.insert(4, MenuItem::new("Add to address book", move |this: &mut Self, window, cx| this.open_add(Some(g.clone()), window, cx)));
+            items.insert(5, MenuItem::new("Add to address book", move |this: &mut Self, window, cx| this.open_add(Some(g.clone()), window, cx)));
         }
         if !known.macs.is_empty() {
             let name = Self::peer_label(&id, &known);
             let items = &mut self.menu.as_mut().unwrap().items;
             items.insert(
-                3,
+                4,
                 MenuItem::new("Wake up", move |this: &mut Self, _, cx| this.wake(name.clone(), known.macs.clone(), known.lan_ip.clone(), cx)),
             );
         }

@@ -1,0 +1,194 @@
+//! Port forwarding: a table of local ports that lead to a host and port as
+//! seen from the other computer.
+
+use super::{
+    remote::RemoteWindow,
+    theme::{ERR, OK, Theme, c},
+    widgets::{TextField, icon, icon_button},
+};
+use crate::{controller::TunnelCmd, tunnel::Forward};
+use gpui::{ClickEvent, Context, Div, Entity, FontWeight, div, prelude::*, px};
+
+pub(super) struct FwdRow {
+    pub(super) fwd: Forward,
+    /// The local port actually listened on.
+    pub(super) bound: u16,
+}
+
+pub(super) struct TunnelView {
+    pub(super) rows: Vec<FwdRow>,
+    /// Connections open through the tunnels right now.
+    pub(super) conns: usize,
+    pub(super) error: Option<String>,
+    pub(super) local: Entity<TextField>,
+    pub(super) host: Entity<TextField>,
+    pub(super) port: Entity<TextField>,
+}
+
+impl TunnelView {
+    pub(super) fn new(cx: &mut Context<RemoteWindow>) -> TunnelView {
+        let local = cx.new(|cx| TextField::new("Local port", false, cx));
+        let host = cx.new(|cx| {
+            let mut f = TextField::new("Remote host", false, cx);
+            f.set("localhost", cx);
+            f
+        });
+        let port = cx.new(|cx| TextField::new("Remote port", false, cx));
+        TunnelView { rows: vec![], conns: 0, error: None, local, host, port }
+    }
+
+    pub(super) fn on_forward(&mut self, fwd: Forward, bound: Option<u16>, error: Option<String>) {
+        match (bound, error) {
+            (Some(bound), _) => {
+                self.error = None;
+                self.rows.push(FwdRow { fwd, bound });
+            }
+            (None, e) => self.error = Some(e.unwrap_or_else(|| "couldn't forward that port".into())),
+        }
+    }
+}
+
+impl RemoteWindow {
+    /// Read the add row and ask the controller to listen.
+    fn add_forward(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(s) = self.tabs.get_mut(idx) else { return };
+        let Some(v) = s.tunnel.as_mut() else { return };
+        let local = v.local.read(cx).text.trim().to_string();
+        let host = v.host.read(cx).text.trim().to_string();
+        let port = v.port.read(cx).text.trim().to_string();
+        let host = if host.is_empty() { "localhost".to_string() } else { host };
+        let (Ok(port), Ok(local_port)) = (port.parse::<u16>(), if local.is_empty() { Ok(0) } else { local.parse::<u16>() }) else {
+            v.error = Some("Ports are numbers from 1 to 65535.".into());
+            cx.notify();
+            return;
+        };
+        if port == 0 {
+            v.error = Some("Enter the remote port.".into());
+            cx.notify();
+            return;
+        }
+        let local_port = if local_port == 0 { port } else { local_port };
+        let _ = s.handle.tunnels.send(TunnelCmd::Add(Forward { local_port, host, port }));
+        v.local.update(cx, |f, cx| f.set("", cx));
+        v.port.update(cx, |f, cx| f.set("", cx));
+        cx.notify();
+    }
+
+    pub(super) fn tunnel_tab(&mut self, idx: usize, t: Theme, cx: &mut Context<Self>) -> Div {
+        let Some(v) = self.tabs[idx].tunnel.as_ref() else { return div() };
+        let connected = self.tabs[idx].connected;
+        let cell = |w: f32| div().w(px(w)).flex_none().px_3();
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(34.))
+            .bg(c(t.pane))
+            .border_b_1()
+            .border_color(c(t.border))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c(t.muted))
+            .child(cell(130.).child("Local Port"))
+            .child(div().flex_1().px_3().child("Remote Host"))
+            .child(cell(130.).child("Remote Port"))
+            .child(cell(70.));
+        let field = |e: &Entity<TextField>| e.clone();
+        let add_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .py_2()
+            .border_b_1()
+            .border_color(c(t.border))
+            .child(cell(130.).child(field(&v.local)))
+            .child(div().flex_1().px_3().child(field(&v.host)))
+            .child(cell(130.).child(field(&v.port)))
+            .child(
+                cell(70.).child(
+                    icon_button(t, ("fwd-add", idx), "plus", 16.)
+                        .when(!connected, |d| d.opacity(0.4))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.add_forward(idx, cx))),
+                ),
+            );
+        let mut list = div().id("fwd-rows").flex_1().min_h_0().overflow_y_scroll().flex().flex_col();
+        for (i, r) in v.rows.iter().enumerate() {
+            let port = r.bound;
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h(px(40.))
+                    .border_b_1()
+                    .border_color(c(t.border))
+                    .text_size(px(13.))
+                    .child(cell(130.).flex().flex_row().items_center().gap_2().child(div().size(px(7.)).rounded_full().bg(c(OK))).child(port.to_string()))
+                    .child(div().flex_1().px_3().child(r.fwd.host.clone()))
+                    .child(cell(130.).child(r.fwd.port.to_string()))
+                    .child(cell(70.).child(icon_button(t, ("fwd-del", i), "trash", 15.).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            if let Some(s) = this.tabs.get_mut(idx) {
+                                let _ = s.handle.tunnels.send(TunnelCmd::Remove(port));
+                                if let Some(v) = s.tunnel.as_mut() {
+                                    v.rows.retain(|r| r.bound != port);
+                                }
+                            }
+                            cx.notify();
+                        },
+                    )))),
+            );
+        }
+        if v.rows.is_empty() {
+            list = list.child(
+                div()
+                    .pt(px(48.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(icon("cable", 28., t.hint))
+                    .child(div().text_size(px(12.)).text_color(c(t.hint)).child("No ports forwarded yet")),
+            );
+        }
+        let hint = match (&v.error, v.rows.first()) {
+            (Some(e), _) => div().text_color(c(ERR)).child(e.clone()),
+            (None, Some(r)) => div().child(format!(
+                "Programs on this computer can reach {}:{} on the other computer through localhost:{}.",
+                r.fwd.host, r.fwd.port, r.bound
+            )),
+            (None, None) => div().child("Pick a port on the other computer, then open localhost and the local port here."),
+        };
+        let conns = match v.conns {
+            0 => "No open connections".to_string(),
+            1 => "1 open connection".to_string(),
+            n => format!("{n} open connections"),
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(c(t.bg))
+            .child(header)
+            .child(add_row)
+            .child(list)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .px_3()
+                    .h(px(34.))
+                    .border_t_1()
+                    .border_color(c(t.border))
+                    .bg(c(t.pane))
+                    .text_size(px(12.))
+                    .text_color(c(t.muted))
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(hint))
+                    .child(div().flex_none().child(conns)),
+            )
+    }
+}

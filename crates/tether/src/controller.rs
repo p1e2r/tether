@@ -3,7 +3,16 @@
 use crate::core::CoreRef;
 use anyhow::{anyhow, bail, Result};
 use crate::files::{self, Progress, Received};
-use std::{collections::HashMap, path::PathBuf, sync::{atomic::Ordering, Arc}, time::Duration};
+use crate::tunnel::{self, Ev as TunnelEv, Forward, Tunnels};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tether_proto::{
     crypto,
     msg::{DisplayInfo, HostInfo, Msg, Permissions, SessionKind},
@@ -40,6 +49,10 @@ pub enum Event {
     NeedPassword { waiting: bool, error: Option<String> },
     /// The person at the other computer changed what this session may do.
     Perms(Permissions),
+    /// A port forward started listening (`bound` is the local port) or failed.
+    Forward { fwd: Forward, bound: Option<u16>, error: Option<String> },
+    /// Connections open through tunnels right now.
+    Tunnels(usize),
     Closed(String),
 }
 
@@ -52,11 +65,19 @@ pub enum FileCmd {
     Cancel(u32),
 }
 
+/// Port forwarding commands from the UI.
+pub enum TunnelCmd {
+    Add(Forward),
+    /// Stop listening on this local port (connections already open stay).
+    Remove(u16),
+}
+
 pub struct Handle {
     pub to_host: mpsc::UnboundedSender<Msg>,
     /// Passwords typed after `Event::NeedPassword`.
     pub password: mpsc::UnboundedSender<String>,
     pub files: mpsc::UnboundedSender<FileCmd>,
+    pub tunnels: mpsc::UnboundedSender<TunnelCmd>,
     pub events: std::sync::mpsc::Receiver<Event>,
 }
 
@@ -72,6 +93,7 @@ pub fn start(
 ) -> Handle {
     let (to_host, cmd_rx) = mpsc::unbounded_channel();
     let (files, file_rx) = mpsc::unbounded_channel();
+    let (tunnels, tun_rx) = mpsc::unbounded_channel();
     let (password_tx, pw_rx) = mpsc::unbounded_channel();
     let (ev_tx, events) = std::sync::mpsc::channel();
     let rt = core.rt.clone();
@@ -80,13 +102,13 @@ pub fn start(
             let _ = ev_tx.send(e);
             repaint();
         };
-        let reason = match run(&core, &target, &password, kind, sync_clipboard, cmd_rx, file_rx, pw_rx, &emit).await {
+        let reason = match run(&core, &target, &password, kind, sync_clipboard, cmd_rx, file_rx, tun_rx, pw_rx, &emit).await {
             Ok(r) => r,
             Err(e) => format!("{e:#}"),
         };
         emit(Event::Closed(reason));
     });
-    Handle { to_host, password: password_tx, files, events }
+    Handle { to_host, password: password_tx, files, tunnels, events }
 }
 
 async fn run(
@@ -97,6 +119,7 @@ async fn run(
     sync_clipboard: bool,
     mut cmd_rx: mpsc::UnboundedReceiver<Msg>,
     mut file_rx: mpsc::UnboundedReceiver<FileCmd>,
+    mut tun_rx: mpsc::UnboundedReceiver<TunnelCmd>,
     mut pw_rx: mpsc::UnboundedReceiver<String>,
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<String> {
@@ -199,6 +222,9 @@ async fn run(
     let mut active: HashMap<u32, Arc<Progress>> = HashMap::new();
     let mut uploads: HashMap<u32, Arc<Progress>> = HashMap::new();
     let (up_tx, mut up_rx) = mpsc::channel::<Msg>(16);
+    let (mut tunnels, mut tunnel_rx) = Tunnels::new();
+    let next_tunnel = Arc::new(AtomicU32::new(1));
+    let mut listeners = Listeners::default();
     let mut tick = tokio::time::interval(Duration::from_millis(300));
     let report = |xfer: u32, p: &Progress, done: bool, error: Option<String>| Event::Transfer {
         xfer,
@@ -215,6 +241,42 @@ async fn run(
                 }
             }
             Some(m) = up_rx.recv() => tx.send(&m).await?,
+            Some(c) = tun_rx.recv() => match c {
+                TunnelCmd::Add(fwd) => {
+                    let r = if !perms.tunnel {
+                        Err("the other computer doesn't allow tunnels".to_string())
+                    } else if listeners.0.contains_key(&fwd.local_port) && fwd.local_port != 0 {
+                        Err(format!("port {} is already forwarded", fwd.local_port))
+                    } else {
+                        tunnel::listen(fwd.clone(), next_tunnel.clone(), tunnels.ev_tx.clone()).await.map_err(|e| e.to_string())
+                    };
+                    match r {
+                        Ok((addr, h)) => {
+                            info!("forwarding 127.0.0.1:{} to {}:{} on {target}", addr.port(), fwd.host, fwd.port);
+                            listeners.0.insert(addr.port(), h);
+                            emit(Event::Forward { fwd, bound: Some(addr.port()), error: None });
+                        }
+                        Err(error) => emit(Event::Forward { fwd, bound: None, error: Some(error) }),
+                    }
+                }
+                TunnelCmd::Remove(port) => {
+                    if let Some(h) = listeners.0.remove(&port) {
+                        h.abort();
+                    }
+                }
+            },
+            Some(ev) = tunnel_rx.recv() => {
+                match ev {
+                    TunnelEv::Incoming { id, stream, host, port } => {
+                        tunnels.wait(id, stream);
+                        tx.send(&Msg::TunnelOpen { id, host, port }).await?;
+                    }
+                    TunnelEv::Data { id, data } => tx.send(&Msg::TunnelData { id, data }).await?,
+                    TunnelEv::Closed { id } => if tunnels.close(id) { tx.send(&Msg::TunnelClose { id }).await? },
+                    TunnelEv::Connected { .. } | TunnelEv::Failed { .. } => {}
+                }
+                emit(Event::Tunnels(tunnels.count()));
+            }
             Some(c) = file_rx.recv() => match c {
                 FileCmd::Download { xfer, remote, local_dir } => {
                     let p = Arc::new(Progress::default());
@@ -291,6 +353,15 @@ async fn run(
                             }
                         }
                     }
+                    Msg::TunnelOpened { id } => {
+                        tunnels.opened(id);
+                        emit(Event::Tunnels(tunnels.count()));
+                    }
+                    Msg::TunnelData { id, data } => tunnels.data(id, data),
+                    Msg::TunnelClose { id } => {
+                        tunnels.close(id);
+                        emit(Event::Tunnels(tunnels.count()));
+                    }
                     Msg::Bye(r) => return Ok(r),
                     Msg::Ping(n) => tx.send(&Msg::Pong(n)).await?,
                     _ => {}
@@ -308,6 +379,18 @@ async fn run(
                     return Ok("disconnected".into());
                 }
             }
+        }
+    }
+}
+
+/// Port forward listeners; they stop when the session ends.
+#[derive(Default)]
+struct Listeners(HashMap<u16, tokio::task::AbortHandle>);
+
+impl Drop for Listeners {
+    fn drop(&mut self) {
+        for h in self.0.values() {
+            h.abort();
         }
     }
 }

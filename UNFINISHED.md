@@ -31,7 +31,9 @@ full feature list and rounds.
       disconnect
 - [x] Address book with tags, kept on this computer (`tether book` on the
       command line too). Sharing it through the server comes with accounts.
-- [ ] TCP tunnels (port forwarding)
+- [x] TCP tunnels (port forwarding): "TCP tunneling" in the connect menu or a
+      peer's menu opens a Port Forward window; `tether connect <id> --forward
+      8080:localhost:80` on the command line
 
 ## Later rounds (not started)
 
@@ -67,6 +69,12 @@ full feature list and rounds.
   first connection.
 - The address book lives on one computer for now. Syncing it between your
   computers and sharing it with a team needs accounts (round 3).
+- Port forwarding: the list of forwards isn't saved, so you add them again
+  each session. TCP only, no UDP.
+- Anyone the host lets open a tunnel can reach any address and port the host
+  can reach, as in RustDesk. There's no list of allowed targets yet; the
+  host's "TCP tunnel" switch in the connection window turns it off for that
+  session.
 - Text boxes have no cursor you can move: you type and delete at the end,
   and Ctrl/Cmd+A selects everything.
 - `tether direct-access on|off` changes the saved setting, but a `tether host`
