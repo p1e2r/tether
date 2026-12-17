@@ -4,6 +4,7 @@ description = "Tether desktop app: share this screen or control another computer
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
 
 [dependencies]
 tether-proto.workspace = true
@@ -29,3 +30,6 @@ socket2 = "0.6"
 if-addrs = "0.16.0"
 gpui-kit = "1.0.0"
 gpui-kit-material = "0.7"
+
+[build-dependencies]
+winresource = "0.1"

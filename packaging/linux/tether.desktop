@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Tether
+GenericName=Remote Desktop
+Comment=Share this screen or control another computer
+Exec=tether
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=remote;desktop;vnc;support;

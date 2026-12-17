@@ -86,12 +86,12 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
 - [x] **Round 2, everyday tools**: file transfer, clipboard, chat, multi-monitor
       (built, needs a test on real hardware), quality presets (built, needs tuning), direct LAN, accept prompt, address book, LAN discovery,
       Wake-on-LAN, TCP tunnels.
-- [ ] **Release round, signed builds**: tagged releases built by GitHub
+- [x] **Release round, signed builds**: tagged releases built by GitHub
       Actions for Windows, macOS and Linux; a Windows installer with an
       uninstaller; product name and version set in the Windows files; a
       published Docker image for the server; a "Code signing policy" section
       with team roles and a privacy line, as SignPath Foundation asks. Signing
-      itself starts once SignPath accepts the project.
+      itself starts once SignPath accepts the project (still to do).
 - [ ] **Round 3, accounts**: web console, users, 2FA, managed devices, audit log,
       change ID, API tokens.
 - [ ] **Round 4, control**: user and device groups, access control, cross-group

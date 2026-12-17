@@ -37,10 +37,6 @@ full feature list and rounds.
 
 ## Later rounds (not started)
 
-- Release round, after round 2: tagged releases built by GitHub Actions for
-  Windows, macOS and Linux, a Windows installer with uninstall, a published
-  Docker image, and what SignPath Foundation asks for (code signing policy,
-  team roles, privacy line).
 - Round 3, accounts: web console, users, 2FA, managed devices, audit log,
   change ID, API tokens.
 - Round 4, control: user and device groups, access control, cross-group
@@ -52,7 +48,6 @@ full feature list and rounds.
 
 ## Known gaps
 
-- No release builds yet; you build from source (see README).
 - The Docker image isn't published to a registry yet; `docker compose up
   --build` builds it locally.
 - The host can't run as a system service yet (no login-screen access).
@@ -113,3 +108,30 @@ What's still not Material, or rough:
 - gpui-kit-material is pre-release (0.7); a newer version may change names.
 - In the file manager, Send / Receive moved up to the pane's title row so the
   path box has room next to the kit's 32px icon buttons.
+
+## Release round
+
+Built: CI on every pull request (build and test on Linux, macOS and Windows,
+plus the server image), a Release workflow for `v*` tags (Linux tar.gz, macOS
+Tether.app zips for Apple silicon and Intel, Windows installer and zip, server
+binary, SHA256SUMS, GitHub Release, `ghcr.io/p1e2r/tetherd`), the Windows
+version resource (product name Tether and the version), and the README's code
+signing policy.
+
+Still open:
+
+- No release has been tagged yet, so the Release and Docker publish steps have
+  only been checked as far as a pull request can (builds, no publishing).
+- Code signing waits for SignPath Foundation to accept the project; the
+  workflow then needs a signing step and the SignPath secrets.
+- macOS builds are not signed or notarized (needs an Apple Developer account),
+  so the first launch needs right-click › Open.
+- No app icon yet ("logo later"): the installer, .exe and Tether.app use the
+  default icons.
+- The server image is built for x86_64 only, not arm64.
+- The first image pushed to ghcr.io may start out private; if so, set the
+  `tetherd` package to public under the GitHub profile's Packages tab.
+- Linux ships as a tar.gz only (no .deb, AppImage or Flatpak).
+- The installer is made with Inno Setup, a free build tool (not Rust, and not
+  shipped inside the app). It doesn't install a background service yet; that
+  is round 6.
