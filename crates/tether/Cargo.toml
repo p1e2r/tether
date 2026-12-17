@@ -27,3 +27,5 @@ whoami = "1"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 socket2 = "0.6"
 if-addrs = "0.16.0"
+gpui-kit = "1.0.0"
+gpui-kit-material = "0.7"
