@@ -30,7 +30,7 @@
 //! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--note text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                [--forward local_port:host:port]... [--record] [--privacy] [--wait seconds]
-//!                [--action lock|restart|ctrl-alt-del] [--resolution WxH] [--terminal command]
+//!                [--action lock|restart|ctrl-alt-del] [--resolution WxH] [--terminal command] [--camera]
 //!                                connect without a window (scripting, tunnels and tests)
 //! tether recordings [export <file.tether-rec> [out.avi] [--fps n]]
 //!                                list session recordings, or turn one into a video
@@ -60,6 +60,7 @@ mod resolution;
 mod service;
 mod sso;
 mod term;
+mod camera;
 mod tunnel;
 mod ui;
 
@@ -589,6 +590,8 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
         SessionKind::Terminal
     } else if !forwards.is_empty() {
         SessionKind::Tunnel
+    } else if args.iter().any(|a| a == "--camera") {
+        SessionKind::Camera
     } else if args.iter().any(|a| a == "--view-only") {
         SessionKind::View
     } else {

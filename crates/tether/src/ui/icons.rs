@@ -65,6 +65,7 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("star", "star"),
     ("terminal", "terminal"),
     ("trash", "delete"),
+    ("videocam", "videocam"),
     ("tv-minimal", "tv"),
     ("user", "person"),
     ("user-round", "account_circle"),

@@ -294,7 +294,7 @@ async fn run(
     let next_tunnel = Arc::new(AtomicU32::new(1));
     let mut listeners = Listeners::default();
     let mut tick = tokio::time::interval(Duration::from_millis(300));
-    let screen = matches!(kind, SessionKind::Control | SessionKind::View);
+    let screen = matches!(kind, SessionKind::Control | SessionKind::View | SessionKind::Camera);
     // Delay checks for the quality monitor.
     let mut ping = tokio::time::interval(Duration::from_secs(2));
     let started = std::time::Instant::now();

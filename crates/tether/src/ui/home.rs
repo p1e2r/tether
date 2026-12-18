@@ -1102,6 +1102,7 @@ impl MainWindow {
                                         MenuItem::new("View only", |this: &mut Self, _, cx| this.connect(SessionKind::View, cx)),
                                         MenuItem::new("TCP tunneling", |this: &mut Self, _, cx| this.connect(SessionKind::Tunnel, cx)),
                                         MenuItem::new("Terminal", |this: &mut Self, _, cx| this.connect(SessionKind::Terminal, cx)),
+                                        MenuItem::new("View camera", |this: &mut Self, _, cx| this.connect(SessionKind::Camera, cx)),
                                     ],
                                 });
                                 cx.notify();
@@ -1230,6 +1231,10 @@ impl MainWindow {
                 MenuItem::new("Terminal", {
                     let id = id.clone();
                     move |_, _, cx| super::open_session(cx, id.clone(), String::new(), SessionKind::Terminal)
+                }),
+                MenuItem::new("View camera", {
+                    let id = id.clone();
+                    move |_, _, cx| super::open_session(cx, id.clone(), String::new(), SessionKind::Camera)
                 }),
                 MenuItem::new("Rename", move |this: &mut Self, window, cx| {
                     let alias = this.alias_of(&d);

@@ -107,6 +107,9 @@ impl CmWindow {
         let what = match (it.ask, it.kind) {
             (true, SessionKind::FileTransfer) => "wants to transfer files with this computer".to_string(),
             (true, SessionKind::View) => "wants to view this screen".to_string(),
+            (true, SessionKind::Camera) => "wants to view this computer's camera".to_string(),
+            (true, SessionKind::Terminal) => "wants to open a terminal on this computer".to_string(),
+            (true, SessionKind::Tunnel) => "wants to open a TCP tunnel through this computer".to_string(),
             (true, _) => "wants to control this computer".to_string(),
             (false, _) => {
                 let s = it.secs;

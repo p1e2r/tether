@@ -1092,6 +1092,7 @@ impl RemoteWindow {
                 SessionKind::FileTransfer => "folder",
                 SessionKind::Tunnel => "cable",
                 SessionKind::Terminal => "terminal",
+                SessionKind::Camera => "videocam",
                 _ => "monitor",
             };
             let dot = if s.connected { t.ok } else if s.closed.is_some() { t.err } else { t.warn };

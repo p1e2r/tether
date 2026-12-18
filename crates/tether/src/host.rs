@@ -278,7 +278,12 @@ async fn serve(
         return Ok(false);
     }
 
-    let displays = capture::displays();
+    let displays = if kind == SessionKind::Camera { tokio::task::spawn_blocking(crate::camera::list).await? } else { capture::displays() };
+    if kind == SessionKind::Camera && displays.is_empty() {
+        info!("refused {who}: no camera");
+        e.tx.send(&refuse("this computer has no camera")).await?;
+        return Ok(false);
+    }
     let cfg_id = core.state.lock().unwrap().id.clone().unwrap_or_default();
     e.tx.send(&Msg::AuthResult {
         ok: true,
@@ -334,7 +339,14 @@ async fn serve(
     ctl.fps.fetch_min(max_fps as u32, Ordering::Relaxed);
     let mut told_input = false;
     let (frame_tx, mut frame_rx) = mpsc::channel::<Msg>(2);
-    let capture_thread = perms.view.then(|| capture::spawn(ctl.clone(), frame_tx));
+    let capture_thread = if perms.view {
+        Some(capture::spawn(ctl.clone(), frame_tx))
+    } else if perms.camera {
+        ctl.display.store(0, Ordering::Relaxed);
+        Some(crate::camera::spawn(ctl.clone(), frame_tx))
+    } else {
+        None
+    };
     let injector = perms.input.then(|| Injector::spawn(ctl.clone()));
     let mut clip = perms.clipboard.then(crate::clipboard::subscribe);
     // File manager replies and outgoing file data, produced on blocking threads.
@@ -559,7 +571,7 @@ async fn serve(
                         }
                         tx.send(&f).await?
                     }
-                    None => if perms.view { bail!("capture stopped") },
+                    None => if perms.view || perms.camera { bail!("capture stopped") },
                 },
                 m = rx.recv() => {
                     let Some(m) = m? else { break };

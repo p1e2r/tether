@@ -126,8 +126,7 @@ pub fn spawn(ctl: Arc<Control>, out: mpsc::Sender<Msg>) -> std::thread::JoinHand
 }
 
 fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
-    let mut prev: Option<(u32, image::RgbaImage)> = None;
-    let mut seq = 0u32;
+    let mut coder = Coder::default();
     let mut monitors = xcap::Monitor::all().unwrap_or_default();
     let mut last_list = Instant::now();
     let mut ack_wait_since: Option<Instant> = None;
@@ -136,29 +135,9 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
     // Where the mouse pointer is, for "show remote cursor" over there.
     let pointer = enigo::Enigo::new(&enigo::Settings::default()).map_err(|e| warn!("pointer position: {e}")).ok();
     let mut last_cursor: Option<(u32, i32, i32, bool)> = None;
-    // H.264 encoder for the current size, quality and frame rate.
-    let mut h264: Option<(u32, u32, u8, u32, crate::video::Encoder)> = None;
-    let mut h264_again = false;
-    let mut h264_failed = false;
     while !ctl.stop.load(Ordering::Acquire) {
         let started = Instant::now();
-        // The host already capped fps at its limit (240, or a strategy's).
-        let fps = ctl.fps.load(Ordering::Relaxed).max(1);
-        let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
-        // More frames may be on their way at high rates, so a link with some
-        // delay isn't held to a handful a second.
-        let max_in_flight = ((fps / 30) as i32).max(MAX_IN_FLIGHT);
-
-        // Flow control: don't flood a slow link.
-        if ctl.in_flight.load(Ordering::Acquire) >= max_in_flight {
-            let since = *ack_wait_since.get_or_insert_with(Instant::now);
-            if since.elapsed() < Duration::from_secs(3) {
-                std::thread::sleep(Duration::from_millis(4));
-                continue;
-            }
-            ctl.in_flight.store(0, Ordering::Release);
-        }
-        ack_wait_since = None;
+        let Some((fps, interval)) = pace(&ctl, &mut ack_wait_since) else { continue };
 
         if last_list.elapsed() > Duration::from_secs(5) || monitors.is_empty() || ctl.relist.swap(false, Ordering::AcqRel) {
             monitors = xcap::Monitor::all().unwrap_or_default();
@@ -204,62 +183,8 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
             mon_w: mon.width().unwrap_or(w),
             mon_h: mon.height().unwrap_or(h),
         };
-        let quality = ctl.quality.load(Ordering::Relaxed).clamp(10, 95) as u8;
-        let full = ctl.force_full.swap(false, Ordering::AcqRel)
-            || !matches!(&prev, Some((pi, p)) if *pi == idx as u32 && p.dimensions() == (w, h));
-        let rects = if full { vec![(0, 0, w, h)] } else { changed_rects(&prev.as_ref().unwrap().1, &img) };
-        let codec = if h264_failed { VideoCodec::Jpeg } else { ctl.codec() };
-        if codec == VideoCodec::H264 && (!rects.is_empty() || h264_again) {
-            let fps = fps as u32;
-            let fresh = !matches!(&h264, Some((ew, eh, q, f, _)) if (*ew, *eh, *q, *f) == (w, h, quality, fps));
-            if fresh {
-                h264 = match crate::video::Encoder::new(w as usize, h as usize, quality, fps) {
-                    Ok(e) => Some((w, h, quality, fps, e)),
-                    Err(e) => {
-                        warn!("H.264: {e:#}, sending JPEG tiles");
-                        h264_failed = true;
-                        ctl.force_full.store(true, Ordering::Release);
-                        None
-                    }
-                };
-            }
-            if let Some((_, _, _, _, enc)) = h264.as_mut() {
-                let yuv = crate::video::Yuv::from_rgba(img.as_raw(), w as usize, h as usize);
-                match enc.encode(&yuv, full || fresh) {
-                    Ok(Some((data, key))) => {
-                        h264_again = false;
-                        seq = seq.wrapping_add(1);
-                        ctl.in_flight.fetch_add(1, Ordering::AcqRel);
-                        let msg = Msg::Video { seq, display: idx as u8, width: w, height: h, codec, key, data };
-                        if out.blocking_send(msg).is_err() {
-                            break;
-                        }
-                    }
-                    // Nothing came out: code the picture again next time,
-                    // even if the screen doesn't change.
-                    Ok(None) => h264_again = true,
-                    Err(e) => {
-                        warn!("{e:#}, sending JPEG tiles");
-                        h264 = None;
-                        h264_failed = true;
-                        ctl.force_full.store(true, Ordering::Release);
-                    }
-                }
-            }
-        } else if codec == VideoCodec::Jpeg && !rects.is_empty() {
-            h264 = None;
-            let tiles: Vec<Tile> = rects
-                .into_iter()
-                .filter_map(|(x, y, rw, rh)| {
-                    encode_rect(&img, x, y, rw, rh, quality).map(|jpeg| Tile { x: x as u16, y: y as u16, w: rw as u16, h: rh as u16, jpeg })
-                })
-                .collect();
-            seq = seq.wrapping_add(1);
-            ctl.in_flight.fetch_add(1, Ordering::AcqRel);
-            let msg = Msg::Frame { seq, display: idx as u8, width: w, height: h, full, tiles };
-            if out.blocking_send(msg).is_err() {
-                break;
-            }
+        if !coder.push(&ctl, &out, idx as u32, img, fps) {
+            break;
         }
         if let Some(p) = pointer.as_ref() {
             use enigo::Mouse;
@@ -274,12 +199,109 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
                 }
             }
         }
-        prev = Some((idx as u32, img));
         // A frame clock: the next frame is due one interval after this one
         // started, so the time spent capturing doesn't slow the rate.
         if let Some(rest) = interval.checked_sub(started.elapsed()) {
             std::thread::sleep(rest);
         }
+    }
+}
+
+/// Wait for the link and the frame rate: the rate and the frame interval,
+/// or `None` to try again (too many frames unacknowledged).
+pub(crate) fn pace(ctl: &Control, ack_wait_since: &mut Option<Instant>) -> Option<(u32, Duration)> {
+    // The host already capped fps at its limit (240, or a strategy's).
+    let fps = ctl.fps.load(Ordering::Relaxed).max(1);
+    let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
+    // More frames may be on their way at high rates, so a link with some
+    // delay isn't held to a handful a second.
+    let max_in_flight = ((fps / 30) as i32).max(MAX_IN_FLIGHT);
+    // Flow control: don't flood a slow link.
+    if ctl.in_flight.load(Ordering::Acquire) >= max_in_flight {
+        let since = *ack_wait_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(4));
+            return None;
+        }
+        ctl.in_flight.store(0, Ordering::Release);
+    }
+    *ack_wait_since = None;
+    Some((fps, interval))
+}
+
+/// Turns pictures into frames: changed JPEG tiles or H.264, as asked.
+#[derive(Default)]
+pub(crate) struct Coder {
+    prev: Option<(u32, image::RgbaImage)>,
+    seq: u32,
+    /// H.264 encoder for the current size, quality and frame rate.
+    h264: Option<(u32, u32, u8, u32, crate::video::Encoder)>,
+    h264_again: bool,
+    h264_failed: bool,
+}
+
+impl Coder {
+    /// Send what changed in `img` (picture `idx`). `false`: the session ended.
+    pub(crate) fn push(&mut self, ctl: &Control, out: &mpsc::Sender<Msg>, idx: u32, img: image::RgbaImage, fps: u32) -> bool {
+        let (w, h) = img.dimensions();
+        let quality = ctl.quality.load(Ordering::Relaxed).clamp(10, 95) as u8;
+        let full = ctl.force_full.swap(false, Ordering::AcqRel)
+            || !matches!(&self.prev, Some((pi, p)) if *pi == idx && p.dimensions() == (w, h));
+        let rects = if full { vec![(0, 0, w, h)] } else { changed_rects(&self.prev.as_ref().unwrap().1, &img) };
+        let codec = if self.h264_failed { VideoCodec::Jpeg } else { ctl.codec() };
+        if codec == VideoCodec::H264 && (!rects.is_empty() || self.h264_again) {
+            let fresh = !matches!(&self.h264, Some((ew, eh, q, f, _)) if (*ew, *eh, *q, *f) == (w, h, quality, fps));
+            if fresh {
+                self.h264 = match crate::video::Encoder::new(w as usize, h as usize, quality, fps) {
+                    Ok(e) => Some((w, h, quality, fps, e)),
+                    Err(e) => {
+                        warn!("H.264: {e:#}, sending JPEG tiles");
+                        self.h264_failed = true;
+                        ctl.force_full.store(true, Ordering::Release);
+                        None
+                    }
+                };
+            }
+            if let Some((_, _, _, _, enc)) = self.h264.as_mut() {
+                let yuv = crate::video::Yuv::from_rgba(img.as_raw(), w as usize, h as usize);
+                match enc.encode(&yuv, full || fresh) {
+                    Ok(Some((data, key))) => {
+                        self.h264_again = false;
+                        self.seq = self.seq.wrapping_add(1);
+                        ctl.in_flight.fetch_add(1, Ordering::AcqRel);
+                        let msg = Msg::Video { seq: self.seq, display: idx as u8, width: w, height: h, codec, key, data };
+                        if out.blocking_send(msg).is_err() {
+                            return false;
+                        }
+                    }
+                    // Nothing came out: code the picture again next time,
+                    // even if the screen doesn't change.
+                    Ok(None) => self.h264_again = true,
+                    Err(e) => {
+                        warn!("{e:#}, sending JPEG tiles");
+                        self.h264 = None;
+                        self.h264_failed = true;
+                        ctl.force_full.store(true, Ordering::Release);
+                    }
+                }
+            }
+        } else if codec == VideoCodec::Jpeg && !rects.is_empty() {
+            self.h264 = None;
+            let tiles: Vec<Tile> = rects
+                .into_iter()
+                .filter_map(|(x, y, rw, rh)| {
+                    encode_rect(&img, x, y, rw, rh, quality).map(|jpeg| Tile { x: x as u16, y: y as u16, w: rw as u16, h: rh as u16, jpeg })
+                })
+                .collect();
+            self.seq = self.seq.wrapping_add(1);
+            ctl.in_flight.fetch_add(1, Ordering::AcqRel);
+            let msg = Msg::Frame { seq: self.seq, display: idx as u8, width: w, height: h, full, tiles };
+            if out.blocking_send(msg).is_err() {
+                return false;
+            }
+        }
+        self.prev = Some((idx, img));
+        true
     }
 }
 

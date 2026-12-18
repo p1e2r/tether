@@ -327,6 +327,24 @@ impl AsyncWrite for QuicIo {
     }
 }
 
+impl Drop for QuicIo {
+    /// Dropping the last handle would close the connection at once and
+    /// throw away whatever is still unsent, such as a "no" to a session.
+    /// So the stream is finished and the connection kept for a moment,
+    /// until the other side closes it or three seconds pass.
+    fn drop(&mut self) {
+        let _ = self.send.finish();
+        let (ep, conn) = (self._ep.clone(), self._conn.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+                conn.close(0u32.into(), b"");
+                let _ = tokio::time::timeout(Duration::from_secs(1), ep.wait_idle()).await;
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -22,6 +22,7 @@ gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["x11", "wayland"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 xcap = "0.10"
+nokhwa = { version = "0.10", default-features = false, features = ["input-native", "decoding"] }
 enigo = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 jpeg-encoder = "0.7"
