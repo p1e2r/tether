@@ -222,6 +222,9 @@ struct DeviceUpdate {
     owner: Option<String>,
     disabled: Option<bool>,
     new_id: Option<String>,
+    /// Shown username and hostname; `""` goes back to what the device reports.
+    username: Option<String>,
+    hostname: Option<String>,
     /// Device group id (admins only).
     group: Option<i64>,
     /// The device's own strategy id; `null` takes it off (admins only).
@@ -241,6 +244,9 @@ async fn update_device(State(st): State<Shared>, u: ApiUser, Path(id): Path<Stri
         let d = actions::device(&st, &a, &id)?;
         if b.alias.is_some() || b.note.is_some() {
             actions::device_info(&st, &a, &id, b.alias.as_deref().unwrap_or(&d.alias), b.note.as_deref().unwrap_or(&d.note))?;
+        }
+        if b.username.is_some() || b.hostname.is_some() {
+            actions::device_names(&st, &a, &id, b.username.as_deref(), b.hostname.as_deref())?;
         }
         if let Some(o) = &b.owner {
             actions::device_owner(&st, &a, &id, Some(o.as_str()).filter(|o| !o.is_empty()))?;

@@ -263,7 +263,8 @@ pub(crate) fn cut(s: &str, n: usize) -> String {
     s[..end].to_string()
 }
 
-pub(crate) const DEVICE_COLS: &str = "d.id, d.hostname, d.os, d.username, d.version, d.last_ip, d.created, d.last_seen, d.alias, d.note, d.owner, u.name, d.disabled, d.group_id, d.strategy";
+/// Hostname and username: the ones set in the console win over the reported ones.
+pub(crate) const DEVICE_COLS: &str = "d.id, COALESCE(NULLIF(d.hostname_set, ''), d.hostname), d.os, COALESCE(NULLIF(d.username_set, ''), d.username), d.version, d.last_ip, d.created, d.last_seen, d.alias, d.note, d.owner, u.name, d.disabled, d.group_id, d.strategy";
 
 pub(crate) fn device_row(r: &Row) -> rusqlite::Result<Device> {
     Ok(Device {
@@ -455,6 +456,8 @@ impl Db {
         add_column(c, "audit", "auth", "TEXT NOT NULL DEFAULT ''")?;
         add_column(c, "audit", "kind", "TEXT NOT NULL DEFAULT ''")?;
         add_column(c, "audit", "note", "TEXT NOT NULL DEFAULT ''")?;
+        add_column(c, "devices", "hostname_set", "TEXT NOT NULL DEFAULT ''")?;
+        add_column(c, "devices", "username_set", "TEXT NOT NULL DEFAULT ''")?;
         // Round 4: groups, roles, access rules, strategies, address books.
         crate::store::migrate(c)?;
         // Round 5: single sign-on, LDAP and email.
@@ -553,6 +556,17 @@ impl Db {
     pub fn set_device_info(&self, id: &str, alias: &str, note: &str) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute("UPDATE devices SET alias=?2, note=?3 WHERE id=?1", params![id, cut(alias, 64), cut(note, 500)])?;
+        Ok(())
+    }
+
+    /// Console-set username and hostname (empty: the reported ones).
+    /// `None` keeps a name as it is; `""` goes back to the reported one.
+    pub fn set_device_names(&self, id: &str, username: Option<&str>, hostname: Option<&str>) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "UPDATE devices SET username_set=COALESCE(?2, username_set), hostname_set=COALESCE(?3, hostname_set) WHERE id=?1",
+            params![id, username.map(|u| cut(u, 64)), hostname.map(|h| cut(h, 64))],
+        )?;
         Ok(())
     }
 

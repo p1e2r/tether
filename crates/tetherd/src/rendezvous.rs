@@ -845,6 +845,13 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::NotFound });
         return Ok(());
     };
+    // As in RustDesk Pro, the devices of a disabled user take no sessions.
+    if let Some(owner) = facts.dev.owner {
+        if st.db.user(owner)?.is_some_and(|u| u.disabled) {
+            deny("that computer's user is disabled on the server");
+            return Ok(());
+        }
+    }
     // A custom client set to one direction.
     if let Some(mine) = me.id.as_deref() {
         if st.db.device_direction(mine)? == crate::custom::Direction::Incoming {

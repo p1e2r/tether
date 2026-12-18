@@ -315,6 +315,28 @@ pub(super) fn device_name(d: &Device) -> String {
     }
 }
 
+/// Search text against a field: `%` matches any run of characters (as
+/// RustDesk's console search); without it, the text may be anywhere.
+fn search_match(pattern: &str, s: &str) -> bool {
+    let s = s.to_lowercase();
+    if !pattern.contains('%') {
+        return s.contains(pattern);
+    }
+    let parts: Vec<&str> = pattern.split('%').collect();
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !s.starts_with(first) || s.len() < first.len() + last.len() || !s.ends_with(last) {
+        return false;
+    }
+    let mut rest = &s[first.len()..s.len() - last.len()];
+    for p in &parts[1..parts.len() - 1] {
+        match rest.find(p) {
+            Some(i) => rest = &rest[i + p.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
 pub async fn devices(State(st): State<Shared>, c: Console, Query(q): Q) -> Response {
     let all = adminroles::visible_devices(&st, &c.user);
     let g = Grants::of(&st, &c.user);
@@ -323,6 +345,8 @@ pub async fn devices(State(st): State<Shared>, c: Console, Query(q): Q) -> Respo
     let accounts = st.hub.online_accounts();
     let search = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
     let status = q.get("status").cloned().unwrap_or_default();
+    let offline_days: i64 = q.get("offline_days").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let now = crate::now() as i64;
     let (online, managed, disabled) = (
         all.iter().filter(|d| accounts.contains_key(&d.id)).count(),
         all.iter().filter(|d| d.owner.is_some()).count(),
@@ -334,8 +358,8 @@ pub async fn devices(State(st): State<Shared>, c: Console, Query(q): Q) -> Respo
             search.is_empty()
                 || [&d.id, &d.hostname, &d.alias, &d.username, &d.last_ip, &d.note]
                     .iter()
-                    .any(|s| s.to_lowercase().contains(&search))
-                || d.owner_name.as_deref().is_some_and(|o| o.to_lowercase().contains(&search))
+                    .any(|s| search_match(&search, s))
+                || d.owner_name.as_deref().is_some_and(|o| search_match(&search, o))
                 || tether_proto::id::normalize(&search).is_some_and(|n| d.id == n)
         })
         .filter(|d| match status.as_str() {
@@ -344,6 +368,7 @@ pub async fn devices(State(st): State<Shared>, c: Console, Query(q): Q) -> Respo
             "disabled" => d.disabled,
             _ => true,
         })
+        .filter(|d| offline_days <= 0 || (!accounts.contains_key(&d.id) && now - d.last_seen >= offline_days * 86400))
         .collect();
     let dgs = st.db.device_groups().unwrap_or_default();
     let default_dg = dgs.iter().find(|g| g.builtin).map(|g| g.id).unwrap_or(0);
@@ -358,7 +383,15 @@ pub async fn devices(State(st): State<Shared>, c: Console, Query(q): Q) -> Respo
         form.filters.compact method="get" action="/devices" {
             div.field.grow {
                 label for="q" { "Search" }
-                input #q type="search" name="q" value=(search) placeholder="ID, name, user, owner or IP";
+                input #q type="search" name="q" value=(search) placeholder="ID, name, user, owner or IP; % matches anything";
+            }
+            div.field {
+                label for="od" { "Offline for" }
+                select #od name="offline_days" {
+                    @for (v, l) in [(0, "Any time"), (1, "1 day or more"), (7, "7 days or more"), (30, "30 days or more"), (90, "90 days or more"), (180, "180 days or more"), (365, "A year or more")] {
+                        option value=(v) selected[offline_days == v] { (l) }
+                    }
+                }
             }
             div.field {
                 label for="s" { "Status" }
@@ -479,6 +512,16 @@ pub async fn device(State(st): State<Shared>, c: Console, Path(id): Path<String>
                     div.row.end { button.btn type="submit" { "Save" } }
                 }
             } }
+            @if edit_info { div.card {
+                h3 { "Username and hostname" }
+                p.muted { "What the console shows instead of what the device reports. Leave a box empty to show the reported one." }
+                form method="post" action={ (base) "/names" } {
+                    (view::csrf(&c.csrf))
+                    div.field { label for="dun" { "Username" } input #dun type="text" name="username" maxlength="64" placeholder=(d.username); }
+                    div.field { label for="dhn" { "Hostname" } input #dhn type="text" name="hostname" maxlength="64" placeholder=(d.hostname); }
+                    div.row.end { button.btn.tonal type="submit" { "Save" } }
+                }
+            } }
             (super::control::device_cards(&st, &c, &d))
             @if mine { div.card {
                 h3 { "Change ID" }
@@ -515,9 +558,11 @@ pub async fn device(State(st): State<Shared>, c: Console, Path(id): Path<String>
                     p.muted { "Disabling disconnects the device and keeps it off this server until it's enabled again." }
                     form method="post" action={ (base) "/disable" } data-confirm="Disable this device? It's disconnected now." { (view::csrf(&c.csrf)) button.btn.outlined type="submit" { (icon("block")) "Disable" } }
                 }
-                @if delete {
+                @if delete && d.disabled {
                     p.muted { "Deleting forgets the device. If it's still running Tether it comes back with a new ID." }
                     form method="post" action={ (base) "/delete" } data-confirm="Delete this device from the server?" { (view::csrf(&c.csrf)) button.btn.danger type="submit" { (icon("delete")) "Delete" } }
+                } @else if delete {
+                    p.muted { "To delete this device, disable it first." }
                 }
             } }
         }
@@ -535,6 +580,7 @@ pub async fn device_action(State(st): State<Shared>, c: Console, Path((id, actio
     let back = format!("/devices/{id}");
     let r = match action.as_str() {
         "info" => actions::device_info(&st, &a, &id, field(&f, "alias"), field(&f, "note")).map(|_| ("Saved".to_string(), back.clone())),
+        "names" => actions::device_names(&st, &a, &id, Some(field(&f, "username")), Some(field(&f, "hostname"))).map(|_| ("Saved".to_string(), back.clone())),
         "owner" => actions::device_owner(&st, &a, &id, Some(field(&f, "owner")).filter(|o| !o.is_empty())).map(|_| ("Owner saved".into(), back.clone())),
         "change-id" => actions::device_change_id(&st, &a, &id, field(&f, "new_id")).map(|n| (format!("The ID is now {}", pretty_id(&n)), format!("/devices/{n}"))),
         "disable" => actions::device_disabled(&st, &a, &id, true).map(|_| ("Device disabled".into(), back.clone())),
@@ -1622,6 +1668,17 @@ pub async fn token_revoke(State(st): State<Shared>, c: Console, Path(id): Path<i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percent_search() {
+        assert!(search_match("lap", "My-Laptop"));
+        assert!(search_match("my%top", "my-laptop"));
+        assert!(search_match("%top", "laptop"));
+        assert!(!search_match("%top", "laptops"));
+        assert!(search_match("l%p%p", "laptop-p"));
+        assert!(!search_match("lap%", "my-laptop"));
+        assert!(search_match("%", "anything"));
+    }
     #[test]
     fn csv_escapes() {
         assert_eq!(csv_field("a\"b"), "\"a\"\"b\"");

@@ -592,8 +592,8 @@ says "admins", an admin role with the matching permission works too.
 | `GET /api/me` | the token's user |
 | `GET /api/devices` | devices, with `online` and the logged-in `account` |
 | `GET /api/devices/{id}` | one device |
-| `POST /api/devices/{id}` | change it; JSON with any of `alias`, `note`, `owner` (username, `""` for none; admins), `disabled` (true/false), `new_id` |
-| `DELETE /api/devices/{id}` | delete it (admins) |
+| `POST /api/devices/{id}` | change it; JSON with any of `alias`, `note`, `owner` (username, `""` for none; admins), `disabled` (true/false), `new_id`, `username` and `hostname` (`""` shows the reported one again) |
+| `DELETE /api/devices/{id}` | delete it (admins; disable it first) |
 | `GET /api/users` | users (admins) |
 | `GET /api/sessions` | sessions running now |
 | `POST /api/sessions/{session}/kill` | disconnect one |
@@ -612,7 +612,9 @@ says "admins", an admin role with the matching permission works too.
 | `GET/POST /api/strategies/default` | `{"strategy": id or null}`, the server's default |
 | `GET/POST /api/books`, `GET/POST/DELETE /api/books/{id}` | address books you can see; `{"name"}` makes or renames one |
 | `GET/POST /api/books/{id}/entries`, `DELETE /api/books/{id}/entries/{peer}` | entries: `id`, `alias`, `tags`, `note` (needs write access) |
-| `GET/POST /api/books/{id}/shares`, `DELETE /api/books/{id}/shares/{share}` | `{"user": name}` or `{"group": id}`, and `"write": true/false` (owner or admin) |
+| `GET/POST /api/books/{id}/shares`, `DELETE /api/books/{id}/shares/{share}` | `{"user": name}`, `{"group": id}` or `{"everyone": true}`, and `"level"`: `read`, `write` or `full` (owner or admin) |
+| `POST /api/books/{id}/password` | `{"password"}` sets the book's password, `""` clears it (full control) |
+| `GET/DELETE /api/books/{id}/bin`, `POST/DELETE /api/books/{id}/bin/{peer}` | the recycle bin: list or empty it, restore or delete one entry; entries stay 30 days |
 | `POST /api/login` | `{"username", "password", "code"}` gives a device-login token (`tthd_`), the kind the app keeps after `tether login`; answers 401 with `"need_code": true` and `"method": "totp"` or `"email"` (with `"to"`, the masked address the code went to) when a code is missing, 503 if the email couldn't be sent. LDAP users log in here too |
 | `GET/POST /api/relays`, `GET/POST/DELETE /api/relays/{id}` | relay nodes (admins); `name`, `url`, `region`, `geo` (`lat, lon`), `enabled`, `total_mbps`, `session_mbps` (bandwidth limits, 0: none); each node also has its resolved `location`. Adding one answers with its `key` (once) and the environment to run it with; each node has its health (`online`, `stopping`, `last_heartbeat`, sessions and bytes) |
 | `POST /api/relays/{id}/key` | a new key for the node; the old one stops working |
