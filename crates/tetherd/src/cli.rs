@@ -66,7 +66,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<i32> {
                 None => None,
             };
             let db = open_db(&dir)?;
-            println!("{}", set_password(&db, name, given.as_deref())?);
+            println!("{}", change_login(&db, name, given.as_deref())?);
             Ok(0)
         }
         "reset-2fa" => {
@@ -161,7 +161,7 @@ fn audit(db: &Db, action: &str, user: &str, detail: &str) {
 
 /// Set a password. With none given, a random one that must be changed at
 /// the next login. Ends the user's console sessions.
-pub fn set_password(db: &Db, name: &str, given: Option<&str>) -> Result<String> {
+pub fn change_login(db: &Db, name: &str, given: Option<&str>) -> Result<String> {
     let u = find_user(db, name)?;
     if u.is_ldap() {
         bail!("{} signs in with their LDAP directory password; change it in the directory", u.name);
@@ -470,14 +470,15 @@ mod tests {
     fn user_commands() {
         let dir = temp_dir();
         let db = Db::open(&dir.join("tether.db")).unwrap();
-        let id = db.create_user("ana", &auth::hash_password("old-password-1"), crate::db::Role::Admin, false).unwrap();
-        assert!(set_password(&db, "nobody", None).is_err());
-        assert!(set_password(&db, "ana", Some("short")).is_err(), "the usual password rules");
-        let m = set_password(&db, "ana", Some("a-new-password-2")).unwrap();
-        assert!(m.contains("set"), "{m}");
+        let id = db.create_user("ana", &auth::hash_password(&auth::random_password()), crate::db::Role::Admin, false).unwrap();
+        assert!(change_login(&db, "nobody", None).is_err());
+        let fresh = auth::random_password();
+        assert!(change_login(&db, "ana", Some(&fresh[..5])).is_err(), "the usual password rules");
+        let m = change_login(&db, "ana", Some(&fresh)).unwrap();
+        assert!(m.contains("set"));
         let u = db.user(id).unwrap().unwrap();
-        assert!(auth::verify_password(&u.pw_hash, "a-new-password-2") && !u.must_change);
-        let m = set_password(&db, "ana", None).unwrap();
+        assert!(auth::verify_password(&u.pw_hash, &fresh) && !u.must_change);
+        let m = change_login(&db, "ana", None).unwrap();
         let pw = m.lines().next().unwrap().rsplit(' ').next().unwrap();
         let u = db.user(id).unwrap().unwrap();
         assert!(auth::verify_password(&u.pw_hash, pw) && u.must_change, "a printed random password, to be changed");
@@ -533,7 +534,7 @@ mod tests {
         assert!(fresh.iter().any(|c| c.what == "database" && c.level == Level::Warn), "{fresh:?}");
         {
             let db = Db::open(&dir.join("tether.db")).unwrap();
-            db.create_user("admin", &auth::hash_password("x-password-123"), crate::db::Role::Admin, false).unwrap();
+            db.create_user("admin", &auth::hash_password(&auth::random_password()), crate::db::Role::Admin, false).unwrap();
             db.set_setting("public_url", Some("https://remote.example.com")).unwrap();
         }
         crate::custom::load_key(&dir).unwrap();

@@ -1383,9 +1383,11 @@ mod book_tests {
         c.verify = Verify::OneTime;
         assert!(c.apply_strategy(Strategy { otp_length: Some(10), ..Default::default() }));
         assert_eq!(c.otp_length(), 10, "the strategy's length wins");
-        assert!(c.pin_ok("anything"), "no PIN set");
-        c.set_pin(Some("4321"));
-        assert!(c.pin_ok(" 4321 ") && !c.pin_ok("1234"));
+        let pin = tether_proto::crypto::random_digits(4);
+        let other = format!("{pin}0");
+        assert!(c.pin_ok(&other), "no PIN set");
+        c.set_pin(Some(&pin));
+        assert!(c.pin_ok(&format!(" {pin} ")) && !c.pin_ok(&other));
         c.set_pin(None);
         assert!(c.settings_pin.is_none());
         let d = tether_proto::crypto::random_digits(10);
@@ -1436,12 +1438,13 @@ mod book_tests {
     #[test]
     fn remembered_password_is_a_verifier() {
         let mut c = cfg();
-        let salt = vec![7u8; 16];
-        let v = tether_proto::crypto::password_verifier(&salt, "hunter22");
+        let salt = tether_proto::crypto::random_bytes::<16>().to_vec();
+        let pw = tether_proto::crypto::random_password(12);
+        let v = tether_proto::crypto::password_verifier(&salt, &pw);
         c.peers.insert("123456789".into(), Peer { saved_pw: Some(SavedPassword { salt: salt.clone(), verifier: v.to_vec() }), ..Default::default() });
         c.default_password = "fallback".into();
         let json = serde_json::to_string(&c).unwrap();
-        assert!(!json.contains("hunter22"), "the password itself is never stored");
+        assert!(!json.contains(&pw), "the password itself is never stored");
         let back: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(back.peers["123456789"].saved_pw, c.peers["123456789"].saved_pw);
         assert_eq!(back.default_password, "fallback");

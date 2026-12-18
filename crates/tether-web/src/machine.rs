@@ -1097,12 +1097,13 @@ mod tests {
         }
         assert_eq!(got, vec![Action::NeedCode { error: None }]);
         // What's typed now goes as the code, not as a password.
-        let frames = relay_frames(&s.password(" 123456 "));
+        let code = crypto::random_digits(6);
+        let frames = relay_frames(&s.password(&format!(" {code} ")));
         assert_eq!(frames.len(), 1);
         assert_eq!(
             host.feed(&frames[0]).1,
             Some(Msg::TwoFactorCode {
-                code: "123456".into(),
+                code,
                 trust: false
             })
         );

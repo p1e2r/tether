@@ -431,8 +431,8 @@ mod tests {
 
         let st = crate::test_state();
         assert_eq!(twofa_expiry_days(&st), 180, "180 days unless set");
-        let ana = st.db.create_user("ana", &auth::hash_password("pw-ana-123"), Role::User, false).unwrap();
-        let bob = st.db.create_user("bob", &auth::hash_password("pw-bob-123"), Role::User, false).unwrap();
+        let ana = st.db.create_user("ana", &auth::hash_password(&auth::random_password()), Role::User, false).unwrap();
+        let bob = st.db.create_user("bob", &auth::hash_password(&auth::random_password()), Role::User, false).unwrap();
         st.db.set_totp(ana, Some("JBSWY3DPEHPK3PXP"), 0, &[]).unwrap();
         for (u, raw) in [(ana, "ana-old"), (ana, "ana-new"), (bob, "bob-old")] {
             st.db.create_token(u, TokenKind::Device, raw, &auth::hash_token(raw), "", None, Some(raw)).unwrap();
