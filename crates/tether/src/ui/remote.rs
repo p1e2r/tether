@@ -438,7 +438,7 @@ impl Session {
             }
             Event::ActionDone { action, error } => match (action, error) {
                 (_, Some(e)) => {
-                    if action == RemoteAction::Restart {
+                    if matches!(action, RemoteAction::Restart | RemoteAction::Elevate) {
                         self.restart_asked = None;
                     }
                     if action == RemoteAction::SwitchSides {
@@ -451,6 +451,11 @@ impl Session {
                     return Some(tr("The other computer is restarting").into());
                 }
                 (RemoteAction::LockScreen, None) => return Some(tr("Locked the other computer").into()),
+                (RemoteAction::Elevate, None) => {
+                    // Like a restart: the session ends, then comes back.
+                    self.restart_asked = Some(Instant::now());
+                    return Some(tr("The other computer is starting Tether again with administrator rights").into());
+                }
                 (RemoteAction::SwitchSides, _) => {}
                 _ => {}
             },
@@ -1569,6 +1574,9 @@ impl RemoteWindow {
                             t.send(Msg::Text(text));
                         }
                     }));
+                    if s.info.as_ref().is_some_and(|i| i.os == "windows") {
+                        items.push(act(tr("Request elevation"), RemoteAction::Elevate));
+                    }
                     if s.perms.block_input {
                         items.push(if s.blocked { act(tr("Unblock user input"), RemoteAction::BlockInputOff) } else { act(tr("Block user input"), RemoteAction::BlockInputOn) });
                     }

@@ -1101,6 +1101,17 @@ impl MainWindow {
                                     .into_iter()
                                     .filter(|m| !(this.core.cfg().flag("disable-change-id") && m.label.as_ref() == tr("Change ID")))
                                     .chain((!this.core.cfg().settings_hidden()).then(|| MenuItem::new(tr("Settings"), |this: &mut Self, _, cx| this.open_settings(Section::General, cx))))
+                                    // Windows, not installed as a service: the portable
+                                    // app can start again with administrator rights.
+                                    .chain(cfg!(windows).then(|| {
+                                        MenuItem::new(tr("Run with administrator rights"), |this: &mut Self, _, cx| {
+                                            if let Err(e) = crate::actions::run(tether_proto::msg::RemoteAction::Elevate) {
+                                                let e = format!("{e:#}");
+                                                let mut ch = e.chars();
+                                                this.toast(ch.next().map(|f| f.to_uppercase().chain(ch).collect::<String>()).unwrap_or_default(), cx);
+                                            }
+                                        })
+                                    }))
                                     .collect(),
                                 });
                                 cx.notify();

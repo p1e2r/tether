@@ -530,4 +530,7 @@ pub const T: &[(&str, &str)] = &[
     ("Your mouse and keyboard are blocked", "Chuột và bàn phím của bạn đang bị chặn"),
     ("Couldn't print the document from the other computer: {0}", "Không in được tài liệu từ máy kia: {0}"),
     ("Printed a document from the other computer (copy in {0})", "Đã in tài liệu từ máy kia (bản sao ở {0})"),
+    ("Request elevation", "Yêu cầu nâng quyền"),
+    ("The other computer is starting Tether again with administrator rights", "Máy kia đang khởi động lại Tether với quyền quản trị"),
+    ("Run with administrator rights", "Chạy với quyền quản trị"),
 ];

@@ -530,4 +530,7 @@ pub const T: &[(&str, &str)] = &[
     ("Your mouse and keyboard are blocked", "你的鼠标和键盘已被阻止"),
     ("Couldn't print the document from the other computer: {0}", "无法打印来自对方电脑的文档：{0}"),
     ("Printed a document from the other computer (copy in {0})", "已打印来自对方电脑的文档（副本在 {0}）"),
+    ("Request elevation", "请求提权"),
+    ("The other computer is starting Tether again with administrator rights", "对方电脑正在以管理员权限重新启动 Tether"),
+    ("Run with administrator rights", "以管理员权限运行"),
 ];

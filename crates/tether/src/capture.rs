@@ -135,9 +135,15 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
     // Where the mouse pointer is, for "show remote cursor" over there.
     let pointer = enigo::Enigo::new(&enigo::Settings::default()).map_err(|e| warn!("pointer position: {e}")).ok();
     let mut last_cursor: Option<(u32, i32, i32, bool)> = None;
+    // Windows: follow the login screen and UAC prompts (service host only).
+    let mut desk = crate::desktop::Follow::default();
     while !ctl.stop.load(Ordering::Acquire) {
         let started = Instant::now();
         let Some((fps, interval)) = pace(&ctl, &mut ack_wait_since) else { continue };
+        if desk.sync() {
+            monitors.clear();
+            ctl.force_full.store(true, Ordering::Release);
+        }
 
         if last_list.elapsed() > Duration::from_secs(5) || monitors.is_empty() || ctl.relist.swap(false, Ordering::AcqRel) {
             monitors = xcap::Monitor::all().unwrap_or_default();

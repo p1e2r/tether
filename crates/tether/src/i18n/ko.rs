@@ -530,4 +530,7 @@ pub const T: &[(&str, &str)] = &[
     ("Your mouse and keyboard are blocked", "마우스와 키보드가 차단되었습니다"),
     ("Couldn't print the document from the other computer: {0}", "상대 컴퓨터의 문서를 인쇄할 수 없습니다: {0}"),
     ("Printed a document from the other computer (copy in {0})", "상대 컴퓨터의 문서를 인쇄했습니다(사본: {0})"),
+    ("Request elevation", "권한 상승 요청"),
+    ("The other computer is starting Tether again with administrator rights", "상대 컴퓨터가 관리자 권한으로 Tether를 다시 시작합니다"),
+    ("Run with administrator rights", "관리자 권한으로 실행"),
 ];

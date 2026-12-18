@@ -48,7 +48,9 @@ impl Injector {
                     }
                 };
                 let mut held: Vec<Key> = Vec::new();
+                let mut desk = crate::desktop::Follow::default();
                 while let Ok(m) = rx.recv() {
+                    desk.sync();
                     if let Err(e) = apply(&mut enigo, &ctl, &mut held, m) {
                         warn!("input: {e}");
                     }

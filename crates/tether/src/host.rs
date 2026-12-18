@@ -827,6 +827,7 @@ async fn serve(
                             let allowed = match a {
                                 RemoteAction::CtrlAltDel => perms.input,
                                 RemoteAction::LockScreen => perms.input || perms.actions,
+                                RemoteAction::Elevate => perms.input && kind == SessionKind::Control,
                                 _ => perms.actions,
                             };
                             if !allowed {

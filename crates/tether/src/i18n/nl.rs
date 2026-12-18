@@ -530,4 +530,7 @@ pub const T: &[(&str, &str)] = &[
     ("Your mouse and keyboard are blocked", "Uw muis en toetsenbord zijn geblokkeerd"),
     ("Couldn't print the document from the other computer: {0}", "Kan het document van de andere computer niet afdrukken: {0}"),
     ("Printed a document from the other computer (copy in {0})", "Document van de andere computer afgedrukt (kopie in {0})"),
+    ("Request elevation", "Verhoging aanvragen"),
+    ("The other computer is starting Tether again with administrator rights", "De andere computer start Tether opnieuw met beheerdersrechten"),
+    ("Run with administrator rights", "Uitvoeren met beheerdersrechten"),
 ];

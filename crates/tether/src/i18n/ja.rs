@@ -530,4 +530,7 @@ pub const T: &[(&str, &str)] = &[
     ("Your mouse and keyboard are blocked", "マウスとキーボードがブロックされています"),
     ("Couldn't print the document from the other computer: {0}", "相手のコンピューターの文書を印刷できませんでした: {0}"),
     ("Printed a document from the other computer (copy in {0})", "相手のコンピューターの文書を印刷しました（コピー: {0}）"),
+    ("Request elevation", "昇格を要求"),
+    ("The other computer is starting Tether again with administrator rights", "相手のコンピューターで Tether を管理者権限で再起動しています"),
+    ("Run with administrator rights", "管理者権限で実行"),
 ];

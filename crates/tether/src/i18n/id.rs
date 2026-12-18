@@ -530,4 +530,7 @@ pub const T: &[(&str, &str)] = &[
     ("Your mouse and keyboard are blocked", "Mouse dan keyboard Anda diblokir"),
     ("Couldn't print the document from the other computer: {0}", "Tidak dapat mencetak dokumen dari komputer lain: {0}"),
     ("Printed a document from the other computer (copy in {0})", "Dokumen dari komputer lain telah dicetak (salinan di {0})"),
+    ("Request elevation", "Minta elevasi"),
+    ("The other computer is starting Tether again with administrator rights", "Komputer lain memulai ulang Tether dengan hak administrator"),
+    ("Run with administrator rights", "Jalankan dengan hak administrator"),
 ];

@@ -298,6 +298,11 @@ pub enum RemoteAction {
     /// `ActionDone` for the state it is in now. Added at the end (postcard).
     BlockInputOn,
     BlockInputOff,
+    /// Windows: start the app again with administrator rights (RustDesk's
+    /// "Request elevation"), so it can also control programs that run as
+    /// administrator. The person at that computer answers the UAC prompt;
+    /// the session then ends and the controller connects again.
+    Elevate,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

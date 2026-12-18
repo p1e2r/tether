@@ -37,7 +37,7 @@
 //! tether connect <id or IP> --password <pw> [--code n] [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--note text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                [--forward local_port:host:port]... [--record] [--privacy] [--wait seconds]
-//!                [--action lock|restart|ctrl-alt-del|block-input] [--resolution WxH] [--terminal command] [--camera]
+//!                [--action lock|restart|ctrl-alt-del|block-input|elevate] [--resolution WxH] [--terminal command] [--camera]
 //!                                connect without a window (scripting, tunnels and tests)
 //! tether printer install | uninstall
 //!                                add or remove the remote printer (Windows, as administrator)
@@ -58,6 +58,7 @@ mod controller;
 mod files;
 mod follow;
 mod core;
+mod desktop;
 mod host;
 mod hostlock;
 mod i18n;
@@ -667,7 +668,8 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
         Some("restart") => Some(RemoteAction::Restart),
         Some("ctrl-alt-del") => Some(RemoteAction::CtrlAltDel),
         Some("block-input") => Some(RemoteAction::BlockInputOn),
-        Some(a) => bail!("--action {a}: use lock, restart, ctrl-alt-del or block-input"),
+        Some("elevate") => Some(RemoteAction::Elevate),
+        Some(a) => bail!("--action {a}: use lock, restart, ctrl-alt-del, block-input or elevate"),
     };
     let resolution = match flag(args, "--resolution") {
         None => None,
