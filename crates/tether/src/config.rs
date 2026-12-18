@@ -107,6 +107,10 @@ pub struct Config {
     /// or `zh-CN`; empty follows the system.
     #[serde(default)]
     pub language: String,
+    /// The desktop portal's permission to share this screen again without
+    /// asking (Wayland), when the portal gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wayland_token: Option<String>,
 }
 
 fn default_direct_port() -> u16 {
@@ -461,6 +465,7 @@ impl Config {
                 permanent_managed: false,
                 book_merged: Vec::new(),
                 language: String::new(),
+                wayland_token: None,
             },
         };
         if let Err(e) = apply_provision(&mut cfg, prov) {

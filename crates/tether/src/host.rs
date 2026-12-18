@@ -278,12 +278,38 @@ async fn serve(
         return Ok(false);
     }
 
-    let displays = if kind == SessionKind::Camera { tokio::task::spawn_blocking(crate::camera::list).await? } else { capture::displays() };
+    let displays = if kind == SessionKind::Camera { tokio::task::spawn_blocking(crate::camera::list).await? } else if wayland_screen() { Vec::new() } else { capture::displays() };
     if kind == SessionKind::Camera && displays.is_empty() {
         info!("refused {who}: no camera");
         e.tx.send(&refuse("this computer has no camera")).await?;
         return Ok(false);
     }
+    // On Wayland the desktop portal shares the screen (and the mouse and
+    // keyboard), after asking the person here once.
+    #[cfg(target_os = "linux")]
+    let mut portal: Option<std::sync::Arc<crate::wayland::Portal>> = None;
+    #[cfg(target_os = "linux")]
+    let displays = if (perms.view || perms.input) && crate::wayland::active() {
+        let (want_input, token) = (perms.input, cfg.wayland_token.clone());
+        match tokio::task::spawn_blocking(move || crate::wayland::Portal::start(want_input, token)).await? {
+            Ok((p, token)) => {
+                if token.is_some() && token != cfg.wayland_token {
+                    core.update_cfg(|c| c.wayland_token = token);
+                }
+                let d = p.displays();
+                portal = Some(p);
+                d
+            }
+            Err(err) => {
+                let reason = format!("{err:#}");
+                info!("refused {who}: {reason}");
+                e.tx.send(&refuse(&reason)).await?;
+                return Ok(false);
+            }
+        }
+    } else {
+        displays
+    };
     let cfg_id = core.state.lock().unwrap().id.clone().unwrap_or_default();
     e.tx.send(&Msg::AuthResult {
         ok: true,
@@ -339,7 +365,21 @@ async fn serve(
     ctl.fps.fetch_min(max_fps as u32, Ordering::Relaxed);
     let mut told_input = false;
     let (frame_tx, mut frame_rx) = mpsc::channel::<Msg>(2);
-    let capture_thread = if perms.view {
+    #[cfg(target_os = "linux")]
+    let wayland_capture = portal.clone().filter(|_| perms.view);
+    #[cfg(not(target_os = "linux"))]
+    let wayland_capture: Option<()> = None;
+    let capture_thread = if let Some(p) = wayland_capture {
+        ctl.display.store(0, Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        let t = crate::wayland::spawn_capture(p, ctl.clone(), frame_tx);
+        #[cfg(not(target_os = "linux"))]
+        let t = {
+            let () = p;
+            capture::spawn(ctl.clone(), frame_tx)
+        };
+        Some(t)
+    } else if perms.view {
         Some(capture::spawn(ctl.clone(), frame_tx))
     } else if perms.camera {
         ctl.display.store(0, Ordering::Relaxed);
@@ -347,6 +387,9 @@ async fn serve(
     } else {
         None
     };
+    #[cfg(target_os = "linux")]
+    let injector = perms.input.then(|| Injector::spawn(ctl.clone(), portal.clone().filter(|p| p.input)));
+    #[cfg(not(target_os = "linux"))]
     let injector = perms.input.then(|| Injector::spawn(ctl.clone()));
     let mut clip = perms.clipboard.then(crate::clipboard::subscribe);
     // File manager replies and outgoing file data, produced on blocking threads.
@@ -1000,4 +1043,12 @@ async fn bind_dual(port: u16) -> std::io::Result<tokio::net::TcpListener> {
 
 async fn recv_timeout(rx: &mut transport::SecureStream, secs: u64) -> Result<Option<Msg>> {
     tokio::time::timeout(Duration::from_secs(secs), rx.recv()).await.map_err(|_| anyhow!("peer timed out"))?
+}
+
+/// Whether this computer's screen is shared through the Wayland portal.
+fn wayland_screen() -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::wayland::active();
+    #[cfg(not(target_os = "linux"))]
+    false
 }

@@ -12,7 +12,30 @@ pub struct Injector {
 }
 
 impl Injector {
+    #[cfg(not(target_os = "linux"))]
     pub fn spawn(ctl: Arc<Control>) -> Self {
+        Self::spawn_enigo(ctl)
+    }
+
+    /// On Wayland the desktop portal moves the mouse and types, when it
+    /// offered to; otherwise enigo does (X11, or wlroots' virtual input).
+    #[cfg(target_os = "linux")]
+    pub fn spawn(ctl: Arc<Control>, portal: Option<Arc<crate::wayland::Portal>>) -> Self {
+        let Some(portal) = portal else { return Self::spawn_enigo(ctl) };
+        let (tx, rx) = mpsc::channel::<Msg>();
+        std::thread::Builder::new()
+            .name("tether-input".into())
+            .spawn(move || {
+                let mut input = crate::wayland::PortalInput::new(portal);
+                while let Ok(m) = rx.recv() {
+                    input.apply(&ctl, m);
+                }
+            })
+            .expect("spawn input");
+        Injector { tx }
+    }
+
+    fn spawn_enigo(ctl: Arc<Control>) -> Self {
         let (tx, rx) = mpsc::channel::<Msg>();
         std::thread::Builder::new()
             .name("tether-input".into())

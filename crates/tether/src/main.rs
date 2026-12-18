@@ -63,6 +63,8 @@ mod sso;
 mod term;
 mod camera;
 mod tunnel;
+#[cfg(target_os = "linux")]
+mod wayland;
 mod ui;
 
 use anyhow::{bail, Context, Result};
