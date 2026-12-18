@@ -123,7 +123,7 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
       window, zoom cursor, keyboard mode, full screen, pin toolbar, all
       displays in separate windows. Relative mouse isn't possible yet (GPUI
       has no pointer lock).
-- [ ] **Round 10, client options**: the rest of RustDesk's client settings
+- [x] **Round 10, client options**: the rest of RustDesk's client settings
       and custom client keys: verification method, numeric one-time
       password, unlock settings with a PIN, trusted devices, ID whitelist,
       idle disconnect, remember password, default connect password, proxy,
@@ -132,7 +132,7 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
       (`--get-id`, `--set-id`, `--silent-install`, `--import-config`,
       `--deploy`), config export and import, MSI installer, deb, rpm and
       AppImage packages.
-- [ ] **Round 11, console parity**: control role states and per-user
+- [x] **Round 11, console parity**: control role states and per-user
       roles, the remaining permission switches, audit authentication column,
       file log, more alarms and alarm emails, address book passwords,
       Everyone and Full Control sharing, recycle bin, tag colours, device
@@ -141,11 +141,12 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
       lists, `ALWAYS_USE_RELAY`, server utility commands. Drop the built-in
       "View only" and "Support without files" roles and the separate view
       permission, which RustDesk doesn't have.
-- [ ] **Round 12, Windows and Linux extras**: request elevation and
+- [x] **Round 12, Windows and Linux extras**: request elevation and
       portable elevation, block user input, login screen and UAC capture,
       remote printer, RDP shortcut, Linux DRM capture for the login screen,
       Linux headless (virtual display). Windows virtual display needs a
-      signed driver and stays out unless that becomes possible.
+      signed driver and stays out unless that becomes possible. Done, with
+      the X11 login screen instead of DRM capture; see UNFINISHED.md.
 - [ ] **Round 13, UI cleanup and polish**: go through every screen of the
       app, the web console and the web client. Consistent spacing, sizes,
       icons and wording; empty, loading and error states; dialogs and menus

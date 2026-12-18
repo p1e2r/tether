@@ -760,6 +760,51 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
       virtual X display with a desktop session when no monitor is attached)
       is the part planned.
 
+## Rounds 10 to 12, client options, console parity, Windows and Linux extras
+
+Upgrade the server and every app together: these rounds add fields and
+messages (permissions, control roles, address books, actions, the print job,
+the Linux sign-in), and older apps can't read them.
+
+Tested here (Linux, X11 under Xvfb, local server):
+
+- Security options, remembered and default passwords, the two-step check
+  with trusted devices, the proxy (SOCKS5 with a password, through a local
+  test proxy), config export and import and the command-line options.
+- Control roles, the audit log with its alarms, address books (shares,
+  recycle bin, tag colours, passwords) and device edits: server tests and the
+  console pages.
+- Block user input on X11: the physical mouse and keyboard switch off and
+  back on (an ignored test, `DISPLAY=:99 cargo test -p tether blocks_and_unblocks -- --ignored`).
+- Linux headless: with no desktop, a wrong Linux password is refused, the
+  right one starts Xvfb and the account's desktop (openbox here) as that
+  account, and the session shows it. The login screen part (following the X
+  display in front) found and shared another display from its processes.
+- RDP: the forward to port 3389 is the ordinary port forward, which is
+  tested; starting mstsc isn't (Windows).
+
+Not done or not tested:
+
+- Windows, never run: remote printer (Microsoft Print To PDF on a file port,
+  added by the installer or `tether printer install`), request elevation and
+  "Run with administrator rights" (UAC prompt), the service following the
+  input desktop to the sign-in screen and UAC prompts, block input's hooks,
+  the self-update, the MSI (installed and removed in CI only).
+- macOS, never run: block input's event tap needs Accessibility permission;
+  the RDP item opens an `rdp://` link, which needs an RDP app that takes it.
+- Wayland: block input is refused there (no way to switch devices off).
+- Linux: the login screen works for X11 greeters only (a Wayland greeter, as
+  GDM's default, can't be captured, the same as RustDesk). RustDesk's DRM
+  capture isn't done. Linux headless needs Xvfb and the system service
+  (root); the desktop it starts is the first one in /usr/share/xsessions.
+- Windows virtual display: needs a signed display driver (Microsoft hardware
+  account and EV certificate), so it stays out.
+- Address-book passwords are stored on the server so the apps can use them;
+  anyone with read access to the book can connect with them, as in RustDesk.
+- Devices must be disabled before they can be deleted, as in RustDesk Pro.
+- Microsoft 365 email OAuth and LDAP search scope were tested against local
+  stand-ins only.
+
 ## Known gaps
 
 - The Docker image isn't published to a registry yet; `docker compose up
