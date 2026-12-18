@@ -471,7 +471,7 @@ Built (second half of round 6):
       session (`WebHello`), so access rules apply as that user; anonymous use
       is off unless Settings › Web client allows it. The audit log names the
       controller "Web browser". The Docker image, CI and the release's server
-      download build it (`packaging/web/build.sh`).
+      download build it (`cargo xtask web`).
 
 How it was tested (Linux cloud machine, Xvfb, debug builds, local servers):
 
@@ -513,15 +513,16 @@ Not done or not tested:
   keyboard layouts weren't tried. A host's changed key can be accepted with
   "Forget the old key" (like the app's prompt).
 - The Docker image build wasn't run here (no Docker daemon); its web stage
-  was run by hand (the same `sed` and `packaging/web/build.sh`). CI's wasm
+  was run by hand (the same `sed` and the web build). CI's wasm
   job and the release's web step haven't run yet.
 - Relays: a node killed without warning can still be picked for up to 30 s,
   and its sessions drop (the apps reconnect, through another relay). No
   relay-to-relay traffic. Bandwidth limits per node aren't there.
 - Custom clients: the macOS app isn't re-signed after the rename, so
-  Gatekeeper asks once; the Windows package carries an Inno Setup script the
-  admin compiles (the server doesn't build an installer); packages need the
-  release files in the clients folder. Only Linux was run.
+  Gatekeeper asks once; the Windows package holds the release's setup.exe,
+  which installs under the custom name with the signed settings beside it
+  (no installer is built per client); packages need the release files in the
+  clients folder. Only Linux was run.
 
 ## Round 7, RustDesk only
 
@@ -840,8 +841,13 @@ Still open:
 - The server image is built for x86_64 only, not arm64.
 - The first image pushed to ghcr.io may start out private; if so, set the
   `tetherd` package to public under the GitHub profile's Packages tab.
-- Linux ships as a tar.gz only (no .deb, AppImage or Flatpak).
-- The installer is made with Inno Setup, a free build tool (not Rust, and not
-  shipped inside the app). Since round 6 it can install the Tether service
-  (an unticked checkbox, for installs for all users) and removes it on
-  uninstall.
+- Linux ships as a tar.gz and a .deb (no AppImage, Flatpak or .rpm).
+- The Windows installer is Tether's own Rust program (crates/tether-setup,
+  built by `cargo xtask windows-installer`), replacing Inno Setup. It installs
+  for this user or for everyone, adds Start menu and desktop shortcuts, can
+  install the Tether service (for everyone), registers in Settings › Apps and
+  takes /S, /ALLUSERS, /DESKTOP, /SERVICE, /NORUN and /D= for silent installs.
+  It was cross-built on Linux (Wine crashes on this cloud machine, so it
+  wasn't run here); CI runs a silent install and uninstall on Windows. Its
+  window hasn't been seen on a real Windows desktop. It isn't signed
+  until SignPath is set up, so SmartScreen warns.

@@ -1,0 +1,3 @@
+# `cargo xtask <step>` runs the release build steps in crates/xtask.
+[alias]
+xtask = "run --quiet --package xtask --"

@@ -8854,6 +8854,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tether-console"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "tether-proto"
 version = "0.1.0"
 dependencies = [
@@ -8875,6 +8884,17 @@ dependencies = [
  "tokio-tungstenite 0.28.0",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "tether-setup"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "tether-proto",
+ "windows 0.61.3",
+ "winreg 0.56.0",
+ "winresource",
 ]
 
 [[package]]
@@ -11043,6 +11063,10 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
 
 [[package]]
 name = "xxhash-rust"

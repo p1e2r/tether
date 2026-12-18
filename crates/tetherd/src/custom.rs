@@ -9,8 +9,9 @@
 //! and downloads a package per system:
 //! * with the release files in `TETHER_CLIENT_DIR` (default `<data>/clients`,
 //!   the files from the GitHub release as they are), a ready app: Windows zip
-//!   with `tether.exe`, `tether.cfg` and an Inno Setup script for an
-//!   installer; macOS zip with the app and the file in its Resources; Linux
+//!   with the release's installer (renamed for the app), `tether.exe` and
+//!   `tether.cfg`; the installer takes the app's name and settings from the
+//!   `tether.cfg` next to it; macOS zip with the app and the file in its Resources; Linux
 //!   tar.gz with the binary, the file and a `.desktop` entry;
 //! * without them, the same packages with only the provisioning file and
 //!   instructions. The server never downloads anything itself.
@@ -625,63 +626,16 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Inno Setup script for a branded installer (the admin builds it with `iscc`).
-fn inno_script(app: &str, version: &str) -> String {
-    let id = {
-        use sha2::{Digest, Sha256};
-        let h = hex::encode(Sha256::digest(format!("tether-custom:{app}")));
-        format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]).to_uppercase()
-    };
-    let app_q = app.replace('"', "");
-    let file = slug(app);
-    format!(
-        r#"; Installer for {app_q}, a pre-configured Tether. Build it on Windows with Inno Setup 6:
-;   iscc installer.iss
-; (from this folder; tether.exe and tether.cfg must be next to it).
-#define AppName "{app_q}"
-#define AppVersion "{version}"
-
-[Setup]
-AppId={{{{{id}}}
-AppName={{#AppName}}
-AppVersion={{#AppVersion}}
-AppPublisher={{#AppName}}
-DefaultDirName={{autopf}}\{{#AppName}}
-DefaultGroupName={{#AppName}}
-DisableProgramGroupPage=yes
-OutputDir=.
-OutputBaseFilename={file}-setup
-Compression=lzma2
-SolidCompression=yes
-WizardStyle=modern
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
-PrivilegesRequiredOverridesAllowed=dialog
-UninstallDisplayIcon={{app}}\tether.exe
-UninstallDisplayName={{#AppName}}
-CloseApplications=yes
-
-[Tasks]
-Name: "desktopicon"; Description: "{{cm:CreateDesktopIcon}}"; GroupDescription: "{{cm:AdditionalIcons}}"; Flags: unchecked
-Name: "service"; Description: "Run as a service (unattended access)"; GroupDescription: "Unattended access:"; Flags: unchecked; Check: IsAdminInstallMode
-
-[Files]
-Source: "tether.exe"; DestDir: "{{app}}"; Flags: ignoreversion
-Source: "tether.cfg"; DestDir: "{{app}}"; Flags: ignoreversion
-
-[Icons]
-Name: "{{autoprograms}}\{{#AppName}}"; Filename: "{{app}}\tether.exe"
-Name: "{{autodesktop}}\{{#AppName}}"; Filename: "{{app}}\tether.exe"; Tasks: desktopicon
-
-[Run]
-Filename: "{{app}}\tether.exe"; Parameters: "service install"; Flags: runhidden waituntilterminated; Tasks: service
-Filename: "{{app}}\tether.exe"; Description: "{{cm:LaunchProgram,{{#AppName}}}}"; Flags: nowait postinstall skipifsilent
-
-[UninstallRun]
-Filename: "{{app}}\tether.exe"; Parameters: "service uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
-Filename: "{{sys}}\taskkill.exe"; Parameters: "/F /IM tether.exe"; Flags: runhidden; RunOnceId: "StopTether"
-"#
-    )
+/// The release's Windows installer in `dir` (`tether-<version>-windows-x86_64-setup.exe`).
+pub fn release_setup(dir: &Path) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tether-") && n.ends_with("-windows-x86_64-setup.exe")))
+        .collect();
+    found.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    found.pop()
 }
 
 fn desktop_entry(app: &str) -> String {
@@ -698,8 +652,8 @@ fn readme(cc: &CustomClient, t: Target, with_app: bool, fp: &str) -> String {
         server = cc.server
     );
     let steps = match (t, with_app) {
-        (Target::Windows, true) => "Windows: run tether.exe from this folder, or build an installer: install Inno Setup 6 and run\n  iscc installer.iss\nin this folder. It makes a setup program that installs tether.exe with tether.cfg.\n",
-        (Target::Windows, false) => "Windows: this server has no release files (see TETHER_CLIENT_DIR), so tether.exe isn't included.\nDownload tether-<version>-windows-x86_64.zip from the releases page, put tether.exe in this folder,\nthen run it, or build an installer with Inno Setup 6:  iscc installer.iss\n",
+        (Target::Windows, true) => "Windows: run the setup program in this folder, with tether.cfg next to it. It installs the app under this name\nand with these settings, adds it to the Start menu and to Settings > Apps, and can install the service for\nunattended access. /S installs without any window (add /ALLUSERS or /SERVICE as administrator).\nTo run it without installing, use tether.exe from this folder instead (when it's included).\n",
+        (Target::Windows, false) => "Windows: this server has no release files (see TETHER_CLIENT_DIR), so the installer isn't included.\nDownload tether-<version>-windows-x86_64-setup.exe from the releases page, put it next to tether.cfg and run it:\nit installs the app under this name and with these settings.\n",
         (Target::MacArm | Target::MacIntel, true) => "macOS: move the app to Applications and open it (right-click › Open the first time: builds aren't notarized).\nThe settings file is inside the app (Contents/Resources/tether.cfg). Adding it changes the app, so a signed\nTether.app has to be signed again (codesign --force --deep --sign <identity>) before Gatekeeper accepts it.\n",
         (Target::MacArm | Target::MacIntel, false) => "macOS: this server has no release files (see TETHER_CLIENT_DIR), so the app isn't included.\nDownload tether-<version>-macos-<arch>.zip from the releases page and copy tether.cfg into\nTether.app/Contents/Resources/. Adding it changes the app: re-sign a signed app afterwards\n(codesign --force --deep --sign <identity> Tether.app).\n",
         (Target::Linux, true) => "Linux: run ./tether from this folder. To add it to the app menu, copy tether to ~/.local/bin (with tether.cfg next to it)\nand the .desktop file to ~/.local/share/applications.\n",
@@ -707,16 +661,6 @@ fn readme(cc: &CustomClient, t: Target, with_app: bool, fp: &str) -> String {
     };
     s.push_str(steps);
     s
-}
-
-/// The version in a release file's name (`tether-0.2.0-windows...` -> `0.2.0`).
-fn version_of(p: &Path, t: Target) -> String {
-    p.file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_prefix("tether-"))
-        .and_then(|n| n.strip_suffix(t.release_suffix()))
-        .unwrap_or(env!("CARGO_PKG_VERSION"))
-        .to_string()
 }
 
 type ZW = zip::ZipWriter<Cursor<Vec<u8>>>;
@@ -763,19 +707,22 @@ pub fn package(st: &Shared, cc: &CustomClient, t: Target) -> Result<(String, Vec
         Target::Windows => {
             let mut z: ZW = zip::ZipWriter::new(Cursor::new(Vec::new()));
             let dir = format!("{s}/");
+            let setup = release_setup(&client_dir(st)).map(std::fs::read).transpose()?;
             let exe = match &release {
                 Some(p) => zip_member(p, "tether.exe")?,
                 None => None,
             };
-            let version = release.as_ref().map(|p| version_of(p, t)).unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
+            if let Some(setup) = &setup {
+                zip_add(&mut z, &format!("{dir}{s}-setup.exe"), setup, 0o755)?;
+            }
             if let Some(exe) = &exe {
                 zip_add(&mut z, &format!("{dir}tether.exe"), exe, 0o755)?;
             }
             zip_add(&mut z, &format!("{dir}tether.cfg"), cfg.as_bytes(), 0o644)?;
-            zip_add(&mut z, &format!("{dir}installer.iss"), inno_script(&cc.app_name, &version).replace('\n', "\r\n").as_bytes(), 0o644)?;
-            zip_add(&mut z, &format!("{dir}README.txt"), readme(cc, t, exe.is_some(), &fp).replace('\n', "\r\n").as_bytes(), 0o644)?;
+            zip_add(&mut z, &format!("{dir}README.txt"), readme(cc, t, setup.is_some(), &fp).replace('\n', "\r\n").as_bytes(), 0o644)?;
             let bytes = z.finish()?.into_inner();
-            Ok((format!("{s}-windows{}.zip", if exe.is_some() { "" } else { "-config" }), bytes, exe.is_some()))
+            let full = setup.is_some() || exe.is_some();
+            Ok((format!("{s}-windows{}.zip", if full { "" } else { "-config" }), bytes, full))
         }
         Target::MacArm | Target::MacIntel => {
             let app_dir = format!("{}.app", cc.app_name.replace('/', "-"));
@@ -866,14 +813,6 @@ mod tests {
     }
 
     #[test]
-    fn inno_script_is_well_formed() {
-        let s = inno_script("Acme \"Remote\"", "0.2.0");
-        assert!(s.contains("#define AppName \"Acme Remote\""));
-        assert!(s.contains("AppId={{") && s.contains("OutputBaseFilename=acme-remote-setup"));
-        assert!(s.contains("Source: \"tether.cfg\""));
-    }
-
-    #[test]
     fn direction_is_kept_and_read_per_device() {
         let db = Db::open(std::path::Path::new(":memory:")).unwrap();
         let input = ClientInput {
@@ -909,8 +848,9 @@ mod tests {
         std::fs::write(d.join("tether-0.2.0-windows-x86_64.zip"), b"x").unwrap();
         std::fs::write(d.join("tether-0.2.0-linux-x86_64.tar.gz"), b"x").unwrap();
         std::fs::write(d.join("tetherd-0.2.0-linux-x86_64.tar.gz"), b"x").unwrap();
-        let w = release_file(&d, Target::Windows).unwrap();
-        assert_eq!(version_of(&w, Target::Windows), "0.2.0");
+        std::fs::write(d.join("tether-0.2.0-windows-x86_64-setup.exe"), b"x").unwrap();
+        assert!(release_setup(&d).unwrap().ends_with("tether-0.2.0-windows-x86_64-setup.exe"));
+        assert!(release_file(&d, Target::Windows).unwrap().ends_with("tether-0.2.0-windows-x86_64.zip"));
         assert!(release_file(&d, Target::Linux).unwrap().ends_with("tether-0.2.0-linux-x86_64.tar.gz"));
         assert!(release_file(&d, Target::MacArm).is_none());
         std::fs::remove_dir_all(&d).unwrap();

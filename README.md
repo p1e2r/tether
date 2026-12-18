@@ -97,6 +97,9 @@ Releases are on the [Releases page](https://github.com/p1e2r/tether/releases):
 
 - Windows: `tether-<version>-windows-x86_64-setup.exe` (installer, with an
   uninstaller under Settings › Apps) or the `.zip` with just `tether.exe`.
+  Install just for you, or for everyone with the service for unattended
+  access. `/S` installs without a window; add `/ALLUSERS`, `/DESKTOP` or
+  `/SERVICE` (as administrator) and `/D=folder` as needed.
 - macOS: `tether-<version>-macos-aarch64.dmg` (Apple silicon) or
   `-x86_64.dmg` (Intel); open it and drag Tether to Applications. The same
   app also comes as a `.zip`. Builds are not notarized yet, so the first
@@ -435,8 +438,8 @@ The direction, as in RustDesk, is both ways, incoming only (just the ID and
 password: a support app for customers, which can't connect out) or outgoing
 only (no ID and password: an app for staff that nobody can connect to). The
 server enforces it too.
-Each one has downloads for Windows (zip with `tether.exe`, the configuration
-and an Inno Setup script to build an installer), macOS Apple silicon and
+Each one has downloads for Windows (zip with an installer for the app under
+its own name, `tether.exe` and the configuration), macOS Apple silicon and
 Intel (the app renamed, with the configuration inside) and Linux (tar.gz with
 a `.desktop` file).
 
@@ -449,10 +452,12 @@ the server address. A computer that starts with it enrolls into the device
 group and strategy, and shows up with the custom client's name in Devices.
 
 The packages are built from the plain release files: put
-`tether-<version>-windows-x86_64.zip`, `-macos-aarch64.zip`,
+`tether-<version>-windows-x86_64-setup.exe`, `-windows-x86_64.zip`, `-macos-aarch64.zip`,
 `-macos-x86_64.zip` and `-linux-x86_64.tar.gz` from the Releases page in the
 clients folder (`TETHER_CLIENT_DIR`, default `<data>/clients`). Without them
-the download is the configuration with instructions. The macOS app isn't
+the download is the configuration with instructions. On Windows the
+installer next to `tether.cfg` installs the app under its own name with
+those settings. The macOS app isn't
 re-signed after the change: right-click it and choose Open the first time.
 
 ## Web client
@@ -479,11 +484,11 @@ The Docker image and the release download include its files. For a server
 you built yourself:
 
 ```sh
-sh packaging/web/build.sh "$PWD/target/web"   # needs the wasm32-unknown-unknown target
+cargo xtask web "$PWD/target/web"   # needs the wasm32-unknown-unknown target
 TETHER_WEB_DIR=$PWD/target/web tetherd
 ```
 
-The script installs the `wasm-bindgen` command that matches `Cargo.lock` if
+It installs the `wasm-bindgen` command that matches `Cargo.lock` if
 it's missing. tetherd looks in `TETHER_WEB_DIR`, then a `web` folder next to
 it, then `/usr/share/tether/web`, then `<data>/web`.
 

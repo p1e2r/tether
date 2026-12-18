@@ -114,8 +114,8 @@ pub fn head_extra(title: &str, extra: Markup) -> Markup {
             meta name="viewport" content="width=device-width, initial-scale=1";
             meta name="color-scheme" content="light dark";
             title { (title) " · Tether" }
-            link rel="stylesheet" href=(asset_url("console.css", include_str!("../../assets/console.css")));
-            script src=(asset_url("console.js", include_str!("../../assets/console.js"))) defer {}
+            link rel="stylesheet" href=(asset_url("console.css", super::style::css()));
+            script type="module" src="/web/assets/console.js" {}
         }
     }
 }
