@@ -155,6 +155,12 @@ pub enum ToServer {
     /// `tether assign`: file this registered device under a user, strategy,
     /// device group and address book with an admin's API token (answer: `Assigned`).
     Assign { req: u32, assign: Assign },
+    /// Where is the server's STUN port, for hole punching? (answer: `PunchInfo`).
+    PunchInfo { req: u32 },
+    /// This side's addresses for a direct path in `session`: the public one
+    /// STUN gave and the local ones, of the UDP socket it will punch from.
+    /// Empty: no direct path from this side (turned off, or no answer from STUN).
+    Punch { session: String, addrs: Vec<String> },
 }
 
 /// What `tether assign` asks for (names, as in the console).
@@ -282,4 +288,10 @@ pub enum FromServer {
     SsoPolled { req: u32, result: Option<LoginResult> },
     /// Answer to `Assign`: what was assigned, or why not.
     Assigned { req: u32, result: Result<String, String> },
+    /// Answer to `PunchInfo`: `host:port` of the server's STUN port, or
+    /// `:port` for the host the device reached the server at. `None`: the
+    /// server doesn't help with hole punching.
+    PunchInfo { req: u32, stun: Option<String> },
+    /// The other side's addresses for a direct path in `session` (see `ToServer::Punch`).
+    Punch { session: String, addrs: Vec<String> },
 }

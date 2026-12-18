@@ -643,6 +643,27 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
       MaxMind account. Computers on a private network have no location, so
       their sessions go by load.
 
+## Round 9, media and platform
+
+- [x] NAT hole punching (RustDesk's UDP punching): the server answers STUN
+      binding requests on UDP (same port as the web, 21800/udp), both apps
+      learn their public address, swap it through the server right after the
+      host accepts, and punch a UDP path through both routers. The session
+      then runs over QUIC on that path, with the same Noise encryption and
+      pinned keys inside; the host's QUIC certificate is throwaway. The host
+      tries the relay and the punched path at the same time and takes the
+      first that works; the controller tries punching for a few seconds and
+      falls back to the relay. "Enable UDP hole punching" in Settings ›
+      Network, and a strategy that turns off direct connections also turns
+      this off. Tested with unit tests (STUN against RFC 5769's sample,
+      punching and QUIC on loopback, no path) and live between two apps and a
+      server on one machine, both on and off on each side. Not tried through
+      real routers yet: symmetric NAT (many mobile networks) won't punch and
+      uses the relay. IPv6 candidates and TCP punching aren't done. A server
+      behind a Cloudflare tunnel gets no UDP: set `TETHER_STUN_ADDR` to a
+      reachable `host:port` or leave punching to fail over to the relay.
+      Older apps keep using the relay.
+
 ## Known gaps
 
 - The Docker image isn't published to a registry yet; `docker compose up

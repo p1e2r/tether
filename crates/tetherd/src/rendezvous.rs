@@ -90,6 +90,8 @@ struct Pending {
     relay: RelayInfo,
     host_id: String,
     asker: Asker,
+    /// The asker's app takes part in hole punching (it asked `PunchInfo`).
+    ctl_punch: bool,
 }
 
 /// A session that is running (the host reported its start).
@@ -118,8 +120,25 @@ pub struct Hub {
     /// Sessions the host accepted, until it reports the start (or a while passes).
     accepted: Mutex<HashMap<String, (Asker, u64)>>,
     live: Mutex<HashMap<String, LiveSession>>,
+    /// Accepted sessions whose two sides may swap addresses for hole punching.
+    punch: Mutex<HashMap<String, PunchPair>>,
     next_conn: AtomicU64,
 }
+
+/// The two sides of a session, for passing on `Punch` messages once each.
+struct PunchPair {
+    host: mpsc::UnboundedSender<FromServer>,
+    ctl: mpsc::UnboundedSender<FromServer>,
+    /// Older apps don't know the `Punch` message: never sent to them.
+    host_punch: bool,
+    ctl_punch: bool,
+    host_sent: bool,
+    ctl_sent: bool,
+    at: u64,
+}
+
+/// How long after the host accepts the two sides may swap addresses.
+const PUNCH_WINDOW: u64 = 60;
 
 pub fn kind_name(k: SessionKind) -> &'static str {
     match k {
@@ -254,6 +273,8 @@ struct Me {
     account: Option<Account>,
     /// A browser at `/web/` (`WebHello`): it may only connect out.
     web: bool,
+    /// The app asked `PunchInfo`, so it understands `Punch` messages.
+    punch: bool,
 }
 
 enum Flow {
@@ -277,7 +298,7 @@ async fn handle(st: Shared, sock: WebSocket, ip: String, base: String) -> anyhow
         let _ = sink.close().await;
     });
 
-    let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false };
+    let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false, punch: false };
     let result = async {
         loop {
             let msg = tokio::select! {
@@ -484,11 +505,30 @@ fn on_message(
                 acc.retain(|_, (_, t)| now.saturating_sub(*t) < 600);
                 acc.insert(session.clone(), (p.asker.clone(), now));
             }
+            {
+                let now = crate::now();
+                let mut punch = st.hub.punch.lock().unwrap();
+                punch.retain(|_, p| now.saturating_sub(p.at) < PUNCH_WINDOW);
+                if me.punch && p.ctl_punch {
+                    punch.insert(session.clone(), PunchPair { host: tx.clone(), ctl: p.ctl.clone(), host_punch: true, ctl_punch: true, host_sent: false, ctl_sent: false, at: now });
+                } else if me.punch {
+                    // An older controller: tell the host not to wait for it.
+                    let _ = tx.send(FromServer::Punch { session: session.clone(), addrs: vec![] });
+                } else if p.ctl_punch {
+                    // An older host, or one with punching off that never asked.
+                    let _ = p.ctl.send(FromServer::Punch { session: session.clone(), addrs: vec![] });
+                }
+            }
             let _ = p.ctl.send(FromServer::ConnectResult {
                 req: p.req,
                 result: ConnectResult::Ok { session, relay: p.relay, pubkey, direct_addrs, host_public_ip: host_ip },
             });
         }
+        ToServer::PunchInfo { req } => {
+            me.punch = true;
+            let _ = tx.send(FromServer::PunchInfo { req, stun: st.cfg.stun_public.clone() });
+        }
+        ToServer::Punch { session, addrs } => pass_punch(st, tx, session, addrs),
         ToServer::Rejected { session, reason } => {
             if let Some(p) = take_pending(st, &session, me) {
                 conn_audit(st, "rejected", &p.host_id, &p.asker, &session, &reason);
@@ -842,7 +882,7 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
     });
     drop(online);
     info!("session {}: {:?} -> {target} ({kind:?}) via relay {}", &session[..8], me.id, relay.name);
-    st.hub.pending.lock().unwrap().insert(session.clone(), Pending { ctl: tx.clone(), req, relay: ctl_relay, host_id: target, asker });
+    st.hub.pending.lock().unwrap().insert(session.clone(), Pending { ctl: tx.clone(), req, relay: ctl_relay, host_id: target, asker, ctl_punch: me.punch });
     let st2 = st.clone();
     tokio::spawn(async move {
         tokio::time::sleep(ACCEPT_TIMEOUT).await;
@@ -1027,6 +1067,31 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
 
 fn cut(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+/// Pass one side's punch addresses to the other side of the session, once
+/// per side, within a minute of the host accepting it.
+fn pass_punch(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, session: String, addrs: Vec<String>) {
+    let addrs: Vec<String> = addrs.into_iter().filter(|a| a.len() <= 64).take(8).collect();
+    let now = crate::now();
+    let mut punch = st.hub.punch.lock().unwrap();
+    let Some(p) = punch.get_mut(&session).filter(|p| now.saturating_sub(p.at) < PUNCH_WINDOW) else { return };
+    let to = if tx.same_channel(&p.host) && !p.host_sent {
+        p.host_sent = true;
+        p.ctl_punch.then(|| p.ctl.clone())
+    } else if tx.same_channel(&p.ctl) && !p.ctl_sent {
+        p.ctl_sent = true;
+        p.host_punch.then(|| p.host.clone())
+    } else {
+        return;
+    };
+    if p.host_sent && p.ctl_sent {
+        punch.remove(&session);
+    }
+    drop(punch);
+    if let Some(to) = to {
+        let _ = to.send(FromServer::Punch { session, addrs });
+    }
 }
 
 /// Only the host the session was meant for can answer it.

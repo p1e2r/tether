@@ -197,6 +197,16 @@ pub struct Core {
     /// This process shares the screen (it holds the host lock). Otherwise
     /// another one does (the service, say) and this one only connects out.
     pub host_mode: bool,
+    /// The server's STUN port for hole punching (`PunchInfo`), for the
+    /// current server connection. `None`: not known, or the server has none.
+    stun: Mutex<Option<String>>,
+    /// The other side's punch addresses, by session: arrived, or awaited.
+    punches: Mutex<HashMap<String, PunchSlot>>,
+}
+
+enum PunchSlot {
+    Arrived(Vec<String>, std::time::Instant),
+    Waiting(oneshot::Sender<Vec<String>>),
 }
 
 pub type CoreRef = Arc<Core>;
@@ -233,6 +243,8 @@ impl Core {
             sso_reqs: Mutex::new(HashMap::new()),
             books_loading: AtomicBool::new(false),
             books_again: AtomicBool::new(false),
+            stun: Mutex::new(None),
+            punches: Mutex::new(HashMap::new()),
             rt: rt.clone(),
             notify: Mutex::new(None),
             reconnect: tokio::sync::Notify::new(),
@@ -315,6 +327,58 @@ impl Core {
     }
 
     /// Ask the server for a session with `target`.
+    /// Where to send STUN requests (`host:port`), if this server helps with
+    /// hole punching and this computer may punch.
+    pub fn stun_target(&self) -> Option<String> {
+        let cfg = self.cfg();
+        if !cfg.punch_on() {
+            return None;
+        }
+        let stun = self.stun.lock().unwrap().clone()?;
+        match stun.strip_prefix(':') {
+            // The same host as the server address.
+            Some(port) => {
+                let base = cfg.server_base();
+                let rest = base.split_once("://").map(|(_, r)| r).unwrap_or(&base);
+                let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+                (!authority.is_empty()).then(|| format!("{}:{port}", host_of(authority)))
+            }
+            None => Some(stun),
+        }
+    }
+
+    /// The other side's punch addresses for `session`, waiting up to `wait`.
+    pub async fn punch_wait(&self, session: &str, wait: Duration) -> Option<Vec<String>> {
+        let rx = {
+            let mut p = self.punches.lock().unwrap();
+            if let Some(PunchSlot::Arrived(..)) = p.get(session) {
+                let Some(PunchSlot::Arrived(a, _)) = p.remove(session) else { unreachable!() };
+                return Some(a);
+            }
+            let (tx, rx) = oneshot::channel();
+            p.insert(session.to_string(), PunchSlot::Waiting(tx));
+            rx
+        };
+        let got = tokio::time::timeout(wait, rx).await.ok().and_then(|r| r.ok());
+        if got.is_none() {
+            self.punches.lock().unwrap().remove(session);
+        }
+        got
+    }
+
+    fn punch_arrived(&self, session: String, addrs: Vec<String>) {
+        let mut p = self.punches.lock().unwrap();
+        p.retain(|_, s| !matches!(s, PunchSlot::Arrived(_, t) if t.elapsed() > Duration::from_secs(60)));
+        match p.remove(&session) {
+            Some(PunchSlot::Waiting(tx)) => {
+                let _ = tx.send(addrs);
+            }
+            _ => {
+                p.insert(session, PunchSlot::Arrived(addrs, std::time::Instant::now()));
+            }
+        }
+    }
+
     pub async fn request(&self, target: &str, kind: SessionKind) -> Result<ConnectResult> {
         let req = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -552,6 +616,7 @@ impl Core {
 
         let (tx, mut rx) = mpsc::unbounded_channel::<ToServer>();
         *self.to_server.lock().unwrap() = Some(tx.clone());
+        *self.stun.lock().unwrap() = None;
         let writer = tokio::spawn(async move {
             let mut sink: FrameSink = sink;
             let mut ping = tokio::time::interval(Duration::from_secs(30));
@@ -585,6 +650,7 @@ impl Core {
                         info!("logged in as {a}");
                     }
                     self.set_account(account);
+                    let _ = tx.send(ToServer::PunchInfo { req: 0 });
                     // A custom client: tell the server which one, so it files this computer
                     // in its device group and strategy.
                     if let Some(t) = self.cfg().provision.enroll_token.clone().filter(|t| !t.is_empty()) {
@@ -661,10 +727,13 @@ impl Core {
                     self.sso_answer(req, m);
                 }
                 FromServer::HelloOk { account } => {
+                    let _ = tx.send(ToServer::PunchInfo { req: 0 });
                     self.set_account(account);
                     self.set_link(Link::Online);
                 }
                 FromServer::Pong(_) => {}
+                FromServer::PunchInfo { stun, .. } => *self.stun.lock().unwrap() = stun,
+                FromServer::Punch { session, addrs } => self.punch_arrived(session, addrs),
             }
         };
         writer.abort();
@@ -672,7 +741,27 @@ impl Core {
     }
 }
 
+/// The host part of `host:port`, `[v6]:port` or a bare host.
+fn host_of(authority: &str) -> &str {
+    let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    if authority.starts_with('[') {
+        return authority.split_inclusive(']').next().unwrap_or(authority);
+    }
+    authority.split(':').next().unwrap_or(authority)
+}
+
 /// A new one-time password (empty when they're turned off).
 fn otp(len: usize) -> String {
     if len == 0 { String::new() } else { crypto::random_password(len) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn host_of() {
+        assert_eq!(super::host_of("example.com:21800"), "example.com");
+        assert_eq!(super::host_of("example.com"), "example.com");
+        assert_eq!(super::host_of("[2001:db8::1]:443"), "[2001:db8::1]");
+        assert_eq!(super::host_of("10.0.0.5"), "10.0.0.5");
+    }
 }

@@ -53,9 +53,20 @@ pub async fn run(
     let _ = to_server.send(ToServer::Accepted { session: session.clone() });
     let started = Instant::now();
     let joined = async {
-        let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
-        let e = transport::handshake(sink, stream, &core.cfg().keypair, false, controller_pubkey.as_deref()).await?;
-        serve(&core, &to_server, &session, &controller, Some(kind), server_perms, e, false).await
+        let keypair = core.cfg().keypair;
+        let pinned = controller_pubkey.as_deref();
+        // The controller comes over the relay, or over a direct path
+        // through the routers when one opens: whichever it starts on.
+        let relayed = async {
+            let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
+            transport::handshake(sink, stream, &keypair, false, pinned).await
+        };
+        let punched = async {
+            let (sink, stream) = crate::punch::host(&core, &to_server, &session).await.ok_or_else(|| anyhow!("no direct path"))?;
+            transport::handshake(sink, stream, &keypair, false, pinned).await
+        };
+        let (e, direct) = first_ok(relayed, punched).await?;
+        serve(&core, &to_server, &session, &controller, Some(kind), server_perms, e, direct).await
     };
     match joined.await {
         Ok(true) => {
@@ -69,6 +80,30 @@ pub async fn run(
     }
     core.state.lock().unwrap().incoming.retain(|i| i.session != session);
     core.changed();
+}
+
+/// The first of two ways in that works: `(relayed, false)` or `(punched,
+/// true)`. The relay's error wins when neither does.
+async fn first_ok<T>(relayed: impl std::future::Future<Output = Result<T>>, punched: impl std::future::Future<Output = Result<T>>) -> Result<(T, bool)> {
+    tokio::pin!(relayed);
+    tokio::pin!(punched);
+    let (mut relay_done, mut punch_done) = (false, false);
+    let mut relay_err = None;
+    loop {
+        tokio::select! {
+            r = &mut relayed, if !relay_done => match r {
+                Ok(e) => return Ok((e, false)),
+                Err(e) => { relay_done = true; relay_err = Some(e); }
+            },
+            r = &mut punched, if !punch_done => match r {
+                Ok(e) => return Ok((e, true)),
+                Err(_) => punch_done = true,
+            },
+        }
+        if relay_done && punch_done {
+            return Err(relay_err.unwrap_or_else(|| anyhow!("no way in")));
+        }
+    }
 }
 
 /// Returns Ok(true) when the session was authenticated.

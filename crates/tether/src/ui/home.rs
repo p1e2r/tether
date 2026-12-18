@@ -2106,7 +2106,15 @@ impl MainWindow {
                             cx.notify();
                         }),
                     ))
-                    .child(muted("Shows this computer in other people's Discovered tab, and lets them wake it up later.".into()));
+                    .child(muted("Shows this computer in other people's Discovered tab, and lets them wake it up later.".into()))
+                    .child(checkbox(t, "udp-punch", "Enable UDP hole punching", cfg.punch_on()).disabled(locked || m.allow_direct == Some(false)).on_change(
+                        cx.listener(|this, on: &CheckboxState, _, cx| {
+                            let on = *on == CheckboxState::Checked;
+                            this.core.update_cfg(|c| c.punch = on);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(muted("Tries a direct path to the other computer through both routers, so sessions skip the relay when it works. Falls back to the relay when it doesn't.".into()));
                 body = body.child(card).child(lan);
             }
             Section::Display => {

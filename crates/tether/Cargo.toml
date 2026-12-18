@@ -36,6 +36,10 @@ rpassword = "7"
 cpal = "0.18"
 opus = "0.4"
 raw-window-handle = "0.6"
+# Hole punching: QUIC over the punched UDP path (the session inside is still Noise).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18", features = ["pulseaudio"] }

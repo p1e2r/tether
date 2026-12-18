@@ -51,6 +51,7 @@ mod host;
 mod hostlock;
 mod input;
 mod lan;
+mod punch;
 mod privacy;
 mod recording;
 mod service;

@@ -72,6 +72,9 @@ pub struct Config {
     /// Answer "who's there?" from other tether apps on the local network.
     #[serde(default = "yes")]
     pub lan_discovery: bool,
+    /// Try a direct path through the routers (hole punching) before the relay.
+    #[serde(default = "yes")]
+    pub punch: bool,
     /// Device-login token for an account on the server (`tether login`).
     #[serde(default)]
     pub account_token: Option<String>,
@@ -358,6 +361,7 @@ impl Config {
                 ask_for_note: false,
                 new_window: false,
                 lan_discovery: true,
+                punch: true,
                 account_token: None,
                 account: None,
                 managed: Strategy::default(),
@@ -544,6 +548,12 @@ impl Config {
     }
 
     /// The LAN listener is on.
+    /// Hole punching, unless turned off here or by the admin's strategy
+    /// (relay only).
+    pub fn punch_on(&self) -> bool {
+        self.punch && self.managed.allow_direct != Some(false)
+    }
+
     pub fn direct_on(&self) -> bool {
         self.incoming_allowed() && self.direct_access && self.managed.allow_direct != Some(false)
     }

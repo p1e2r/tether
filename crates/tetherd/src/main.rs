@@ -19,6 +19,7 @@ mod assign;
 mod auth;
 mod db;
 mod geo;
+mod stun;
 mod idp;
 mod login;
 mod policy;
@@ -49,6 +50,11 @@ pub struct Config {
     /// When unset it is derived from each request's Host header.
     pub public_url: Option<String>,
     pub relay_secret: String,
+    /// UDP address of the STUN port for hole punching (`None`: off).
+    pub stun_bind: Option<SocketAddr>,
+    /// What devices are told about the STUN port: `host:port`, or `:port`
+    /// for the host they reached the server at.
+    pub stun_public: Option<String>,
 }
 
 pub struct AppState {
@@ -110,7 +116,7 @@ pub type Shared = Arc<AppState>;
 pub fn test_state() -> Shared {
     let data_dir = std::env::temp_dir().join(format!("tetherd-test-{}", tether_proto::crypto::random_token()));
     Arc::new(AppState {
-        cfg: Config { bind: SocketAddr::from(([127, 0, 0, 1], 0)), data_dir, public_url: None, relay_secret: "test".into() },
+        cfg: Config { bind: SocketAddr::from(([127, 0, 0, 1], 0)), data_dir, public_url: None, relay_secret: "test".into(), stun_bind: None, stun_public: None },
         db: db::Db::open(std::path::Path::new(":memory:")).unwrap(),
         hub: rendezvous::Hub::default(),
         relay: Arc::new(relay::Relay::default()),
@@ -142,11 +148,24 @@ fn load_config() -> anyhow::Result<Config> {
             }
         }
     };
+    let bind: SocketAddr = bind.parse()?;
+    // Hole punching: STUN on the same port number over UDP, unless set
+    // otherwise (`TETHER_STUN_BIND`, or `off`).
+    let stun_bind = match std::env::var("TETHER_STUN_BIND").ok().filter(|s| !s.is_empty()) {
+        Some(s) if s.eq_ignore_ascii_case("off") => None,
+        Some(s) => Some(s.parse().map_err(|_| anyhow::anyhow!("TETHER_STUN_BIND: {s:?} isn't an address like 0.0.0.0:21800"))?),
+        None => Some(bind),
+    };
+    let stun_public = stun_bind.map(|b| {
+        std::env::var("TETHER_STUN_ADDR").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!(":{}", b.port()))
+    });
     Ok(Config {
-        bind: bind.parse()?,
+        bind,
         data_dir,
         public_url: std::env::var("TETHER_PUBLIC_URL").ok().filter(|s| !s.is_empty()).map(|s| s.trim_end_matches('/').to_string()),
         relay_secret,
+        stun_bind,
+        stun_public,
     })
 }
 
@@ -280,6 +299,9 @@ async fn main() -> anyhow::Result<()> {
             watcher.geo.reload_if_changed();
         }
     });
+    if let Some(b) = st.cfg.stun_bind {
+        tokio::spawn(stun::serve(b));
+    }
     let app = Router::new()
         .route("/api/health", get(|| async { "ok" }))
         .route("/ws/rendezvous", get(rendezvous::ws_handler))

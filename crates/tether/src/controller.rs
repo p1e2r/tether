@@ -179,8 +179,26 @@ async fn run(
         };
         let (fp, changed) = trust(core, &target, &pubkey);
         emit(Event::Status("Connecting…".into()));
-        let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
-        let e = transport::handshake(sink, stream, &cfg.keypair, true, Some(&pubkey)).await?;
+        // A direct path through the routers first, then the relay.
+        let session = server_session.clone().unwrap_or_default();
+        let direct = match crate::punch::controller(core, &session).await {
+            Some((sink, stream)) => match tokio::time::timeout(Duration::from_secs(8), transport::handshake(sink, stream, &cfg.keypair, true, Some(&pubkey))).await {
+                Ok(Ok(e)) => Some(e),
+                Ok(Err(err)) => {
+                    info!("direct path: {err:#}; using the relay");
+                    None
+                }
+                Err(_) => None,
+            },
+            None => None,
+        };
+        let e = match direct {
+            Some(e) => e,
+            None => {
+                let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
+                transport::handshake(sink, stream, &cfg.keypair, true, Some(&pubkey)).await?
+            }
+        };
         (e, target, fp, changed)
     };
     let my_id = core.state.lock().unwrap().id.clone();

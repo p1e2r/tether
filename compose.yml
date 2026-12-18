@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     ports:
       - "21800:21800"
+      # UDP: helps two devices connect directly through NAT (hole punching).
+      - "21800:21800/udp"
     environment:
       # Set this when the server sits behind HTTPS, e.g. wss://remote.example.com
       TETHER_PUBLIC_URL: ""
