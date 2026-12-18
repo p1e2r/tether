@@ -224,6 +224,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v6
+        env:
+          # No build record artifact: the release job downloads artifacts.
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
           push: true
@@ -247,6 +250,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          # Only the app files; other jobs (like the server image's build
+          # record) can leave artifacts that aren't release files.
+          pattern: "{linux,windows,macos-*}"
           path: dist
           merge-multiple: true
       - name: Checksums
