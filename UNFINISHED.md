@@ -550,6 +550,8 @@ Added from RustDesk Pro in round 7:
 - [x] Two-step verification required per user: until it's set up the
       console shows only its setup, app and CLI logins are refused with a
       message, and the user can't turn it off.
+- [x] Log retention: Settings › General keeps the audit log for a number of
+      days (0 keeps everything); older entries are deleted every hour.
 
 Kept though RustDesk lacks them: the login lockout after wrong passwords
 (protects accounts), GitHub sign-in (asked for), and the CLI (tests use it).

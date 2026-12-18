@@ -68,6 +68,28 @@ pub struct AppState {
 
 impl AppState {
     /// Write an audit record; a failure is logged, never fatal.
+    /// Days the audit log is kept (0: forever), as RustDesk Pro's log
+    /// retention.
+    pub fn log_retention_days(&self) -> u32 {
+        self.db.setting("log_retention_days").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0)
+    }
+
+    /// Drop audit entries past the retention period.
+    pub fn prune_logs(&self) -> usize {
+        let days = self.log_retention_days();
+        if days == 0 {
+            return 0;
+        }
+        let before = now() as i64 - days as i64 * 86_400;
+        match self.db.prune_audit(before) {
+            Ok(n) => n,
+            Err(e) => {
+                error!("log retention: {e:#}");
+                0
+            }
+        }
+    }
+
     pub fn audit(&self, a: db::NewAudit) {
         if let Err(e) = self.db.audit(a) {
             error!("audit log: {e:#}");
@@ -229,6 +251,17 @@ async fn main() -> anyhow::Result<()> {
         web: webclient::Tickets::default(),
     });
     first_admin(&st)?;
+    let pruner = st.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            every.tick().await;
+            let n = pruner.prune_logs();
+            if n > 0 {
+                info!("log retention: removed {n} old audit entries");
+            }
+        }
+    });
     let app = Router::new()
         .route("/api/health", get(|| async { "ok" }))
         .route("/ws/rendezvous", get(rendezvous::ws_handler))

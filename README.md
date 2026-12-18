@@ -150,7 +150,8 @@ Nobody can become admin just by opening the console first.
 - **Sessions**: the sessions running now; Disconnect ends one at once.
 - **Audit log**: connections, file transfers, tunnels, alarms (wrong
   passwords, login lockouts, disconnected sessions) and console actions, with
-  search, dates and CSV export.
+  search, dates and CSV export. Settings › General sets how many days it is
+  kept (log retention; by default everything is kept).
 - **Users** (admins): add users (they choose their own password at the first
   login), change the role (admin or user), reset a password, require or turn
   off a user's two-step verification, log a user out everywhere (console and

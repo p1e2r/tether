@@ -850,6 +850,12 @@ impl Db {
 
     // --- audit log -------------------------------------------------------------------
 
+    /// Delete audit entries older than `before` (Unix seconds).
+    pub fn prune_audit(&self, before: i64) -> Result<usize> {
+        let c = self.0.lock().unwrap();
+        Ok(c.execute("DELETE FROM audit WHERE ts < ?1", [before])?)
+    }
+
     pub fn audit(&self, a: NewAudit) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute(

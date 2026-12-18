@@ -109,6 +109,19 @@ pub async fn general(State(st): State<Shared>, c: Console, headers: HeaderMap) -
                 }
             }
             div.card {
+                h3 { "Log retention" }
+                p.muted { "How long the audit log keeps connections, file transfers, alarms and console actions. Older entries are deleted every hour." }
+                form method="post" action="/settings/retention" {
+                    (view::csrf(&c.csrf))
+                    div.field {
+                        label for="lr" { "Days to keep" }
+                        input #lr type="number" name="days" min="0" max="3650" value=(st.log_retention_days());
+                        span.help { "0 keeps everything." }
+                    }
+                    div.row.end { button.btn type="submit" { "Save" } }
+                }
+            }
+            div.card {
                 h3 { "Ways to sign in" }
                 dl.kv {
                     dt { "Password" } dd { (on_off(true)) }
@@ -155,6 +168,29 @@ pub async fn general_save(State(st): State<Shared>, c: Console, axum::Form(f): F
     }
     audit(&st, &c, "settings_changed", format!("public web address: {}", if url.is_empty() { "(not set)" } else { &url }));
     flash_to(&st, &c, true, "Saved", "/settings")
+}
+
+pub async fn retention_save(State(st): State<Shared>, c: Console, axum::Form(f): Form) -> Response {
+    if let Some(r) = admins(&st, &c) {
+        return r;
+    }
+    if let Err(r) = check_csrf(&c, &f) {
+        return r;
+    }
+    let Ok(days) = field(&f, "days").trim().parse::<u32>() else {
+        return flash_to(&st, &c, false, "Days is a whole number, 0 to keep everything", "/settings");
+    };
+    if days > 3650 {
+        return flash_to(&st, &c, false, "Up to 3650 days (10 years)", "/settings");
+    }
+    let v = days.to_string();
+    if st.db.set_setting("log_retention_days", Some(v.as_str()).filter(|_| days > 0)).is_err() {
+        return flash_to(&st, &c, false, "The server couldn't save it", "/settings");
+    }
+    audit(&st, &c, "settings_changed", if days == 0 { "log retention: keep everything".into() } else { format!("log retention: {days} days") });
+    let gone = st.prune_logs();
+    let msg = if gone > 0 { format!("Saved; {gone} older entries were deleted") } else { "Saved".into() };
+    flash_to(&st, &c, true, &msg, "/settings")
 }
 
 // --- single sign-on ---------------------------------------------------------------------

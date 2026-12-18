@@ -336,4 +336,20 @@ mod tests {
         set_require_2fa(&st, &a, uid, false).unwrap();
         assert!(!st.db.user(uid).unwrap().unwrap().require_2fa);
     }
+
+    #[test]
+    fn log_retention() {
+        let st = crate::test_state();
+        let old = crate::now() as i64 - 40 * 86_400;
+        {
+            let c = st.db.0.lock().unwrap();
+            c.execute("INSERT INTO audit (ts, category, action) VALUES (?1, 'conn', 'old')", [old]).unwrap();
+        }
+        st.audit(crate::db::NewAudit { category: "conn", action: "new".into(), ..Default::default() });
+        assert_eq!(st.prune_logs(), 0, "keeps everything by default");
+        st.db.set_setting("log_retention_days", Some("30")).unwrap();
+        assert_eq!(st.log_retention_days(), 30);
+        assert_eq!(st.prune_logs(), 1);
+        assert_eq!(st.prune_logs(), 0);
+    }
 }
