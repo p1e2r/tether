@@ -200,9 +200,10 @@ impl FromRequestParts<Shared> for Console {
 
 pub type Form = axum::Form<HashMap<String, String>>;
 
-/// A form field, trimmed of nothing; "" when missing.
+/// A form field, untrimmed; empty when missing. Callers check what they
+/// need (a missing password is refused by the length checks in auth).
 pub fn field<'a>(f: &'a HashMap<String, String>, k: &str) -> &'a str {
-    f.get(k).map(String::as_str).unwrap_or("")
+    f.get(k).map(String::as_str).unwrap_or_default()
 }
 
 /// Refuse a POST whose CSRF token doesn't match the session's.
