@@ -473,4 +473,11 @@ pub const T: &[(&str, &str)] = &[
     ("Wrong code", "コードが違います"),
     ("Wrong password", "パスワードが違います"),
     ("{0} days left", "残り {0} 日"),
+    ("Connections to the server and relays go through {0}.", "サーバーとリレーへの接続は {0} を経由します。"),
+    ("Proxy", "プロキシ"),
+    ("Proxy removed", "プロキシを削除しました"),
+    ("Proxy saved", "プロキシを保存しました"),
+    ("Reach the server and relays through a SOCKS5 or HTTP proxy.", "SOCKS5 または HTTP プロキシ経由でサーバーとリレーに接続します。"),
+    ("Use socks5://host:port or http://host:port", "socks5://host:port または http://host:port の形式で入力してください"),
+    ("User name", "ユーザー名"),
 ];

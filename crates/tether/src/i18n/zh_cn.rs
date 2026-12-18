@@ -473,4 +473,11 @@ pub const T: &[(&str, &str)] = &[
     ("Wrong code", "验证码错误"),
     ("Wrong password", "密码错误"),
     ("{0} days left", "剩余 {0} 天"),
+    ("Connections to the server and relays go through {0}.", "与服务器和中继的连接经由 {0}。"),
+    ("Proxy", "代理"),
+    ("Proxy removed", "已删除代理"),
+    ("Proxy saved", "已保存代理"),
+    ("Reach the server and relays through a SOCKS5 or HTTP proxy.", "通过 SOCKS5 或 HTTP 代理连接服务器和中继。"),
+    ("Use socks5://host:port or http://host:port", "请使用 socks5://host:port 或 http://host:port"),
+    ("User name", "用户名"),
 ];

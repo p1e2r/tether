@@ -473,4 +473,11 @@ pub const T: &[(&str, &str)] = &[
     ("Wrong code", "Kode salah"),
     ("Wrong password", "Kata sandi salah"),
     ("{0} days left", "{0} hari lagi"),
+    ("Connections to the server and relays go through {0}.", "Koneksi ke server dan relay melalui {0}."),
+    ("Proxy", "Proksi"),
+    ("Proxy removed", "Proksi dihapus"),
+    ("Proxy saved", "Proksi disimpan"),
+    ("Reach the server and relays through a SOCKS5 or HTTP proxy.", "Jangkau server dan relay melalui proksi SOCKS5 atau HTTP."),
+    ("Use socks5://host:port or http://host:port", "Gunakan socks5://host:port atau http://host:port"),
+    ("User name", "Nama pengguna"),
 ];

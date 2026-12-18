@@ -145,6 +145,9 @@ pub struct Config {
     /// Devices that don't need a code for a while.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted: Vec<TrustedDevice>,
+    /// Reach the server and relays through this proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxySetting>,
 }
 
 fn six() -> u8 {
@@ -292,6 +295,51 @@ pub struct Peer {
 pub struct SavedPassword {
     pub salt: Vec<u8>,
     pub verifier: Vec<u8>,
+}
+
+/// A SOCKS5 or HTTP proxy for the connection to the server, as in
+/// RustDesk's network settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxySetting {
+    #[serde(default)]
+    pub http: bool,
+    /// `host:port`
+    pub addr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pass: String,
+}
+
+impl ProxySetting {
+    /// Read `socks5://user:pass@host:port`, `http://host:port` or a bare
+    /// `host:port` (SOCKS5).
+    pub fn parse(s: &str, user: &str, pass: &str) -> Option<Self> {
+        let s = s.trim().trim_end_matches('/');
+        let (http, rest) = match s.split_once("://") {
+            Some(("http", r)) => (true, r),
+            Some(("socks5" | "socks5h" | "socks", r)) => (false, r),
+            Some(_) => return None,
+            None => (false, s),
+        };
+        let (cred, addr) = rest.rsplit_once('@').map_or((None, rest), |(c, a)| (Some(c), a));
+        let (port_ok, host_ok) = match addr.rsplit_once(':') {
+            Some((h, p)) => (p.parse::<u16>().is_ok_and(|p| p > 0), !h.is_empty()),
+            None => (false, false),
+        };
+        if !port_ok || !host_ok || addr.contains(char::is_whitespace) {
+            return None;
+        }
+        let (u, p) = match cred.and_then(|c| c.split_once(':')) {
+            Some((u, p)) => (u.to_string(), p.to_string()),
+            None => (cred.unwrap_or(user).to_string(), pass.to_string()),
+        };
+        Some(Self { http, addr: addr.into(), user: if u.is_empty() { user.into() } else { u }, pass: if p.is_empty() { pass.into() } else { p } })
+    }
+
+    pub fn url(&self) -> String {
+        format!("{}://{}", if self.http { "http" } else { "socks5" }, self.addr)
+    }
 }
 
 /// How long a trusted device skips the two-step check, as in RustDesk.
@@ -568,6 +616,7 @@ impl Config {
             two_factor: None,
             two_factor_step: 0,
             trusted: Vec::new(),
+            proxy: None,
             },
         };
         if let Err(e) = apply_provision(&mut cfg, prov) {
@@ -795,6 +844,16 @@ impl Config {
         }
     }
 
+    /// The proxy for the transport layer, if one is set.
+    pub fn proxy(&self) -> Option<tether_proto::transport::Proxy> {
+        self.proxy.as_ref().map(|p| tether_proto::transport::Proxy {
+            kind: if p.http { tether_proto::transport::ProxyKind::Http } else { tether_proto::transport::ProxyKind::Socks5 },
+            addr: p.addr.clone(),
+            user: p.user.clone(),
+            pass: p.pass.clone(),
+        })
+    }
+
     /// The device with this key needn't give a code.
     pub fn is_trusted(&self, key: &[u8], now: u64) -> bool {
         let key = hex::encode(key);
@@ -1007,6 +1066,18 @@ mod book_tests {
         assert!(c.settings_pin.is_none());
         let d = tether_proto::crypto::random_digits(10);
         assert!(d.len() == 10 && d.bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn proxy_addresses() {
+        let p = ProxySetting::parse("socks5://me:pw@10.0.0.1:1080", "", "").unwrap();
+        assert_eq!((p.http, p.addr.as_str(), p.user.as_str(), p.pass.as_str()), (false, "10.0.0.1:1080", "me", "pw"));
+        let p = ProxySetting::parse("http://proxy.lan:3128/", "u", "p").unwrap();
+        assert_eq!((p.http, p.addr.as_str(), p.user.as_str(), p.pass.as_str()), (true, "proxy.lan:3128", "u", "p"));
+        assert_eq!(ProxySetting::parse("127.0.0.1:9050", "", "").unwrap().url(), "socks5://127.0.0.1:9050");
+        assert!(ProxySetting::parse("ftp://x:1", "", "").is_none());
+        assert!(ProxySetting::parse("host", "", "").is_none());
+        assert!(ProxySetting::parse("host:0", "", "").is_none());
     }
 
     #[test]

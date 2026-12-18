@@ -473,4 +473,11 @@ pub const T: &[(&str, &str)] = &[
     ("Wrong code", "Yanlış kod"),
     ("Wrong password", "Yanlış parola"),
     ("{0} days left", "{0} gün kaldı"),
+    ("Connections to the server and relays go through {0}.", "Sunucu ve aktarıcı bağlantıları {0} üzerinden geçer."),
+    ("Proxy", "Vekil sunucu"),
+    ("Proxy removed", "Vekil sunucu kaldırıldı"),
+    ("Proxy saved", "Vekil sunucu kaydedildi"),
+    ("Reach the server and relays through a SOCKS5 or HTTP proxy.", "Sunucuya ve aktarıcılara bir SOCKS5 veya HTTP vekil sunucusu üzerinden ulaş."),
+    ("Use socks5://host:port or http://host:port", "socks5://host:port veya http://host:port kullanın"),
+    ("User name", "Kullanıcı adı"),
 ];

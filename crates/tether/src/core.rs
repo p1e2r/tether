@@ -219,6 +219,7 @@ impl Core {
     /// `host`: register as this computer and answer incoming sessions; else
     /// only connect out (another process on this computer is the host).
     pub fn start_as(cfg: Config, rt: tokio::runtime::Handle, host: bool) -> CoreRef {
+        transport::set_proxy(cfg.proxy());
         let core = Arc::new(Core {
             state: Mutex::new(State {
                 id: cfg.last_id.clone(),
@@ -282,7 +283,13 @@ impl Core {
     pub fn update_cfg(&self, f: impl FnOnce(&mut Config)) {
         let mut st = self.state.lock().unwrap();
         let old = (st.cfg.otp_length(), st.cfg.otp_digits);
+        let old_proxy = st.cfg.proxy();
         f(&mut st.cfg);
+        let new_proxy = st.cfg.proxy();
+        if new_proxy != old_proxy {
+            transport::set_proxy(new_proxy);
+            self.reconnect.notify_waiters();
+        }
         // A new length or kind of one-time password takes effect at once.
         if (st.cfg.otp_length(), st.cfg.otp_digits) != old {
             st.otp = otp(&st.cfg);

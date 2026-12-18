@@ -473,4 +473,11 @@ pub const T: &[(&str, &str)] = &[
     ("Wrong code", "잘못된 코드"),
     ("Wrong password", "잘못된 비밀번호"),
     ("{0} days left", "{0}일 남음"),
+    ("Connections to the server and relays go through {0}.", "서버와 릴레이 연결은 {0}을(를) 거칩니다."),
+    ("Proxy", "프록시"),
+    ("Proxy removed", "프록시를 삭제했습니다"),
+    ("Proxy saved", "프록시를 저장했습니다"),
+    ("Reach the server and relays through a SOCKS5 or HTTP proxy.", "SOCKS5 또는 HTTP 프록시를 통해 서버와 릴레이에 연결합니다."),
+    ("Use socks5://host:port or http://host:port", "socks5://host:port 또는 http://host:port 형식을 쓰세요"),
+    ("User name", "사용자 이름"),
 ];

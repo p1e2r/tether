@@ -473,4 +473,11 @@ pub const T: &[(&str, &str)] = &[
     ("Wrong code", "Código incorreto"),
     ("Wrong password", "Senha incorreta"),
     ("{0} days left", "faltam {0} dias"),
+    ("Connections to the server and relays go through {0}.", "As conexões com o servidor e os relays passam por {0}."),
+    ("Proxy", "Proxy"),
+    ("Proxy removed", "Proxy removido"),
+    ("Proxy saved", "Proxy salvo"),
+    ("Reach the server and relays through a SOCKS5 or HTTP proxy.", "Alcance o servidor e os relays por um proxy SOCKS5 ou HTTP."),
+    ("Use socks5://host:port or http://host:port", "Use socks5://host:port ou http://host:port"),
+    ("User name", "Nome de usuário"),
 ];

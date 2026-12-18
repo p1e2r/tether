@@ -117,6 +117,9 @@ pub struct MainWindow {
     /// The secret being set up for the two-step check, until a code confirms it.
     tfa_secret: Option<String>,
     tfa_code: Entity<TextField>,
+    proxy_addr: Entity<TextField>,
+    proxy_user: Entity<TextField>,
+    proxy_pass: Entity<TextField>,
     whitelist: Entity<TextField>,
     rename: Entity<TextField>,
     search: Entity<TextField>,
@@ -181,6 +184,14 @@ impl MainWindow {
         let pin2 = cx.new(|cx| TextField::new(n_("Confirm PIN"), true, cx));
         let default_pw = cx.new(|cx| TextField::new(n_("Password"), true, cx));
         let tfa_code = cx.new(|cx| TextField::new(n_("6-digit code"), false, cx));
+        let proxy_addr = cx.new(|cx| TextField::new("socks5://127.0.0.1:1080", false, cx).mono());
+        let proxy_user = cx.new(|cx| TextField::new(n_("User name"), false, cx));
+        let proxy_pass = cx.new(|cx| TextField::new(n_("Password"), true, cx));
+        if let Some(p) = core.cfg().proxy {
+            proxy_addr.update(cx, |f, cx| f.set(p.url(), cx));
+            proxy_user.update(cx, |f, cx| f.set(p.user, cx));
+            proxy_pass.update(cx, |f, cx| f.set(p.pass, cx));
+        }
         let pin_unlock = cx.new(|cx| TextField::new(n_("PIN"), true, cx));
         cx.subscribe_in(&pin_unlock, window, |this, _, _: &Submit, _, cx| this.unlock(cx)).detach();
         let whitelist = cx.new(|cx| TextField::new("192.168.1.0/24, 10.0.0.5", false, cx).mono());
@@ -221,6 +232,9 @@ impl MainWindow {
             default_pw,
             tfa_secret: None,
             tfa_code,
+            proxy_addr,
+            proxy_user,
+            proxy_pass,
             pin_unlock,
             unlocked: false,
             whitelist,
@@ -2482,7 +2496,47 @@ impl MainWindow {
                         }),
                     ))
                     .child(muted(tr("Tries a direct path to the other computer through both routers, so sessions skip the relay when it works. Falls back to the relay when it doesn't.").into()));
-                body = body.child(card).child(lan);
+                let proxy = Self::card(t, tr("Proxy"))
+                    .child(muted(
+                        match &cfg.proxy {
+                            Some(p) => trf("Connections to the server and relays go through {0}.", &[&p.url()]),
+                            None => tr("Reach the server and relays through a SOCKS5 or HTTP proxy.").to_string(),
+                        }
+                        .into(),
+                    ))
+                    .child(self.proxy_addr.clone())
+                    .child(div().flex().gap_2().child(div().flex_1().child(self.proxy_user.clone())).child(div().flex_1().child(self.proxy_pass.clone())))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .when(cfg.proxy.is_some(), |d| {
+                                d.child(button(t, "proxy-off", tr("Remove"), Btn::Outline).disabled(locked).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.core.update_cfg(|c| c.proxy = None);
+                                    for f in [&this.proxy_addr, &this.proxy_user, &this.proxy_pass] {
+                                        f.update(cx, |f, cx| f.set("", cx));
+                                    }
+                                    this.toast(tr("Proxy removed"), cx);
+                                })))
+                            })
+                            .child(button(t, "proxy-save", tr("Apply"), Btn::Primary).disabled(locked).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let (a, u, p) = (this.proxy_addr.read(cx).text.clone(), this.proxy_user.read(cx).text.clone(), this.proxy_pass.read(cx).text.clone());
+                                if a.trim().is_empty() {
+                                    this.core.update_cfg(|c| c.proxy = None);
+                                    this.toast(tr("Proxy removed"), cx);
+                                    return;
+                                }
+                                match crate::config::ProxySetting::parse(&a, u.trim(), &p) {
+                                    Some(px) => {
+                                        this.core.update_cfg(|c| c.proxy = Some(px));
+                                        this.toast(tr("Proxy saved"), cx);
+                                    }
+                                    None => this.toast(tr("Use socks5://host:port or http://host:port"), cx),
+                                }
+                            }))),
+                    );
+                body = body.child(card).child(lan).child(proxy);
             }
             Section::Display => {
                 let mut card = Self::card(t, tr("Default image quality"));
