@@ -15,7 +15,6 @@ use crate::{
     core::{CoreRef, Link},
 };
 use crate::i18n::{n_, tr, trf};
-use futures::channel::mpsc;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FontWeight, Render, SharedString, TitlebarOptions, Window,
     WindowBounds, WindowOptions, div, point, prelude::*, px, size,
@@ -177,8 +176,7 @@ impl HasMenu for MainWindow {
 }
 
 impl MainWindow {
-    pub fn new(core: CoreRef, wake: mpsc::UnboundedReceiver<()>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        super::spawn_wake(wake, cx, Self::poll);
+    pub fn new(core: CoreRef, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let connect_id = cx.new(|cx| TextField::new(n_("Enter Remote ID"), false, cx).big());
         let server = cx.new(|cx| TextField::new("wss://remote.example.com", false, cx).mono());
         let perm = cx.new(|cx| TextField::new(n_("Password"), true, cx));
@@ -628,14 +626,8 @@ impl MainWindow {
         cx.notify();
     }
 
-    fn poll(&mut self, cx: &mut Context<Self>) {
-        self.sync_cm(cx);
-        // A computer we were controlling asked us to switch sides: it gets
-        // to control this one, with the one-time token it was handed.
-        let switches = std::mem::take(&mut self.core.state.lock().unwrap().switch_out);
-        for (id, token) in switches {
-            super::open_session(cx, id, token, SessionKind::Control);
-        }
+    /// The core changed (the app's wake loop calls this while the window is open).
+    pub(super) fn poll(&mut self, cx: &mut Context<Self>) {
         let (notice, personal) = {
             let mut st = self.core.state.lock().unwrap();
             (st.books.notice.take(), st.books.personal().map(|b| b.id))
@@ -753,61 +745,6 @@ impl MainWindow {
             items.push(if n == 0 { item.divider() } else { item });
         }
         self.menu = Some(Menu { at, items });
-    }
-
-    /// Show the connection window while someone is connected or asking.
-    fn sync_cm(&mut self, cx: &mut App) {
-        let busy = {
-            let st = self.core.state.lock().unwrap();
-            !st.asks.is_empty() || !st.incoming.is_empty()
-        };
-        if cx.global::<Windows>().cm_opening {
-            return;
-        }
-        let open = cx.global::<Windows>().cm;
-        match (busy, open) {
-            (true, Some(h)) => {
-                if h.update(cx, |_, _, cx| cx.notify()).is_err() {
-                    cx.global_mut::<Windows>().cm = None;
-                    self.sync_cm(cx);
-                }
-            }
-            (true, None) => {
-                let (w, h) = (320., 600.);
-                let bounds = match cx.primary_display() {
-                    Some(d) => {
-                        let b = d.bounds();
-                        Bounds::new(point(b.origin.x + b.size.width - px(w + 24.), b.origin.y + b.size.height - px(h + 64.)), size(px(w), px(h)))
-                    }
-                    None => Bounds::centered(None, size(px(w), px(h)), cx),
-                };
-                let core = self.core.clone();
-                let task = cx.open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        titlebar: Some(TitlebarOptions { title: Some(trf("{0}: Connection", &[&brand::name()]).into()), ..Default::default() }),
-                        window_min_size: Some(size(px(280.), px(420.))),
-                        ..Default::default()
-                    },
-                    move |window, cx| cx.new(|cx| super::cm::CmWindow::new(core, window, cx)),
-                );
-                // Mark it as opening so a second wake doesn't open another.
-                cx.global_mut::<Windows>().cm_opening = true;
-                cx.spawn(async move |cx| {
-                    let h = task.await.ok();
-                    let _ = cx.update_global::<Windows, _>(|w, _| {
-                        w.cm = h;
-                        w.cm_opening = false;
-                    });
-                })
-                .detach();
-            }
-            (false, Some(h)) => {
-                let _ = h.update(cx, |_, window, _| window.remove_window());
-                cx.global_mut::<Windows>().cm = None;
-            }
-            (false, None) => {}
-        }
     }
 
     /// Unlock the security settings with the PIN typed.
@@ -3125,4 +3062,59 @@ fn qr_code(data: &str) -> Div {
         grid = grid.child(row);
     }
     grid
+}
+
+/// Show the connection window while someone is connected or asking.
+pub(super) fn sync_cm(core: &CoreRef, cx: &mut App) {
+    let busy = {
+        let st = core.state.lock().unwrap();
+        !st.asks.is_empty() || !st.incoming.is_empty()
+    };
+    if cx.global::<Windows>().cm_opening {
+        return;
+    }
+    let open = cx.global::<Windows>().cm;
+    match (busy, open) {
+        (true, Some(h)) => {
+            if h.update(cx, |_, _, cx| cx.notify()).is_err() {
+                cx.global_mut::<Windows>().cm = None;
+                sync_cm(core, cx);
+            }
+        }
+        (true, None) => {
+            let (w, h) = (320., 600.);
+            let bounds = match cx.primary_display() {
+                Some(d) => {
+                    let b = d.bounds();
+                    Bounds::new(point(b.origin.x + b.size.width - px(w + 24.), b.origin.y + b.size.height - px(h + 64.)), size(px(w), px(h)))
+                }
+                None => Bounds::centered(None, size(px(w), px(h)), cx),
+            };
+            let core = core.clone();
+            let task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions { title: Some(trf("{0}: Connection", &[&brand::name()]).into()), ..Default::default() }),
+                    window_min_size: Some(size(px(280.), px(420.))),
+                    ..Default::default()
+                },
+                move |window, cx| cx.new(|cx| super::cm::CmWindow::new(core, window, cx)),
+            );
+            // Mark it as opening so a second wake doesn't open another.
+            cx.global_mut::<Windows>().cm_opening = true;
+            cx.spawn(async move |cx| {
+                let h = task.await.ok();
+                let _ = cx.update_global::<Windows, _>(|w, _| {
+                    w.cm = h;
+                    w.cm_opening = false;
+                });
+            })
+            .detach();
+        }
+        (false, Some(h)) => {
+            let _ = h.update(cx, |_, window, _| window.remove_window());
+            cx.global_mut::<Windows>().cm = None;
+        }
+        (false, None) => {}
+    }
 }
