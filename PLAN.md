@@ -32,9 +32,9 @@ which it gets from the server, and shows its fingerprint.
 - [x] End-to-end encryption with key pinning
 - [x] Screen sharing (changed-tile JPEG streaming, adaptive flow control)
 - [x] Mouse and keyboard control
-- [ ] Multiple monitors
+- [x] Multiple monitors
 - [x] View-only sessions
-- [ ] Quality and frame rate settings
+- [x] Quality and frame rate settings
 - [x] Relay fallback that works through NAT and firewalls
 - [x] Direct LAN connections
 - [x] LAN discovery
@@ -105,7 +105,7 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
       generator, web client, recording, audio, privacy mode, service install.
 - [x] **Web client upgrade**: screens, chat, files and clipboard in the
       browser client.
-- [ ] **Round 7, RustDesk only**: drop what RustDesk doesn't have (LDAP group
+- [x] **Round 7, RustDesk only**: drop what RustDesk doesn't have (LDAP group
       mapping and admins group, switching users to LDAP, LDAP auto-create
       switch, preauthorized sessions, a separate chat permission, remote log
       out). Add RustDesk Pro's smaller pieces: invite by email, force logout,
