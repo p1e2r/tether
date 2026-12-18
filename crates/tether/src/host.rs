@@ -313,6 +313,40 @@ async fn serve(
     if !admitted {
         return Ok(false);
     }
+    // Linux headless: no desktop to share, so the person connecting signs in
+    // to an account here and its desktop starts on a virtual display.
+    #[cfg(target_os = "linux")]
+    if matches!(kind, SessionKind::Control | SessionKind::View) && crate::headless::allowed(&cfg) && crate::headless::no_desktop() {
+        let mut error = None;
+        let mut started = false;
+        for _ in 0..MAX_TRIES {
+            e.tx.send(&Msg::LinuxLoginNeeded { error: error.take() }).await?;
+            let Some(Msg::LinuxLogin { user, password }) = recv_timeout(&mut e.rx, 120).await? else {
+                e.tx.send(&refuse("no Linux account was given")).await?;
+                return Ok(false);
+            };
+            let who_signs = user.clone();
+            match tokio::task::spawn_blocking(move || crate::headless::login(&user, &password)).await? {
+                Ok(shown) => {
+                    info!("{who} signed in to {who_signs} on {shown}");
+                    // The whole host shares this display from now on.
+                    std::env::set_var("DISPLAY", &shown);
+                    how.push("linux_login");
+                    started = true;
+                    break;
+                }
+                Err(err) => {
+                    info!("{who}: Linux sign-in to {who_signs} failed: {err}");
+                    core.state.lock().unwrap().failures.push(Instant::now());
+                    error = Some(err.to_string());
+                }
+            }
+        }
+        if !started {
+            e.tx.send(&refuse("couldn't sign in to that Linux account")).await?;
+            return Ok(false);
+        }
+    }
 
     let displays = if kind == SessionKind::Camera { tokio::task::spawn_blocking(crate::camera::list).await? } else if wayland_screen() { Vec::new() } else { capture::displays() };
     if kind == SessionKind::Camera && displays.is_empty() {

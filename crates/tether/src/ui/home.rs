@@ -1448,6 +1448,13 @@ impl MainWindow {
                     let id = id.clone();
                     move |this: &mut Self, _, cx| super::open_session(cx, id.clone(), this.book_password(&id), SessionKind::Terminal)
                 }),
+                MenuItem::new(tr("RDP"), {
+                    let id = id.clone();
+                    move |this: &mut Self, _, cx| {
+                        super::tunnels::RDP_NEXT.lock().unwrap().push(id.clone());
+                        super::open_session(cx, id.clone(), this.book_password(&id), SessionKind::Tunnel)
+                    }
+                }),
                 MenuItem::new(tr("View camera"), {
                     let id = id.clone();
                     move |this: &mut Self, _, cx| super::open_session(cx, id.clone(), this.book_password(&id), SessionKind::Camera)
@@ -1471,6 +1478,12 @@ impl MainWindow {
                 MenuItem::new(tr("Remove"), move |this: &mut Self, _, _| this.dialog = Some(Dialog::Remove(f.clone()))).danger(),
             ],
         });
+        // As RustDesk, RDP only to a Windows computer (or one not seen yet).
+        if !(known.os.is_empty() || known.os == "windows") {
+            if let Some(m) = self.menu.as_mut() {
+                m.items.retain(|i| i.label.as_ref() != tr("RDP"));
+            }
+        }
         let (w, book, writable) = self.shown_book();
         let book_label = if w == Which::Local { tr("Add to address book").to_string() } else { trf("Add to \"{0}\"", &[&self.book_name(w)]) };
         let items = &mut self.menu.as_mut().unwrap().items;
@@ -2483,6 +2496,18 @@ impl MainWindow {
                                 cx.notify();
                             })),
                     )
+                    // RustDesk's "Allow Linux headless" (it works for the system service).
+                    .when(cfg!(target_os = "linux"), |d| {
+                        d.child(
+                            checkbox(t, "linux-headless", tr("Allow Linux headless: with no desktop running, people who connect sign in to an account here"), cfg.linux_headless)
+                                .disabled(locked || cfg.option_fixed("allow-linux-headless").is_some())
+                                .on_change(cx.listener(|this, on: &CheckboxState, _, cx| {
+                                    let on = *on == CheckboxState::Checked;
+                                    this.core.update_cfg(|c| c.linux_headless = on);
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         checkbox(t, "idle-close", tr("Close a session after the other side is inactive"), cfg.idle_minutes > 0)
                             .disabled(locked)
@@ -2917,6 +2942,32 @@ impl MainWindow {
                 );
             }
         }
+        // As RustDesk: while someone controls this computer, its settings
+        // can't be changed (by them) unless it lets them change its settings.
+        let locked_by_peer = self.core.state.lock().unwrap().incoming.iter().any(|i| i.kind == SessionKind::Control && !i.perms.lock().unwrap().remote_config);
+        let body = div().relative().flex_1().min_w_0().h_full().child(body.size_full()).when(locked_by_peer, |d| {
+            d.child(
+                div()
+                    .id("settings-locked")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(ca(0x000000, 0x52))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .max_w(px(360.))
+                            .p_4()
+                            .rounded(px(12.))
+                            .bg(c(t.surface_high))
+                            .text_size(px(font::BODY_MEDIUM))
+                            .text_color(c(t.text))
+                            .child(tr("Settings can't be changed while someone controls this computer. Allow them to change this computer's settings to unlock them.")),
+                    ),
+            )
+        });
         div().flex_1().min_h_0().flex().flex_row().child(nav).child(div().w(px(1.)).h_full().bg(c(t.border))).child(body).into_any_element()
     }
 

@@ -656,6 +656,17 @@ pub enum Msg {
         name: String,
         data: Vec<u8>,
     },
+    /// Host -> controller, after the password: no desktop is running on this
+    /// Linux computer, so sign in to an account here to start one (RustDesk's
+    /// Linux headless). `error` after a try that failed.
+    LinuxLoginNeeded {
+        error: Option<String>,
+    },
+    /// Controller -> host: the Linux account to sign in to.
+    LinuxLogin {
+        user: String,
+        password: String,
+    },
 }
 
 /// Sound in sessions: Opus at this rate, in frames of this many samples per channel.

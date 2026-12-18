@@ -49,6 +49,8 @@ pub struct NeedPassword {
     error: Option<String>,
     /// The two-step check: the box takes a code from an authenticator app.
     code: bool,
+    /// Linux headless: a user name and password for an account there.
+    linux: bool,
 }
 
 pub struct Session {
@@ -61,6 +63,8 @@ pub struct Session {
     closed: Option<String>,
     need_pw: Option<NeedPassword>,
     pw_field: Entity<TextField>,
+    /// Linux headless: the account's user name.
+    user_field: Entity<TextField>,
     /// Remote screen in BGRA, as GPUI wants it.
     pixels: Vec<u8>,
     size: (usize, usize),
@@ -256,8 +260,9 @@ impl Session {
                     });
                 }
             }
-            Event::NeedPassword { waiting, error } => self.need_pw = Some(NeedPassword { waiting, error, code: false }),
-            Event::NeedCode { error } => self.need_pw = Some(NeedPassword { waiting: false, error, code: true }),
+            Event::NeedPassword { waiting, error } => self.need_pw = Some(NeedPassword { waiting, error, code: false, linux: false }),
+            Event::NeedCode { error } => self.need_pw = Some(NeedPassword { waiting: false, error, code: true, linux: false }),
+            Event::NeedLinuxLogin { error } => self.need_pw = Some(NeedPassword { waiting: false, error, code: false, linux: true }),
             Event::Perms(p) => self.perms = p,
             Event::Connected { displays, perms, info, key_changed, session, .. } => {
                 let back = self.restarting.take().is_some();
@@ -284,6 +289,10 @@ impl Session {
                 self.info = info;
                 self.key_changed = key_changed;
                 self.status.clear();
+                // RustDesk's RDP item: forward a free port to Remote Desktop.
+                if self.perms.tunnel && self.tunnel.as_ref().is_some_and(|v| v.rdp && v.rows.is_empty()) {
+                    let _ = self.handle.tunnels.send(crate::controller::TunnelCmd::Add(crate::tunnel::Forward { local_port: 0, host: "localhost".into(), port: super::tunnels::RDP_PORT }));
+                }
                 if !matches!(self.kind, SessionKind::FileTransfer | SessionKind::Tunnel) {
                     let (quality, fps) = self.quality.preset();
                     self.send(Msg::SetQuality { quality, fps });
@@ -363,7 +372,14 @@ impl Session {
             }
             Event::Forward { fwd, bound, error } => {
                 if let Some(v) = self.tunnel.as_mut() {
+                    let rdp = v.rdp && fwd.port == super::tunnels::RDP_PORT && fwd.host == "localhost";
                     v.on_forward(fwd, bound, error);
+                    if let (true, Some(port)) = (rdp, bound) {
+                        v.rdp = false;
+                        if let Err(e) = super::tunnels::launch_rdp(port) {
+                            v.error = Some(e);
+                        }
+                    }
                 }
             }
             Event::Tunnels(n) => {
@@ -849,7 +865,7 @@ impl RemoteWindow {
         });
         self.next_sid += 1;
         let sid = self.next_sid;
-        let (chat_input, note_field, pw_field) = self.session_fields(sid, window, cx);
+        let (chat_input, note_field, pw_field, user_field) = self.session_fields(sid, window, cx);
         let files = (kind == SessionKind::FileTransfer).then(|| {
             let input = cx.new(|cx| TextField::new(n_("Folder name"), false, cx));
             cx.subscribe_in(&input, window, move |this, field, _: &Submit, _, cx| {
@@ -866,7 +882,15 @@ impl RemoteWindow {
             .detach();
             FilesView::new(None, input)
         });
-        let tunnel = (kind == SessionKind::Tunnel).then(|| TunnelView::new(cx));
+        let tunnel = (kind == SessionKind::Tunnel).then(|| {
+            let mut v = TunnelView::new(cx);
+            let mut next = super::tunnels::RDP_NEXT.lock().unwrap();
+            if let Some(n) = next.iter().position(|t| *t == target) {
+                next.remove(n);
+                v.rdp = true;
+            }
+            v
+        });
         let term = (kind == SessionKind::Terminal).then(TermView::new);
         let s = Session {
             target,
@@ -878,6 +902,7 @@ impl RemoteWindow {
             closed: None,
             need_pw: None,
             pw_field,
+            user_field,
             pixels: vec![],
             size: (0, 0),
             dirty: false,
@@ -960,7 +985,7 @@ impl RemoteWindow {
     }
 
     /// A session's text fields, answering in this window.
-    fn session_fields(&mut self, sid: u64, window: &mut Window, cx: &mut Context<Self>) -> (Entity<TextField>, Entity<TextField>, Entity<TextField>) {
+    fn session_fields(&mut self, sid: u64, window: &mut Window, cx: &mut Context<Self>) -> (Entity<TextField>, Entity<TextField>, Entity<TextField>, Entity<TextField>) {
         let chat_input = cx.new(|cx| TextField::new(n_("Type a message"), false, cx));
         cx.subscribe_in(&chat_input, window, move |this, field, _: &Submit, _, cx| {
             let text = field.update(cx, |f, cx| f.take(cx)).trim().to_string();
@@ -978,18 +1003,27 @@ impl RemoteWindow {
         cx.subscribe_in(&note_field, window, move |this, _, _: &Submit, window, cx| this.save_note(sid, true, window, cx)).detach();
         let pw_field = cx.new(|cx| TextField::new(n_("Password"), true, cx));
         cx.subscribe_in(&pw_field, window, move |this, _, _: &Submit, _, cx| this.submit_password(sid, cx)).detach();
-        (chat_input, note_field, pw_field)
+        let user_field = cx.new(|cx| TextField::new(n_("User name"), false, cx));
+        cx.subscribe_in(&user_field, window, move |this, _, _: &Submit, window, cx| {
+            if let Some(t) = this.tabs.iter().find(|t| t.sid == sid) {
+                let f = t.pw_field.read(cx).focus.clone();
+                window.focus(&f, cx);
+            }
+        })
+        .detach();
+        (chat_input, note_field, pw_field, user_field)
     }
 
     /// Take over a live session moved here from another window.
     fn adopt(&mut self, mut s: Session, window: &mut Window, cx: &mut Context<Self>) {
         self.next_sid += 1;
         let sid = self.next_sid;
-        let (chat_input, note_field, pw_field) = self.session_fields(sid, window, cx);
+        let (chat_input, note_field, pw_field, user_field) = self.session_fields(sid, window, cx);
         s.sid = sid;
         s.chat_input = chat_input;
         s.note_field = note_field;
         s.pw_field = pw_field;
+        s.user_field = user_field;
         s.focus = cx.focus_handle();
         s.image = None;
         s.dirty = true;
@@ -1059,6 +1093,14 @@ impl RemoteWindow {
             return;
         }
         if pw.is_empty() {
+            return;
+        }
+        if t.need_pw.as_ref().is_some_and(|n| n.linux) {
+            let user = t.user_field.update(cx, |f, cx| f.take(cx));
+            let _ = t.handle.password.send((format!("{}\n{pw}", user.trim()), false));
+            t.need_pw = None;
+            t.status = tr("Starting the desktop on the other computer…").into();
+            cx.notify();
             return;
         }
         if t.need_pw.as_ref().is_some_and(|n| n.code) {
@@ -2032,7 +2074,7 @@ impl RemoteWindow {
                     })),
                 ))
                 .when_some(n.error.clone(), |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(tr(&e).to_string())))
-                .when(!n.code, |d| {
+                .when(!n.code && !n.linux, |d| {
                     d.child(checkbox(t, "pw-remember", tr("Remember password"), s.remember_pw).on_change(cx.listener(
                         move |this, on: &CheckboxState, _, cx| {
                             if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
@@ -2052,7 +2094,15 @@ impl RemoteWindow {
                         },
                     )))
                 });
-            let body = if n.code {
+            let body = if n.linux {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_size(px(13.)).text_color(c(t.muted)).child(tr("No desktop is running on that Linux computer. Sign in to an account there to start one.")))
+                    .child(s.user_field.clone())
+                    .child(body)
+            } else if n.code {
                 div()
                     .flex()
                     .flex_col()
@@ -2064,7 +2114,7 @@ impl RemoteWindow {
             };
             return Some(dialog(
                 t,
-                if n.code { tr("Two-step verification") } else { tr("Password Required") },
+                if n.linux { tr("Sign in to the Linux computer") } else if n.code { tr("Two-step verification") } else { tr("Password Required") },
                 Some("lock"),
                 body,
                 div()

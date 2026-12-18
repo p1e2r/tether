@@ -533,4 +533,11 @@ pub const T: &[(&str, &str)] = &[
     ("Request elevation", "권한 상승 요청"),
     ("The other computer is starting Tether again with administrator rights", "상대 컴퓨터가 관리자 권한으로 Tether를 다시 시작합니다"),
     ("Run with administrator rights", "관리자 권한으로 실행"),
+    ("Settings can't be changed while someone controls this computer. Allow them to change this computer's settings to unlock them.", "누군가 이 컴퓨터를 제어하는 동안에는 설정을 변경할 수 없습니다. 이 컴퓨터의 설정 변경을 허용하면 잠금이 해제됩니다."),
+    ("RDP", "RDP"),
+    ("No RDP app found; connect your RDP app to {0}", "RDP 앱을 찾을 수 없습니다. RDP 앱을 {0}에 연결하세요"),
+    ("Starting the desktop on the other computer…", "다른 컴퓨터에서 데스크톱을 시작하는 중…"),
+    ("No desktop is running on that Linux computer. Sign in to an account there to start one.", "그 Linux 컴퓨터에서 실행 중인 데스크톱이 없습니다. 그 컴퓨터의 계정에 로그인하면 시작됩니다."),
+    ("Sign in to the Linux computer", "Linux 컴퓨터에 로그인"),
+    ("Allow Linux headless: with no desktop running, people who connect sign in to an account here", "Linux 헤드리스 허용: 데스크톱이 실행 중이 아니면 연결하는 사람이 이 컴퓨터의 계정에 로그인합니다"),
 ];

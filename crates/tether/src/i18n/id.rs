@@ -533,4 +533,11 @@ pub const T: &[(&str, &str)] = &[
     ("Request elevation", "Minta elevasi"),
     ("The other computer is starting Tether again with administrator rights", "Komputer lain memulai ulang Tether dengan hak administrator"),
     ("Run with administrator rights", "Jalankan dengan hak administrator"),
+    ("Settings can't be changed while someone controls this computer. Allow them to change this computer's settings to unlock them.", "Pengaturan tidak bisa diubah selama seseorang mengendalikan komputer ini. Izinkan mereka mengubah pengaturan komputer ini untuk membukanya."),
+    ("RDP", "RDP"),
+    ("No RDP app found; connect your RDP app to {0}", "Aplikasi RDP tidak ditemukan; sambungkan aplikasi RDP Anda ke {0}"),
+    ("Starting the desktop on the other computer…", "Memulai desktop di komputer lain…"),
+    ("No desktop is running on that Linux computer. Sign in to an account there to start one.", "Tidak ada desktop yang berjalan di komputer Linux itu. Masuk ke akun di sana untuk memulainya."),
+    ("Sign in to the Linux computer", "Masuk ke komputer Linux"),
+    ("Allow Linux headless: with no desktop running, people who connect sign in to an account here", "Izinkan Linux tanpa layar: jika tidak ada desktop, orang yang terhubung masuk ke akun di sini"),
 ];

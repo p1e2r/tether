@@ -52,6 +52,10 @@ pub enum Event {
     /// The right password went in, and the other computer also wants a code
     /// from an authenticator app. `error` is set after a wrong code.
     NeedCode { error: Option<String> },
+    /// The other computer (Linux, no desktop running) wants a Linux account
+    /// to sign in to and start a desktop. Send "user\npassword" on
+    /// `Handle::password`.
+    NeedLinuxLogin { error: Option<String> },
     /// The person at the other computer changed what this session may do.
     Perms(Permissions),
     /// A port forward started listening (`bound` is the local port) or failed.
@@ -278,10 +282,18 @@ async fn run(
     }
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(130);
     let mut want_code = false;
+    let mut want_login = false;
     let (perms, displays, host_info) = loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => bail!("the other computer did not answer"),
-            Some((p, remember)) = pw_rx.recv(), if pw_ok => {
+            Some((p, remember)) = pw_rx.recv(), if pw_ok || want_login => {
+                if want_login {
+                    let (user, password) = p.split_once('\n').unwrap_or((p.as_str(), ""));
+                    e.tx.send(&Msg::LinuxLogin { user: user.trim().to_string(), password: password.to_string() }).await?;
+                    emit(Event::Status("Starting the desktop on the other computer…".into()));
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+                    continue;
+                }
                 if want_code {
                     // Here the box held a code and the tick means "trust this device".
                     e.tx.send(&Msg::TwoFactorCode { code: p.trim().to_string(), trust: remember }).await?;
@@ -295,6 +307,11 @@ async fn run(
             }
             m = e.rx.recv() => match m? {
                 Some(Msg::AuthResult { ok: true, perms, displays, info, .. }) => break (perms, displays, info),
+                Some(Msg::LinuxLoginNeeded { error }) => {
+                    want_login = true;
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+                    emit(Event::NeedLinuxLogin { error });
+                }
                 Some(Msg::TwoFactor { wrong }) => {
                     want_code = true;
                     deadline = tokio::time::Instant::now() + Duration::from_secs(150);

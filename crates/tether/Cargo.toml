@@ -58,6 +58,7 @@ tray-icon = { version = "0.28", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 cpal = { version = "0.18", features = ["pulseaudio"] }
 x11rb = { version = "0.13", features = ["composite", "randr", "shape", "xfixes", "xinput"] }

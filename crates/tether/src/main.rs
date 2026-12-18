@@ -34,7 +34,7 @@
 //!                [--address-book b [--address-book-tag t]... [--address-book-alias a]] [--note n]
 //!                                file this computer on the server (mass deployment;
 //!                                RustDesk's --assign spellings work too)
-//! tether connect <id or IP> --password <pw> [--code n] [--snapshot out.png] [--move x,y] [--type text]
+//! tether connect <id or IP> --password <pw> [--code n] [--linux-user name] [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--note text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                [--forward local_port:host:port]... [--record] [--privacy] [--wait seconds]
 //!                [--action lock|restart|ctrl-alt-del|block-input|elevate] [--resolution WxH] [--terminal command] [--camera]
@@ -57,6 +57,8 @@ mod config;
 mod controller;
 mod files;
 mod follow;
+#[cfg(target_os = "linux")]
+mod headless;
 mod core;
 mod desktop;
 mod host;
@@ -621,6 +623,9 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
     let password = flag(args, "--password").unwrap_or_default().to_string();
     // A code from the other computer's authenticator app, when it asks for one.
     let mut code = flag(args, "--code").map(str::to_string);
+    // Linux headless: the account to sign in to there (password from
+    // TETHER_LINUX_PASSWORD).
+    let mut linux_user = flag(args, "--linux-user").map(str::to_string);
     // Wait until we're registered so the host sees who we are.
     for _ in 0..100 {
         if core.state.lock().unwrap().link == core::Link::Online {
@@ -723,6 +728,14 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 }
                 let c = code.take().context("the other computer asks for a code from its authenticator app (--code)")?;
                 h.password.send((c, false))?;
+            }
+            controller::Event::NeedLinuxLogin { error } => {
+                if let Some(e) = error {
+                    bail!("{e}");
+                }
+                let u = linux_user.take().context("no desktop runs on the other computer; sign in to an account there with --linux-user (password in TETHER_LINUX_PASSWORD)")?;
+                let pw = std::env::var("TETHER_LINUX_PASSWORD").unwrap_or_default();
+                h.password.send((format!("{u}\n{pw}"), false))?;
             }
             controller::Event::Perms(p) => println!("permissions changed: {p:?}"),
             controller::Event::Connected { displays, fingerprint, info, perms, session, .. } => {

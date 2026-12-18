@@ -139,6 +139,10 @@ pub struct Config {
     /// Only let people in while this app's window is open.
     #[serde(default)]
     pub only_window_open: bool,
+    /// Linux: with no desktop running, let the person connecting sign in to
+    /// an account here and start its desktop on a virtual display.
+    #[serde(default)]
+    pub linux_headless: bool,
     /// What people who connect may do here (RustDesk's Permissions:
     /// full access, screen share or custom).
     #[serde(default)]
@@ -686,6 +690,7 @@ impl Config {
                 settings_pin: None,
                 idle_minutes: 0,
                 only_window_open: false,
+                linux_headless: false,
                 access_mode: AccessMode::Full,
                 own_perms: own_perms_default(),
                 default_password: String::new(),
@@ -942,6 +947,7 @@ impl Config {
                 }
             }
             "allow-only-conn-window-open" => self.only_window_open = yes,
+            "allow-linux-headless" => self.linux_headless = yes,
             "theme" => {
                 self.theme = match v {
                     "light" => ThemePref::Light,

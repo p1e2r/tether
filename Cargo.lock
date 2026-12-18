@@ -8906,6 +8906,7 @@ dependencies = [
  "if-addrs",
  "image",
  "jpeg-encoder",
+ "libc",
  "nokhwa",
  "objc2-app-kit 0.3.2",
  "openh264",

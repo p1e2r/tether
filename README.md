@@ -702,6 +702,7 @@ tether service install [--system [--user <name>]] [--print] | uninstall | start 
 tether printer install | uninstall   add the remote printer (Windows, as administrator)
 tether connect <id> --password <pw> [--record] [--privacy] [--wait seconds]
                [--action lock|restart|ctrl-alt-del|block-input|elevate]
+               [--linux-user name]   sign in on a Linux host with no desktop (password in TETHER_LINUX_PASSWORD)
 tether recordings              list session recordings
 tether recordings export <file.tether-rec> [out.avi] [--fps n]   turn one into a video
 ```

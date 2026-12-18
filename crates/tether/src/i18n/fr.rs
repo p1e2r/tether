@@ -533,4 +533,11 @@ pub const T: &[(&str, &str)] = &[
     ("Request elevation", "Demander l'élévation"),
     ("The other computer is starting Tether again with administrator rights", "L'autre ordinateur relance Tether avec les droits d'administrateur"),
     ("Run with administrator rights", "Exécuter avec les droits d'administrateur"),
+    ("Settings can't be changed while someone controls this computer. Allow them to change this computer's settings to unlock them.", "Les paramètres ne peuvent pas être modifiés pendant que quelqu'un contrôle cet ordinateur. Autorisez la modification des paramètres de cet ordinateur pour les déverrouiller."),
+    ("RDP", "RDP"),
+    ("No RDP app found; connect your RDP app to {0}", "Aucune application RDP trouvée ; connectez votre application RDP à {0}"),
+    ("Starting the desktop on the other computer…", "Démarrage du bureau sur l'autre ordinateur…"),
+    ("No desktop is running on that Linux computer. Sign in to an account there to start one.", "Aucun bureau ne tourne sur cet ordinateur Linux. Connectez-vous à un compte de cet ordinateur pour en démarrer un."),
+    ("Sign in to the Linux computer", "Se connecter à l'ordinateur Linux"),
+    ("Allow Linux headless: with no desktop running, people who connect sign in to an account here", "Autoriser Linux sans écran : sans bureau en cours, les personnes qui se connectent ouvrent une session sur un compte d'ici"),
 ];

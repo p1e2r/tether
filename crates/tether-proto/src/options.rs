@@ -76,6 +76,7 @@ pub const KEYS: &[Key] = &[
     k("allow-auto-disconnect", Flag, "End idle incoming sessions"),
     k("auto-disconnect-timeout", Number, "Minutes before an idle session ends"),
     k("allow-only-conn-window-open", Flag, "Let people in only while the window is open"),
+    k("allow-linux-headless", Flag, "Linux: with no desktop running, people who connect sign in and get a virtual desktop"),
     k("theme", Choice(&["light", "dark", "system"]), "Theme"),
     k("lang", Text, "Language code, like de or pt_br"),
     k("enable-check-update", Flag, "Check for updates on startup"),
