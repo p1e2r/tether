@@ -615,6 +615,23 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
       doesn't let apps do it. Dragging a tab out of the window isn't done
       (GPUI 0.3 can't drag between windows), and a moved tab can't go back.
 
+- [x] Admin roles (RustDesk Pro's console admin roles): global, individual
+      and group roles with RustDesk's 34 permissions and numbers; the server
+      refuses a permission the role's type can't have, and the type is fixed.
+      Group roles name target user groups and device groups, and can include
+      devices in no group. One check decides everywhere (console, API,
+      bulk moves); lists of users, devices and audit records show only what
+      a role covers. Holders can't manage admins or other role holders, and
+      only admins manage roles, settings, sign-in, relays and other people's
+      tokens. Console page at Admin roles, API at `/api/admin-roles`, and an
+      "Admin roles" token scope. Audited. Tested with unit tests (scoping,
+      types, cleanup) and a real HTTP round trip; the console pages were
+      built but not clicked through in a browser. Not used yet, because
+      Tether has nothing they change: users.edit_note, users.change_strategy,
+      users.change_control_role, users.edit_display_name and audits.edit.
+      Changing a device's ID stays with its owner and admins (RustDesk has no
+      permission for it). Sessions and address books don't follow roles.
+
 ## Known gaps
 
 - The Docker image isn't published to a registry yet; `docker compose up

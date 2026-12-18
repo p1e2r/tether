@@ -164,6 +164,13 @@ Nobody can become admin just by opening the console first.
   every logged-in app), disable or delete. A user who must use two-step
   verification sees only its setup until it's on, and can't log in from the
   app before that.
+- **Admin roles** (admins): as in RustDesk Pro, give users who aren't admins
+  part of the console. A role is global (everything), individual (their own
+  devices and records) or group (the users and devices in the groups it
+  names), with RustDesk's permissions (users, devices, user and device
+  groups, audit log, strategies, custom clients, control roles). A user can
+  hold several roles. Role holders can't manage admins or other role
+  holders, and only admins manage admin roles, settings, sign-in and relays.
 - **Account**: change your password, set up two-step verification (any TOTP
   authenticator app; 10 one-time recovery codes), your email address and
   emailed login codes, linked sign-in methods (single sign-on accounts), API
@@ -463,7 +470,7 @@ A JSON REST API under `/api/`. Make a token under Account › API tokens (it
 starts with `tth_` and is shown once) and send it as a bearer token. As in
 RustDesk Pro, a token can be limited per area (devices, users, groups, access
 control, strategies, address books, sessions, audit log, relays and custom
-clients) to read and write, read only or no access; a request outside its
+clients, admin roles) to read and write, read only or no access; a request outside its
 permissions gets 403. By default it can do what you can.
 
 ```sh
@@ -471,7 +478,8 @@ curl -H "Authorization: Bearer tth_..." http://localhost:21800/api/devices
 ```
 
 A token can do what its user can do (admins see everything, users their own
-devices and records).
+devices and records, and admin roles add what they cover). Where the table
+says "admins", an admin role with the matching permission works too.
 
 | Method and path | What it does |
 | --- | --- |
@@ -503,6 +511,8 @@ devices and records).
 | `POST /api/login` | `{"username", "password", "code"}` gives a device-login token (`tthd_`), the kind the app keeps after `tether login`; answers 401 with `"need_code": true` and `"method": "totp"` or `"email"` (with `"to"`, the masked address the code went to) when a code is missing, 503 if the email couldn't be sent. LDAP users log in here too |
 | `GET/POST /api/relays`, `GET/POST/DELETE /api/relays/{id}` | relay nodes (admins); `name`, `url`, `region`, `networks`, `enabled`. Adding one answers with its `key` (once) and the environment to run it with; each node has its health (`online`, `stopping`, `last_heartbeat`, sessions and bytes) |
 | `POST /api/relays/{id}/key` | a new key for the node; the old one stops working |
+| `GET/POST /api/admin-roles`, `GET/POST/DELETE /api/admin-roles/{id}` | admin roles (admins); `name`, `type` (`global`, `individual` or `group`, fixed once made), `note`, `permissions` (names like `"users.view"` or RustDesk's numbers like `257`), `user_groups`, `device_groups`, `unassigned` (group roles: devices in no group) |
+| `POST /api/admin-roles/{id}/members` | `{"add": [id or name, ...], "remove": [...]}` |
 | `POST /api/relays/builtin` | `{"in_pool": true}` lets the main server's own relay take sessions next to the nodes |
 | `GET/POST /api/custom-clients`, `GET/POST/DELETE /api/custom-clients/{id}` | custom clients (admins); `name`, `app_name`, `server`, `accent` (`#rrggbb`), `logo_base64` (PNG), `password`, `strategy`, `device_group`, `relay`, `settings` (`open`, `locked`, `hidden`), `direction` (`both`, `incoming`, `outgoing`). The list also gives the signing key's fingerprint |
 | `GET /api/custom-clients/{id}/provision` | the signed `tether.cfg` |
