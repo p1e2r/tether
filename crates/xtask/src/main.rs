@@ -348,7 +348,7 @@ fn wxs(version: &str, exe: &Path, license: &Path) -> String {
         <RegistryValue Root="HKLM" Key="Software\Tether\Installer" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>
-    <StandardDirectory Id="CommonDesktopFolder">
+    <StandardDirectory Id="DesktopFolder">
       <Component Id="Desktop" Condition="DESKTOPSHORTCUT = &quot;1&quot;">
         <Shortcut Id="DesktopShortcut" Name="Tether" Target="[INSTALLFOLDER]tether.exe" WorkingDirectory="INSTALLFOLDER" />
         <RegistryValue Root="HKLM" Key="Software\Tether\Installer" Name="Desktop" Type="integer" Value="1" KeyPath="yes" />
