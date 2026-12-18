@@ -770,6 +770,17 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::NotFound });
         return Ok(());
     };
+    // A custom client set to one direction.
+    if let Some(mine) = me.id.as_deref() {
+        if st.db.device_direction(mine)? == crate::custom::Direction::Incoming {
+            deny("this app only takes incoming sessions");
+            return Ok(());
+        }
+    }
+    if st.db.device_direction(&target)? == crate::custom::Direction::Outgoing {
+        deny("that computer doesn't take incoming sessions");
+        return Ok(());
+    }
     let strategy = st.db.effective_strategy(&target)?;
     let decision =
         access::decide(facts.who.as_ref(), &facts.dev, strategy.require_login == Some(true), strategy.allow_incoming != Some(false), &facts.grants);

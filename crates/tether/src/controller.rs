@@ -139,6 +139,9 @@ async fn run(
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<String> {
     let cfg = core.cfg();
+    if !cfg.outgoing_allowed() {
+        anyhow::bail!("This app only takes incoming sessions");
+    }
     let (mut e, target, fp, key_changed) = if let Some(addr) = parse_direct(target) {
         // An IP address: go straight to the computer on the local network.
         emit(Event::Status("Connecting directly…".into()));

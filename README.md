@@ -372,6 +372,10 @@ Settings › Custom clients makes branded copies of the app for your people:
 a name ("Acme Remote"), this server's address, an accent color, a logo (PNG,
 up to 256 KB), and optionally a permanent password, a strategy, a device
 group, a preferred relay, and the app's settings open, locked or hidden.
+The direction, as in RustDesk, is both ways, incoming only (just the ID and
+password: a support app for customers, which can't connect out) or outgoing
+only (no ID and password: an app for staff that nobody can connect to). The
+server enforces it too.
 Each one has downloads for Windows (zip with `tether.exe`, the configuration
 and an Inno Setup script to build an installer), macOS Apple silicon and
 Intel (the app renamed, with the configuration inside) and Linux (tar.gz with
@@ -466,7 +470,7 @@ devices and records).
 | `GET/POST /api/relays`, `GET/POST/DELETE /api/relays/{id}` | relay nodes (admins); `name`, `url`, `region`, `networks`, `enabled`. Adding one answers with its `key` (once) and the environment to run it with; each node has its health (`online`, `stopping`, `last_heartbeat`, sessions and bytes) |
 | `POST /api/relays/{id}/key` | a new key for the node; the old one stops working |
 | `POST /api/relays/builtin` | `{"in_pool": true}` lets the main server's own relay take sessions next to the nodes |
-| `GET/POST /api/custom-clients`, `GET/POST/DELETE /api/custom-clients/{id}` | custom clients (admins); `name`, `app_name`, `server`, `accent` (`#rrggbb`), `logo_base64` (PNG), `password`, `strategy`, `device_group`, `relay`, `settings` (`open`, `locked`, `hidden`). The list also gives the signing key's fingerprint |
+| `GET/POST /api/custom-clients`, `GET/POST/DELETE /api/custom-clients/{id}` | custom clients (admins); `name`, `app_name`, `server`, `accent` (`#rrggbb`), `logo_base64` (PNG), `password`, `strategy`, `device_group`, `relay`, `settings` (`open`, `locked`, `hidden`), `direction` (`both`, `incoming`, `outgoing`). The list also gives the signing key's fingerprint |
 | `GET /api/custom-clients/{id}/provision` | the signed `tether.cfg` |
 | `GET /api/custom-clients/{id}/download/{os}` | the package; `os` is `windows`, `macos-aarch64`, `macos-x86_64` or `linux` |
 | `GET /api/auth/providers` | the sign-in providers (`id`, `kind`, `name`, `label`, `start` URL) and whether password reset by email is offered (no token needed) |

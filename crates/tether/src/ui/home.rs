@@ -1653,13 +1653,26 @@ impl MainWindow {
     }
 
     fn home(&mut self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let cfg = self.core.cfg();
+        // Incoming only (a support app): just this computer's ID and password,
+        // as RustDesk's incoming-only client.
+        if !cfg.outgoing_allowed() {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0().flex().flex_row().child(self.left_pane(t, cx)).child(div().flex_1().bg(c(t.bg))))
+                .child(self.status_bar(t))
+                .into_any_element();
+        }
+        let outgoing_only = cfg.outgoing_only();
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_row()
-            .child(self.left_pane(t, cx))
-            .child(div().w(px(1.)).h_full().bg(c(t.border)))
+            .when(!outgoing_only, |d| d.child(self.left_pane(t, cx)).child(div().w(px(1.)).h_full().bg(c(t.border))))
             .child(
                 div()
                     .flex_1()

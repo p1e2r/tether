@@ -450,6 +450,16 @@ impl Config {
         self.managed.lock_settings == Some(true) || self.provision.lock_settings || self.provision.hide_settings
     }
 
+    /// A custom client set to incoming only can't connect to others.
+    pub fn outgoing_allowed(&self) -> bool {
+        !self.provision.host_only
+    }
+
+    /// A custom client set to outgoing only: no ID and password to share.
+    pub fn outgoing_only(&self) -> bool {
+        self.provision.outgoing_only
+    }
+
     /// A custom client without a Settings page.
     pub fn settings_hidden(&self) -> bool {
         self.provision.hide_settings
@@ -465,7 +475,7 @@ impl Config {
     }
 
     pub fn incoming_allowed(&self) -> bool {
-        self.managed.allow_incoming != Some(false)
+        self.managed.allow_incoming != Some(false) && !self.provision.outgoing_only
     }
 
     /// The LAN listener is on.
@@ -634,6 +644,11 @@ mod book_tests {
         // Incoming off also closes the LAN listener.
         assert!(c.apply_strategy(Strategy { allow_incoming: Some(false), allow_direct: Some(true), ..Default::default() }));
         assert!(!c.direct_on() && !c.incoming_allowed());
+        let mut o = cfg();
+        o.provision.outgoing_only = true;
+        assert!(!o.incoming_allowed() && o.outgoing_allowed());
+        o.provision = ProvisionConfig { host_only: true, ..Default::default() };
+        assert!(o.incoming_allowed() && !o.outgoing_allowed());
         // The strategy's password goes when the strategy drops it.
         assert!(c.permanent.is_none() && !c.permanent_managed);
         // A password set here survives an empty strategy.

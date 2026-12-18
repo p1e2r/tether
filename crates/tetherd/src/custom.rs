@@ -66,6 +66,7 @@ pub fn migrate(c: &Connection) -> Result<()> {
          );",
     )?;
     crate::db::add_column(c, "devices", "custom_client", "INTEGER")?;
+    crate::db::add_column(c, "custom_clients", "direction", "TEXT NOT NULL DEFAULT 'both'")?;
     Ok(())
 }
 
@@ -123,6 +124,44 @@ impl SettingsMode {
     }
 }
 
+/// Which way sessions go, as RustDesk's custom client "direction".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    /// Like the normal app.
+    #[default]
+    Both,
+    /// Others connect to it; it can't connect out.
+    Incoming,
+    /// It connects out; nobody can connect to it.
+    Outgoing,
+}
+
+impl Direction {
+    pub const ALL: [Direction; 3] = [Direction::Both, Direction::Incoming, Direction::Outgoing];
+    pub fn parse(s: &str) -> Direction {
+        match s {
+            "incoming" => Direction::Incoming,
+            "outgoing" => Direction::Outgoing,
+            _ => Direction::Both,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Direction::Both => "both",
+            Direction::Incoming => "incoming",
+            Direction::Outgoing => "outgoing",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Direction::Both => "Both ways",
+            Direction::Incoming => "Incoming only",
+            Direction::Outgoing => "Outgoing only",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CustomClient {
     pub id: i64,
@@ -139,6 +178,7 @@ pub struct CustomClient {
     #[serde(skip)]
     pub password: Option<String>,
     pub settings: SettingsMode,
+    pub direction: Direction,
     /// `#rrggbb` or "" for the default.
     pub accent: String,
     #[serde(skip)]
@@ -149,7 +189,7 @@ pub struct CustomClient {
     pub updated: i64,
 }
 
-const COLS: &str = "id, name, app_name, server, relay, strategy, device_group, password, settings, accent, logo, enroll, created, updated";
+const COLS: &str = "id, name, app_name, server, relay, strategy, device_group, password, settings, accent, logo, enroll, created, updated, direction";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<CustomClient> {
     Ok(CustomClient {
@@ -167,6 +207,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<CustomClient> {
         enroll: r.get(11)?,
         created: r.get(12)?,
         updated: r.get(13)?,
+        direction: Direction::parse(&r.get::<_, String>(14)?),
     })
 }
 
@@ -187,6 +228,9 @@ pub struct ClientInput {
     pub password: Option<String>,
     #[serde(default)]
     pub settings: Option<String>,
+    /// `both`, `incoming` or `outgoing`.
+    #[serde(default)]
+    pub direction: Option<String>,
     #[serde(default)]
     pub accent: String,
     /// Base64 in the API; raw bytes from the console's upload.
@@ -270,6 +314,7 @@ impl ClientInput {
             device_group: self.device_group,
             password: self.password.clone(),
             settings: Some(SettingsMode::parse(self.settings.as_deref().unwrap_or("open")).as_str().into()),
+            direction: Some(Direction::parse(self.direction.as_deref().unwrap_or("both")).as_str().into()),
             accent: clean_accent(&self.accent)?,
             logo_base64: None,
             logo,
@@ -304,11 +349,12 @@ impl Db {
             bail!("There is a custom client called {} already", i.name);
         }
         let settings = i.settings.as_deref().unwrap_or("open");
+        let direction = i.direction.as_deref().unwrap_or("both");
         match id {
             None => {
                 c.execute(
-                    "INSERT INTO custom_clients (name, app_name, server, relay, strategy, device_group, password, settings, accent, logo, enroll, created, updated)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
+                    "INSERT INTO custom_clients (name, app_name, server, relay, strategy, device_group, password, settings, accent, logo, enroll, created, updated, direction)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13)",
                     params![
                         i.name,
                         i.app_name,
@@ -321,15 +367,16 @@ impl Db {
                         i.accent,
                         i.logo.as_deref().filter(|l| !l.is_empty()),
                         tether_proto::crypto::random_token(),
-                        now
+                        now,
+                        direction
                     ],
                 )?;
                 Ok(c.last_insert_rowid())
             }
             Some(id) => {
                 let n = c.execute(
-                    "UPDATE custom_clients SET name=?2, app_name=?3, server=?4, relay=?5, strategy=?6, device_group=?7, settings=?8, accent=?9, updated=?10 WHERE id=?1",
-                    params![id, i.name, i.app_name, i.server, i.relay, i.strategy, i.device_group, settings, i.accent, now],
+                    "UPDATE custom_clients SET name=?2, app_name=?3, server=?4, relay=?5, strategy=?6, device_group=?7, settings=?8, accent=?9, updated=?10, direction=?11 WHERE id=?1",
+                    params![id, i.name, i.app_name, i.server, i.relay, i.strategy, i.device_group, settings, i.accent, now, direction],
                 )?;
                 if n == 0 {
                     bail!("No such custom client");
@@ -349,6 +396,20 @@ impl Db {
         let c = self.0.lock().unwrap();
         c.execute("UPDATE devices SET custom_client=NULL WHERE custom_client=?1", [id])?;
         Ok(c.execute("DELETE FROM custom_clients WHERE id=?1", [id])? > 0)
+    }
+
+    /// Which way a device's custom client lets sessions go (both for a
+    /// normal app).
+    pub fn device_direction(&self, device: &str) -> Result<Direction> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT cc.direction FROM devices d JOIN custom_clients cc ON cc.id = d.custom_client WHERE d.id=?1",
+            [device],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|s| Direction::parse(&s))
+        .unwrap_or_default())
     }
 
     /// The relay a device's custom client asks for, if any.
@@ -473,7 +534,8 @@ pub fn provision(st: &Shared, cc: &CustomClient) -> ProvisionConfig {
         device_group: names(cc.device_group, &|g| st.db.device_group(g).ok().flatten().map(|g| g.name)),
         enroll_token: Some(cc.enroll.clone()),
         permanent_password: cc.password.clone(),
-        host_only: false,
+        host_only: cc.direction == Direction::Incoming,
+        outgoing_only: cc.direction == Direction::Outgoing,
         lock_settings: cc.settings != SettingsMode::Open,
         hide_settings: cc.settings == SettingsMode::Hidden,
         strategy: names(cc.strategy, &|s| st.db.strategy(s).ok().flatten().map(|s| s.name)),
@@ -809,6 +871,35 @@ mod tests {
         assert!(s.contains("#define AppName \"Acme Remote\""));
         assert!(s.contains("AppId={{") && s.contains("OutputBaseFilename=acme-remote-setup"));
         assert!(s.contains("Source: \"tether.cfg\""));
+    }
+
+    #[test]
+    fn direction_is_kept_and_read_per_device() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let input = ClientInput {
+            name: "Staff".into(),
+            app_name: "Acme".into(),
+            server: "wss://a.example.com".into(),
+            direction: Some("outgoing".into()),
+            ..Default::default()
+        };
+        let id = db.save_custom_client(None, &input).unwrap();
+        assert_eq!(db.custom_client(id).unwrap().unwrap().direction, Direction::Outgoing);
+        {
+            let c = db.0.lock().unwrap();
+            c.execute(
+                "INSERT INTO devices (id, uuid, secret_hash, pubkey, hostname, os, username, version, last_ip, created, last_seen, custom_client)
+                 VALUES ('111222333','u','h','k','pc','linux','me','0.1','1.2.3.4',0,0,?1)",
+                [id],
+            )
+            .unwrap();
+        }
+        assert_eq!(db.device_direction("111222333").unwrap(), Direction::Outgoing);
+        assert_eq!(db.device_direction("999").unwrap(), Direction::Both);
+        let input = ClientInput { direction: Some("incoming".into()), ..input };
+        db.save_custom_client(Some(id), &input).unwrap();
+        assert_eq!(db.device_direction("111222333").unwrap(), Direction::Incoming);
+        assert_eq!(Direction::parse("nonsense"), Direction::Both);
     }
 
     #[test]

@@ -41,6 +41,7 @@ fn form_fields(st: &Shared, headers: &HeaderMap, cc: Option<&CustomClient>) -> M
     let accent = cc.map(|c| c.accent.as_str()).unwrap_or("");
     let seeded = SEEDS.iter().any(|(h, _)| *h == accent) || accent.is_empty();
     let mode = cc.map(|c| c.settings).unwrap_or(SettingsMode::Open);
+    let dir = cc.map(|c| c.direction).unwrap_or_default();
     html! {
         div.form-grid {
             div.field {
@@ -101,6 +102,13 @@ fn form_fields(st: &Shared, headers: &HeaderMap, cc: Option<&CustomClient>) -> M
                 @for m in [SettingsMode::Open, SettingsMode::Locked, SettingsMode::Hidden] {
                     label.check { input type="radio" name="settings" value=(m.as_str()) checked[mode == m]; span { (m.label()) } }
                 }
+            }
+            div.field {
+                label { "Direction" }
+                @for d in crate::custom::Direction::ALL {
+                    label.check { input type="radio" name="direction" value=(d.as_str()) checked[dir == d]; span { (d.label()) } }
+                }
+                span.help { "Incoming only: a support app for customers, with just its ID and password. Outgoing only: an app for staff that nobody can connect to." }
             }
         }
         div.field {
@@ -165,6 +173,7 @@ fn list_body(st: &Shared, c: &Console, headers: &HeaderMap) -> Markup {
                                     td { (swatch(if cc.accent.is_empty() { SEEDS[0].0 } else { &cc.accent })) " " (cc.app_name) span.sub.mono { (cc.server) } }
                                     td {
                                         (cc.settings.label())
+                                        @if cc.direction != crate::custom::Direction::Both { span.sub { (cc.direction.label()) } }
                                         @if cc.password.is_some() { span.sub { "permanent password" } }
                                     }
                                     td { (devices.get(&cc.id).copied().unwrap_or(0)) }
@@ -302,6 +311,7 @@ fn input(f: &HashMap<String, String>, logo: Option<Vec<u8>>, editing: bool) -> C
         device_group: id("device_group"),
         password,
         settings: Some(field(f, "settings").into()),
+        direction: Some(field(f, "direction").into()),
         accent: if accent == SEEDS[0].0 { String::new() } else { accent.into() },
         logo_base64: None,
         logo,
