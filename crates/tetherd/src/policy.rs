@@ -498,6 +498,7 @@ pub fn info(b: &BookRow, r: BookRight) -> BookInfo {
         writable: r >= BookRight::Write,
         owner: b.owner_name.clone().unwrap_or_else(|| "(deleted user)".into()),
         rev: b.rev,
+        full: r >= BookRight::Manage,
     }
 }
 
@@ -571,18 +572,48 @@ pub fn share_text(st: &AppState, to: ShareTo) -> Res<String> {
     Ok(match to {
         ShareTo::User(u) => format!("user {}", st.db.user(u).map_err(internal)?.ok_or("No such user")?.name),
         ShareTo::Group(g) => format!("user group \"{}\"", group_name(st, false, g)?),
+        ShareTo::Everyone => "everyone".into(),
     })
 }
 
-pub fn share_book(st: &AppState, a: &Actor, id: i64, to: ShareTo, write: bool) -> Res {
+/// The setting that lets users who aren't admins share address books
+/// beyond their own user group (RustDesk Pro's "Allow non-admin to share
+/// address books to other groups").
+pub const SHARE_OTHER_GROUPS: &str = "book_share_other_groups";
+
+pub fn share_other_groups(st: &AppState) -> bool {
+    st.db.setting(SHARE_OTHER_GROUPS).ok().flatten().as_deref() == Some("1")
+}
+
+pub fn share_book(st: &AppState, a: &Actor, id: i64, to: ShareTo, level: BookRight) -> Res {
     let (b, r) = book(st, a.user, id)?;
     need(r, BookRight::Manage)?;
     if b.personal {
         return Err("\"My address book\" is yours alone; make a shared address book to share computers".into());
     }
     let who = share_text(st, to)?;
-    st.db.put_share(id, to, write).map_err(internal)?;
-    a.audit(st, "book_share", "", format!("\"{}\" shared with {who}, {}", b.name, if write { "read-write" } else { "read-only" }));
+    if !a.user.is_admin() && !share_other_groups(st) {
+        let mine = match a.user.group {
+            Some(g) => g,
+            None => st.db.default_user_group().map_err(internal)?,
+        };
+        let theirs = match to {
+            ShareTo::User(u) => {
+                let u = st.db.user(u).map_err(internal)?.ok_or("No such user")?;
+                Some(match u.group {
+                    Some(g) => g,
+                    None => st.db.default_user_group().map_err(internal)?,
+                })
+            }
+            ShareTo::Group(g) => Some(g),
+            ShareTo::Everyone => None,
+        };
+        if theirs != Some(mine) {
+            return Err("Only admins can share address books outside your user group; an admin can allow it in Settings".into());
+        }
+    }
+    st.db.put_share(id, to, level).map_err(internal)?;
+    a.audit(st, "book_share", "", format!("\"{}\" shared with {who}, {}", b.name, level.label().to_lowercase()));
     st.hub.books_changed(&st.db.book_readers(id).unwrap_or_default(), None);
     Ok(())
 }
@@ -626,6 +657,51 @@ pub fn edit_book(st: &AppState, a: &Actor, id: i64, ops: &[BookOp]) -> Res<(Book
     Ok((i, content))
 }
 
+/// Set or clear the password for the whole book (full control only): the
+/// apps use it for a computer that has no password of its own.
+pub fn set_book_password(st: &AppState, a: &Actor, id: i64, password: &str) -> Res {
+    let (b, r) = book(st, a.user, id)?;
+    need(r, BookRight::Manage)?;
+    if password.chars().count() > 128 {
+        return Err("The password is too long".into());
+    }
+    let mut content = st.db.book_content(id).map_err(internal)?;
+    content.password = password.to_string();
+    st.db.save_book(id, &content).map_err(internal)?;
+    a.audit(st, "book_password", "", format!("\"{}\": password {}", b.name, if password.is_empty() { "cleared" } else { "set" }));
+    st.hub.books_changed(&st.db.book_readers(id).unwrap_or_default(), Some(id));
+    Ok(())
+}
+
+/// What's in a book's recycle bin (read and write).
+pub fn book_bin(st: &AppState, u: &User, id: i64) -> Res<Vec<crate::store::BinEntry>> {
+    let (_, r) = book(st, u, id)?;
+    need(r, BookRight::Write)?;
+    st.db.book_bin(id).map_err(internal)
+}
+
+pub fn restore_entry(st: &AppState, a: &Actor, id: i64, peer: &str) -> Res {
+    let (b, r) = book(st, a.user, id)?;
+    need(r, BookRight::Write)?;
+    st.db.restore_from_bin(id, peer).map_err(internal)?.ok_or("That computer isn't in the recycle bin")?;
+    a.audit(st, "book_edit", "", format!("\"{}\": restored {peer} from the recycle bin", b.name));
+    st.hub.books_changed(&st.db.book_readers(id).unwrap_or_default(), Some(id));
+    Ok(())
+}
+
+/// Delete one computer, or everything, from the bin for good.
+pub fn purge_bin(st: &AppState, a: &Actor, id: i64, peer: Option<&str>) -> Res<usize> {
+    let (b, r) = book(st, a.user, id)?;
+    need(r, BookRight::Write)?;
+    let n = st.db.purge_bin(id, peer).map_err(internal)?;
+    let what = match peer {
+        Some(p) => format!("deleted {p} from the recycle bin"),
+        None => format!("emptied the recycle bin ({n})"),
+    };
+    a.audit(st, "book_edit", "", format!("\"{}\": {what}", b.name));
+    Ok(n)
+}
+
 fn ops_text(ops: &[BookOp]) -> String {
     if ops.len() == 1 {
         return match &ops[0] {
@@ -634,6 +710,8 @@ fn ops_text(ops: &[BookOp]) -> String {
             BookOp::AddTag(t) => format!("added tag \"{t}\""),
             BookOp::RenameTag { from, to } => format!("renamed tag \"{from}\" to \"{to}\""),
             BookOp::RemoveTag(t) => format!("removed tag \"{t}\""),
+            BookOp::SetTagColor { tag, color: Some(c) } => format!("coloured tag \"{tag}\" #{c:06x}"),
+            BookOp::SetTagColor { tag, color: None } => format!("reset the colour of tag \"{tag}\""),
         };
     }
     format!("{} changes", ops.len())

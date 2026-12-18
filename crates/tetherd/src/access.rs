@@ -172,11 +172,42 @@ pub enum BookRight {
 pub enum ShareTo {
     User(i64),
     Group(i64),
+    /// Every user of the server, as RustDesk's "Everyone".
+    Everyone,
+}
+
+impl BookRight {
+    /// The stored share level: 0 read only, 1 read and write, 2 full control.
+    pub fn from_level(l: i64) -> BookRight {
+        match l {
+            i64::MIN..=0 => BookRight::Read,
+            1 => BookRight::Write,
+            _ => BookRight::Manage,
+        }
+    }
+
+    pub fn level(self) -> i64 {
+        match self {
+            BookRight::Read => 0,
+            BookRight::Write => 1,
+            BookRight::Manage => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BookRight::Read => "Read only",
+            BookRight::Write => "Read and write",
+            BookRight::Manage => "Full control",
+        }
+    }
 }
 
 /// What a user may do with a book. Personal books are their owner's alone,
-/// admins included: nobody else sees them.
-pub fn book_right(user_id: i64, admin: bool, group: i64, owner: i64, personal: bool, shares: &[(ShareTo, bool)]) -> Option<BookRight> {
+/// admins included: nobody else sees them. As in RustDesk, a share to the
+/// user wins over one to their group, which wins over one to everyone, so a
+/// narrower share can also lower the right.
+pub fn book_right(user_id: i64, admin: bool, group: i64, owner: i64, personal: bool, shares: &[(ShareTo, BookRight)]) -> Option<BookRight> {
     if owner == user_id {
         return Some(BookRight::Manage);
     }
@@ -186,14 +217,8 @@ pub fn book_right(user_id: i64, admin: bool, group: i64, owner: i64, personal: b
     if admin {
         return Some(BookRight::Manage);
     }
-    shares
-        .iter()
-        .filter(|(to, _)| match *to {
-            ShareTo::User(u) => u == user_id,
-            ShareTo::Group(g) => g == group,
-        })
-        .map(|(_, write)| if *write { BookRight::Write } else { BookRight::Read })
-        .max()
+    let find = |want: ShareTo| shares.iter().find(|(to, _)| *to == want).map(|(_, r)| *r);
+    find(ShareTo::User(user_id)).or_else(|| find(ShareTo::Group(group))).or_else(|| find(ShareTo::Everyone))
 }
 
 #[cfg(test)]
@@ -320,16 +345,20 @@ mod tests {
 
     #[test]
     fn books() {
-        let shares = [(ShareTo::User(5), false), (ShareTo::Group(3), true), (ShareTo::User(6), true)];
+        use BookRight::*;
+        let shares = [(ShareTo::User(5), Read), (ShareTo::Group(3), Write), (ShareTo::User(6), Write)];
         // Personal: only the owner, admins too are kept out.
-        assert_eq!(book_right(1, false, 3, 1, true, &[]), Some(BookRight::Manage));
+        assert_eq!(book_right(1, false, 3, 1, true, &[]), Some(Manage));
         assert_eq!(book_right(2, true, 3, 1, true, &shares), None);
         // Shared books.
-        assert_eq!(book_right(2, true, 9, 1, false, &[]), Some(BookRight::Manage), "admins manage shared books");
-        assert_eq!(book_right(5, false, 9, 1, false, &shares), Some(BookRight::Read));
-        assert_eq!(book_right(5, false, 3, 1, false, &shares), Some(BookRight::Write), "the better of user and group shares");
-        assert_eq!(book_right(6, false, 9, 1, false, &shares), Some(BookRight::Write));
+        assert_eq!(book_right(2, true, 9, 1, false, &[]), Some(Manage), "admins manage shared books");
+        assert_eq!(book_right(5, false, 9, 1, false, &shares), Some(Read));
+        assert_eq!(book_right(5, false, 3, 1, false, &shares), Some(Read), "the user's share wins over the group's");
+        assert_eq!(book_right(6, false, 9, 1, false, &shares), Some(Write));
         assert_eq!(book_right(7, false, 9, 1, false, &shares), None);
-        assert_eq!(book_right(7, false, 3, 1, false, &shares), Some(BookRight::Write));
+        assert_eq!(book_right(7, false, 3, 1, false, &shares), Some(Write));
+        let all = [(ShareTo::Everyone, Manage), (ShareTo::Group(3), Read)];
+        assert_eq!(book_right(7, false, 9, 1, false, &all), Some(Manage), "everyone");
+        assert_eq!(book_right(7, false, 3, 1, false, &all), Some(Read), "the group's share wins over everyone's");
     }
 }

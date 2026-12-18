@@ -106,6 +106,12 @@ pub fn migrate(c: &Connection) -> Result<()> {
     add_column(c, "users", "control_role", "INTEGER")?;
     // A strategy for the devices one user owns (RustDesk's per-user strategy).
     add_column(c, "users", "strategy", "INTEGER")?;
+    // Address books as in RustDesk Pro: tag colours, a password for the
+    // whole book and one per computer, and a recycle bin (`deleted`).
+    add_column(c, "books", "tag_colors", "TEXT NOT NULL DEFAULT '[]'")?;
+    add_column(c, "books", "password", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(c, "book_entries", "password", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(c, "book_entries", "deleted", "INTEGER")?;
     let now = crate::now() as i64;
     for table in ["user_groups", "device_groups"] {
         let have: bool = c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE builtin=1)"), [], |r| r.get(0))?;
@@ -336,24 +342,46 @@ pub struct BookRow {
 pub struct Share {
     pub id: i64,
     pub book: i64,
-    /// "user" or "group".
+    /// "user", "group" or "everyone".
     pub kind: String,
     pub target: i64,
     pub target_name: Option<String>,
+    /// May change computers (read and write, or full control).
     pub write: bool,
+    /// 0 read only, 1 read and write, 2 full control.
+    pub level: i64,
 }
 
 impl Share {
     pub fn to(&self) -> ShareTo {
-        if self.kind == "group" { ShareTo::Group(self.target) } else { ShareTo::User(self.target) }
+        match self.kind.as_str() {
+            "group" => ShareTo::Group(self.target),
+            "everyone" => ShareTo::Everyone,
+            _ => ShareTo::User(self.target),
+        }
+    }
+
+    pub fn right(&self) -> access::BookRight {
+        access::BookRight::from_level(self.level)
     }
 }
+
+/// A computer in an address book's recycle bin.
+#[derive(Debug, Clone, Serialize)]
+pub struct BinEntry {
+    pub peer: String,
+    pub alias: String,
+    pub deleted: i64,
+}
+
+/// How long removed computers stay in an address book's recycle bin.
+pub const BIN_DAYS: i64 = 30;
 
 const UG_COLS: &str = "g.id, g.name, g.note, g.builtin, g.same_group, g.member_role, g.strategy, g.created,
     (SELECT COUNT(*) FROM users u WHERE COALESCE(u.group_id, (SELECT id FROM user_groups WHERE builtin=1)) = g.id)";
 const DG_COLS: &str = "g.id, g.name, g.note, g.builtin, g.strategy, g.created,
     (SELECT COUNT(*) FROM devices d WHERE COALESCE(d.group_id, (SELECT id FROM device_groups WHERE builtin=1)) = g.id)";
-const BOOK_COLS: &str = "b.id, b.name, b.owner, u.name, b.personal, b.rev, b.created, (SELECT COUNT(*) FROM book_entries e WHERE e.book=b.id)";
+const BOOK_COLS: &str = "b.id, b.name, b.owner, u.name, b.personal, b.rev, b.created, (SELECT COUNT(*) FROM book_entries e WHERE e.book=b.id AND e.deleted IS NULL)";
 
 fn ug_row(r: &rusqlite::Row) -> rusqlite::Result<UserGroup> {
     Ok(UserGroup {
@@ -419,7 +447,8 @@ fn book_row(r: &rusqlite::Row) -> rusqlite::Result<BookRow> {
 }
 
 fn share_row(r: &rusqlite::Row) -> rusqlite::Result<Share> {
-    Ok(Share { id: r.get(0)?, book: r.get(1)?, kind: r.get(2)?, target: r.get(3)?, target_name: r.get(4)?, write: r.get::<_, i64>(5)? != 0 })
+    let level: i64 = r.get(5)?;
+    Ok(Share { id: r.get(0)?, book: r.get(1)?, kind: r.get(2)?, target: r.get(3)?, target_name: r.get(4)?, write: level >= 1, level })
 }
 
 fn taken(e: rusqlite::Error) -> anyhow::Error {
@@ -931,8 +960,8 @@ impl Db {
         let c = self.0.lock().unwrap();
         let mut stmt = c.prepare(
             "SELECT s.id, s.book, s.kind, s.target,
-               CASE s.kind WHEN 'user' THEN (SELECT name FROM users WHERE id=s.target) ELSE (SELECT name FROM user_groups WHERE id=s.target) END,
-               s.write FROM book_shares s WHERE s.book=?1 ORDER BY s.kind DESC, s.id",
+               CASE s.kind WHEN 'user' THEN (SELECT name FROM users WHERE id=s.target) WHEN 'group' THEN (SELECT name FROM user_groups WHERE id=s.target) ELSE 'Everyone' END,
+               s.write FROM book_shares s WHERE s.book=?1 ORDER BY s.kind='everyone' DESC, s.kind DESC, s.id",
         )?;
         let rows = stmt.query_map([book], share_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
@@ -944,7 +973,7 @@ impl Db {
             Some(g) => g,
             None => self.default_user_group()?,
         };
-        let shares: Vec<(ShareTo, bool)> = self.book_shares(b.id)?.iter().map(|s| (s.to(), s.write)).collect();
+        let shares: Vec<(ShareTo, access::BookRight)> = self.book_shares(b.id)?.iter().map(|s| (s.to(), s.right())).collect();
         Ok(access::book_right(u.id, u.is_admin(), group, b.owner, b.personal, &shares))
     }
 
@@ -970,17 +999,19 @@ impl Db {
         Ok(())
     }
 
-    /// Share with a user or group (or change the right of an existing share).
-    pub fn put_share(&self, book: i64, to: ShareTo, write: bool) -> Result<()> {
+    /// Share with a user, a group or everyone (or change the right of an
+    /// existing share).
+    pub fn put_share(&self, book: i64, to: ShareTo, right: access::BookRight) -> Result<()> {
         let c = self.0.lock().unwrap();
         let (kind, t) = match to {
             ShareTo::User(u) => ("user", u),
             ShareTo::Group(g) => ("group", g),
+            ShareTo::Everyone => ("everyone", 0),
         };
         c.execute(
             "INSERT INTO book_shares (book, kind, target, write) VALUES (?1,?2,?3,?4)
              ON CONFLICT (book, kind, target) DO UPDATE SET write=excluded.write",
-            params![book, kind, t, write as i64],
+            params![book, kind, t, right.level()],
         )?;
         Ok(())
     }
@@ -992,29 +1023,75 @@ impl Db {
 
     pub fn book_content(&self, id: i64) -> Result<Book> {
         let c = self.0.lock().unwrap();
-        let tags: String = c.query_row("SELECT tags FROM books WHERE id=?1", [id], |r| r.get(0)).optional()?.unwrap_or_default();
-        let mut stmt = c.prepare("SELECT peer, alias, tags, note FROM book_entries WHERE book=?1 ORDER BY pos, rowid")?;
+        let (tags, colors, password): (String, String, String) = c
+            .query_row("SELECT tags, tag_colors, password FROM books WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?
+            .unwrap_or_default();
+        let mut stmt = c.prepare("SELECT peer, alias, tags, note, password FROM book_entries WHERE book=?1 AND deleted IS NULL ORDER BY pos, rowid")?;
         let entries = stmt
-            .query_map([id], |r| Ok(BookEntry { id: r.get(0)?, alias: r.get(1)?, tags: tags_of(&r.get::<_, String>(2)?), note: r.get(3)? }))?
+            .query_map([id], |r| {
+                Ok(BookEntry { id: r.get(0)?, alias: r.get(1)?, tags: tags_of(&r.get::<_, String>(2)?), note: r.get(3)?, password: r.get(4)? })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Book { tags: tags_of(&tags), entries })
+        Ok(Book { tags: tags_of(&tags), entries, colors: serde_json::from_str(&colors).unwrap_or_default(), password })
     }
 
-    /// Replace a book's contents; returns its new revision.
+    /// Replace a book's contents; returns its new revision. Computers that
+    /// are no longer in it go to its recycle bin.
     pub fn save_book(&self, id: i64, b: &Book) -> Result<i64> {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
-        tx.execute("UPDATE books SET tags=?2, rev=rev+1 WHERE id=?1", params![id, serde_json::to_string(&b.tags)?])?;
-        tx.execute("DELETE FROM book_entries WHERE book=?1", [id])?;
+        let now = crate::now() as i64;
+        tx.execute(
+            "UPDATE books SET tags=?2, tag_colors=?3, password=?4, rev=rev+1 WHERE id=?1",
+            params![id, serde_json::to_string(&b.tags)?, serde_json::to_string(&b.colors)?, b.password],
+        )?;
+        tx.execute("UPDATE book_entries SET deleted=?2 WHERE book=?1 AND deleted IS NULL", params![id, now])?;
         for (i, e) in b.entries.iter().enumerate() {
             tx.execute(
-                "INSERT OR REPLACE INTO book_entries (book, peer, alias, tags, note, pos) VALUES (?1,?2,?3,?4,?5,?6)",
-                params![id, e.id, e.alias, serde_json::to_string(&e.tags)?, e.note, i as i64],
+                "INSERT OR REPLACE INTO book_entries (book, peer, alias, tags, note, pos, password, deleted) VALUES (?1,?2,?3,?4,?5,?6,?7,NULL)",
+                params![id, e.id, e.alias, serde_json::to_string(&e.tags)?, e.note, i as i64, e.password],
             )?;
         }
+        tx.execute("DELETE FROM book_entries WHERE book=?1 AND deleted IS NOT NULL AND deleted < ?2", params![id, now - BIN_DAYS * 86400])?;
         let rev: i64 = tx.query_row("SELECT rev FROM books WHERE id=?1", [id], |r| r.get(0))?;
         tx.commit()?;
         Ok(rev)
+    }
+
+    /// The computers in a book's recycle bin, newest first.
+    pub fn book_bin(&self, id: i64) -> Result<Vec<BinEntry>> {
+        let c = self.0.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT peer, alias, deleted FROM book_entries WHERE book=?1 AND deleted IS NOT NULL AND deleted >= ?2 ORDER BY deleted DESC, peer",
+        )?;
+        let cutoff = crate::now() as i64 - BIN_DAYS * 86400;
+        let rows = stmt.query_map(params![id, cutoff], |r| Ok(BinEntry { peer: r.get(0)?, alias: r.get(1)?, deleted: r.get(2)? }))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Put a computer back from the bin (at the end of the book); returns
+    /// the new revision, or None if it isn't in the bin.
+    pub fn restore_from_bin(&self, id: i64, peer: &str) -> Result<Option<i64>> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        let pos: i64 = tx.query_row("SELECT COALESCE(MAX(pos), -1) + 1 FROM book_entries WHERE book=?1 AND deleted IS NULL", [id], |r| r.get(0))?;
+        if tx.execute("UPDATE book_entries SET deleted=NULL, pos=?3 WHERE book=?1 AND peer=?2 AND deleted IS NOT NULL", params![id, peer, pos])? == 0 {
+            return Ok(None);
+        }
+        tx.execute("UPDATE books SET rev=rev+1 WHERE id=?1", [id])?;
+        let rev: i64 = tx.query_row("SELECT rev FROM books WHERE id=?1", [id], |r| r.get(0))?;
+        tx.commit()?;
+        Ok(Some(rev))
+    }
+
+    /// Delete computers from the bin for good: one, or all of them.
+    pub fn purge_bin(&self, id: i64, peer: Option<&str>) -> Result<usize> {
+        let c = self.0.lock().unwrap();
+        Ok(match peer {
+            Some(p) => c.execute("DELETE FROM book_entries WHERE book=?1 AND peer=?2 AND deleted IS NOT NULL", params![id, p])?,
+            None => c.execute("DELETE FROM book_entries WHERE book=?1 AND deleted IS NOT NULL", [id])?,
+        })
     }
 
     /// Users who can read a book (to tell their apps it changed).
@@ -1025,7 +1102,8 @@ impl Db {
             "SELECT owner FROM books WHERE id=?1
              UNION SELECT id FROM users WHERE role='admin' AND (SELECT personal FROM books WHERE id=?1)=0
              UNION SELECT target FROM book_shares WHERE book=?1 AND kind='user'
-             UNION SELECT u.id FROM users u JOIN book_shares s ON s.book=?1 AND s.kind='group' AND s.target=COALESCE(u.group_id, ?2)",
+             UNION SELECT u.id FROM users u JOIN book_shares s ON s.book=?1 AND s.kind='group' AND s.target=COALESCE(u.group_id, ?2)
+             UNION SELECT u.id FROM users u JOIN book_shares s ON s.book=?1 AND s.kind='everyone'",
         )?;
         let rows = stmt.query_map(params![id, def], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
         Ok(rows)
@@ -1142,24 +1220,41 @@ mod tests {
         let bob_u = db.user(bob).unwrap().unwrap();
         let b = db.book(shared).unwrap().unwrap();
         assert_eq!(db.book_right(&bob_u, &b).unwrap(), None);
-        db.put_share(shared, ShareTo::Group(support), false).unwrap();
+        db.put_share(shared, ShareTo::Group(support), access::BookRight::Read).unwrap();
         assert_eq!(db.book_right(&bob_u, &b).unwrap(), Some(access::BookRight::Read));
-        db.put_share(shared, ShareTo::User(bob), true).unwrap();
+        db.put_share(shared, ShareTo::User(bob), access::BookRight::Write).unwrap();
         assert_eq!(db.book_right(&bob_u, &b).unwrap(), Some(access::BookRight::Write));
         let mut readers = db.book_readers(shared).unwrap();
         readers.sort();
         assert_eq!(readers, vec![admin, bob]);
         assert_eq!(db.book_readers(p).unwrap(), vec![bob], "admins don't read personal books");
         let mut book = Book::default();
-        book.apply(&tether_proto::book::BookOp::Upsert(BookEntry { id: "123456789".into(), alias: "A".into(), tags: vec!["x".into()], note: String::new() })).unwrap();
+        book.apply(&tether_proto::book::BookOp::Upsert(BookEntry { id: "123456789".into(), alias: "A".into(), tags: vec!["x".into()], ..Default::default() })).unwrap();
         let rev = db.save_book(shared, &book).unwrap();
         assert!(rev > b.rev);
         assert_eq!(db.book_content(shared).unwrap(), book);
+        // Removing a computer puts it in the recycle bin, and it comes back.
+        book.apply(&tether_proto::book::BookOp::Remove("123456789".into())).unwrap();
+        db.save_book(shared, &book).unwrap();
+        assert!(db.book_content(shared).unwrap().entries.is_empty());
+        assert_eq!(db.book(shared).unwrap().unwrap().entries, 0);
+        assert_eq!(db.book_bin(shared).unwrap().len(), 1);
+        assert!(db.restore_from_bin(shared, "123456789").unwrap().is_some());
+        assert_eq!(db.book_content(shared).unwrap().entries.len(), 1);
+        assert!(db.book_bin(shared).unwrap().is_empty());
+        db.save_book(shared, &Book::default()).unwrap();
+        assert_eq!(db.purge_bin(shared, None).unwrap(), 1);
+        assert!(db.restore_from_bin(shared, "123456789").unwrap().is_none());
+        // A share to everyone reaches every user.
+        let carol = db.create_user("carol", "h", UserRole::User, false).unwrap();
+        db.put_share(shared, ShareTo::Everyone, access::BookRight::Manage).unwrap();
+        assert!(db.book_readers(shared).unwrap().contains(&carol));
+        assert_eq!(db.book_right(&db.user(carol).unwrap().unwrap(), &b).unwrap(), Some(access::BookRight::Manage));
         // Deleting bob removes his personal book and his user shares.
         db.delete_user(bob).unwrap();
         assert!(db.book(p).unwrap().is_none());
-        assert_eq!(db.book_shares(shared).unwrap().len(), 1);
+        assert_eq!(db.book_shares(shared).unwrap().len(), 2);
         db.delete_group(false, support).unwrap();
-        assert!(db.book_shares(shared).unwrap().is_empty());
+        assert_eq!(db.book_shares(shared).unwrap().len(), 1, "only the share to everyone is left");
     }
 }

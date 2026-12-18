@@ -53,6 +53,13 @@ pub struct Config {
     /// Address book tags, in the order they were made.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Colors picked for address book tags (0xRRGGBB).
+    #[serde(default)]
+    pub tag_colors: Vec<(String, u32)>,
+    /// Address book tag filter: a computer must have every picked tag
+    /// (RustDesk's "Filter by intersection"), not just one of them.
+    #[serde(default)]
+    pub tag_and: bool,
     /// Image quality new sessions start with.
     #[serde(default)]
     pub quality: Quality,
@@ -649,6 +656,8 @@ impl Config {
                 peers: BTreeMap::new(),
                 book: Vec::new(),
                 tags: Vec::new(),
+                tag_colors: Vec::new(),
+                tag_and: false,
                 quality: Quality::default(),
                 codec: CodecPref::default(),
                 toolbar_unpinned: false,
@@ -784,8 +793,12 @@ impl Config {
         }
         if self.tags.iter().any(|t| t == new) {
             self.tags.retain(|t| t != old);
+            self.tag_colors.retain(|(t, _)| t != old);
         } else if let Some(t) = self.tags.iter_mut().find(|t| *t == old) {
             *t = new.to_string();
+            if let Some((t, _)) = self.tag_colors.iter_mut().find(|(t, _)| t == old) {
+                *t = new.to_string();
+            }
         }
         for p in self.peers.values_mut() {
             if p.tags.iter().any(|t| t == old) {
@@ -799,6 +812,7 @@ impl Config {
 
     pub fn tag_remove(&mut self, tag: &str) {
         self.tags.retain(|t| t != tag);
+        self.tag_colors.retain(|(t, _)| t != tag);
         for p in self.peers.values_mut() {
             p.tags.retain(|t| t != tag);
         }
@@ -1162,9 +1176,11 @@ impl Config {
                 .iter()
                 .map(|id| {
                     let p = self.peers.get(id).cloned().unwrap_or_default();
-                    BookEntry { id: id.clone(), alias: p.alias, tags: p.tags, note: String::new() }
+                    BookEntry { id: id.clone(), alias: p.alias, tags: p.tags, ..Default::default() }
                 })
                 .collect(),
+            colors: self.tag_colors.clone(),
+            ..Default::default()
         }
     }
 
@@ -1188,6 +1204,12 @@ impl Config {
             }
             BookOp::RenameTag { from, to } => self.tag_rename(from, to),
             BookOp::RemoveTag(t) => self.tag_remove(t),
+            BookOp::SetTagColor { tag, color } => {
+                self.tag_colors.retain(|(t, _)| t != tag);
+                if let Some(c) = color.filter(|_| self.tags.contains(tag)) {
+                    self.tag_colors.push((tag.clone(), c & 0xff_ffff));
+                }
+            }
         }
     }
 
@@ -1246,7 +1268,7 @@ mod book_tests {
         assert_eq!(c.peers["123456789"].alias, "Office");
 
         // The same changes through the server's operations.
-        c.apply_local(&BookOp::Upsert(BookEntry { id: "111 222 333".into(), alias: "Lab".into(), tags: vec!["x".into()], note: String::new() }));
+        c.apply_local(&BookOp::Upsert(BookEntry { id: "111 222 333".into(), alias: "Lab".into(), tags: vec!["x".into()], ..Default::default() }));
         c.apply_local(&BookOp::RenameTag { from: "x".into(), to: "y".into() });
         let b = c.local_book();
         assert_eq!(b.tags, ["y"]);

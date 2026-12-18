@@ -66,6 +66,7 @@ pub fn routes() -> Router<Shared> {
         .route("/settings/retention", post(settings::retention_save))
         .route("/settings/twofa", post(settings::twofa_save))
         .route("/settings/alarms", post(settings::alarms_save))
+        .route("/settings/books", post(settings::books_save))
         .route("/settings/sso", get(settings::sso))
         .route("/settings/sso/{id}", get(settings::sso_edit).post(settings::sso_save))
         .route("/settings/sso/{id}/delete", post(settings::sso_delete))

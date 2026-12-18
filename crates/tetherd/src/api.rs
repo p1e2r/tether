@@ -5,7 +5,7 @@
 //! user can: admins see everything, other users their own devices and records.
 
 use crate::{
-    access::{ShareTo, Target},
+    access::{BookRight, ShareTo, Target},
     actions::{self, Actor},
     adminroles::{self, On, Perm},
     policy,
@@ -58,6 +58,9 @@ pub fn routes() -> Router<Shared> {
         .route("/api/books/{id}/entries/{peer}", axum::routing::delete(delete_entry))
         .route("/api/books/{id}/shares", get(book_shares).post(share_book))
         .route("/api/books/{id}/shares/{share}", axum::routing::delete(unshare_book))
+        .route("/api/books/{id}/password", post(book_password))
+        .route("/api/books/{id}/bin", get(book_bin).delete(empty_bin))
+        .route("/api/books/{id}/bin/{peer}", post(restore_entry).delete(purge_entry))
         .route("/api/relays", get(relays_list).post(relay_create))
         .route("/api/relays/heartbeat", post(crate::relays::heartbeat))
         .route("/api/relays/builtin", post(relay_builtin))
@@ -943,23 +946,77 @@ async fn book_shares(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) 
 struct ShareBody {
     /// A username...
     user: Option<String>,
-    /// ...or a user group id.
+    /// ...or a user group id...
     group: Option<i64>,
+    /// ...or true for everyone.
+    #[serde(default)]
+    everyone: bool,
     #[serde(default)]
     write: bool,
+    /// "read", "write" or "full" (wins over `write`).
+    level: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BookPassword {
+    password: String,
+}
+
+async fn book_password(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<BookPassword>) -> Response {
+    match policy::set_book_password(&st, &u.actor(), id, &b.password) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn book_bin(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match policy::book_bin(&st, &u.user, id) {
+        Ok(v) => Json(v).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn restore_entry(State(st): State<Shared>, u: ApiUser, Path((id, peer)): Path<(i64, String)>) -> Response {
+    match policy::restore_entry(&st, &u.actor(), id, &peer) {
+        Ok(()) => Json(json!({ "restored": peer })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn purge_entry(State(st): State<Shared>, u: ApiUser, Path((id, peer)): Path<(i64, String)>) -> Response {
+    match policy::purge_bin(&st, &u.actor(), id, Some(&peer)) {
+        Ok(n) => Json(json!({ "deleted": n })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn empty_bin(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match policy::purge_bin(&st, &u.actor(), id, None) {
+        Ok(n) => Json(json!({ "deleted": n })).into_response(),
+        Err(m) => refused(m),
+    }
 }
 
 async fn share_book(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<ShareBody>) -> Response {
     let to = match (&b.user, b.group) {
+        (None, None) if b.everyone => ShareTo::Everyone,
         (Some(name), None) => match st.db.user_by_name(name) {
             Ok(Some(x)) => ShareTo::User(x.id),
             Ok(None) => return err(StatusCode::NOT_FOUND, format!("No user named {name}")),
             Err(e) => return internal_err(e),
         },
         (None, Some(g)) => ShareTo::Group(g),
-        _ => return err(StatusCode::BAD_REQUEST, "give user or group"),
+        _ => return err(StatusCode::BAD_REQUEST, "give user, group or everyone"),
     };
-    match policy::share_book(&st, &u.actor(), id, to, b.write) {
+    let level = match b.level.as_deref() {
+        Some("read") => BookRight::Read,
+        Some("write") => BookRight::Write,
+        Some("full") => BookRight::Manage,
+        Some(_) => return err(StatusCode::BAD_REQUEST, "level is read, write or full"),
+        None if b.write => BookRight::Write,
+        None => BookRight::Read,
+    };
+    match policy::share_book(&st, &u.actor(), id, to, level) {
         Ok(()) => book_shares(State(st), u, Path(id)).await,
         Err(m) => refused(m),
     }

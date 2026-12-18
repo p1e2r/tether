@@ -154,9 +154,13 @@ pub struct MainWindow {
     scanning: bool,
     book_id: Entity<TextField>,
     book_alias: Entity<TextField>,
+    /// A password the server's address book keeps for the computer.
+    book_pw: Entity<TextField>,
     tag_name: Entity<TextField>,
     /// Address book tags picked to filter the list (any of them matches).
     tag_filter: Vec<String>,
+    /// "Untagged" is picked in the tag filter.
+    untagged: bool,
     /// Tags ticked in the add and edit dialogs.
     pick_tags: Vec<String>,
     login_user: Entity<TextField>,
@@ -220,6 +224,8 @@ impl MainWindow {
         let search = cx.new(|cx| TextField::new(n_("Search ID, name or user"), false, cx));
         let book_id = cx.new(|cx| TextField::new(n_("ID or IP address"), false, cx));
         let book_alias = cx.new(|cx| TextField::new(n_("Name (optional)"), false, cx));
+        let book_pw = cx.new(|cx| TextField::new(n_("Password (optional)"), true, cx));
+        cx.subscribe_in(&book_pw, window, |this, _, _: &Submit, _, cx| this.finish_add(cx)).detach();
         let tag_name = cx.new(|cx| TextField::new(n_("Tag name"), false, cx));
         cx.subscribe_in(&book_id, window, |this, _, _: &Submit, _, cx| this.finish_add(cx)).detach();
         cx.subscribe_in(&book_alias, window, |this, _, _: &Submit, _, cx| this.finish_add(cx)).detach();
@@ -272,8 +278,10 @@ impl MainWindow {
             scanning: false,
             book_id,
             book_alias,
+            book_pw,
             tag_name,
             tag_filter: Vec::new(),
+            untagged: false,
             pick_tags: Vec::new(),
             login_user,
             login_pw,
@@ -697,9 +705,26 @@ impl MainWindow {
         }
     }
 
-    /// The tags in the order that gives them their colors in the list shown.
-    fn tag_order(&self) -> Vec<String> {
-        if self.peer_tab == PeerTab::AddressBook { self.shown_book().1.tags } else { self.core.cfg().tags }
+    /// The tags in the order that gives them their colors in the list
+    /// shown, with the colors picked for them.
+    fn tag_order(&self) -> (Vec<String>, Vec<(String, u32)>) {
+        if self.peer_tab == PeerTab::AddressBook {
+            let b = self.shown_book().1;
+            (b.tags, b.colors)
+        } else {
+            let cfg = self.core.cfg();
+            (cfg.tags, cfg.tag_colors)
+        }
+    }
+
+    /// The password the address book keeps for a computer (its own, else
+    /// the book's), to connect with; empty when there's none or another
+    /// list is shown.
+    fn book_password(&self, id: &str) -> String {
+        if self.peer_tab != PeerTab::AddressBook {
+            return String::new();
+        }
+        self.shown_book().1.password_for(id).unwrap_or_default().to_string()
     }
 
     /// A computer's name as the list shown has it.
@@ -723,20 +748,23 @@ impl MainWindow {
             this.book = Which::Local;
             this.book_chosen = true;
             this.tag_filter.clear();
+            this.untagged = false;
         })
         .checked(cur == Which::Local)];
         for (n, b) in list.into_iter().enumerate() {
             let w = Which::Server(b.id);
-            let label = match (b.personal || b.owner == me, b.writable) {
-                (true, _) => b.name.clone(),
-                (false, true) => trf("{0} (shared by {1})", &[&b.name, &b.owner]),
-                (false, false) => trf("{0} (shared by {1}, read-only)", &[&b.name, &b.owner]),
+            let label = match (b.personal || b.owner == me, b.writable, b.full) {
+                (true, _, _) => b.name.clone(),
+                (false, _, true) => trf("{0} (shared by {1}, full control)", &[&b.name, &b.owner]),
+                (false, true, false) => trf("{0} (shared by {1}, read and write)", &[&b.name, &b.owner]),
+                (false, false, false) => trf("{0} (shared by {1}, read-only)", &[&b.name, &b.owner]),
             };
             items.push(
                 MenuItem::new(label, move |this: &mut Self, _, _| {
                     this.book = w;
                     this.book_chosen = true;
                     this.tag_filter.clear();
+                    this.untagged = false;
                 })
                 .checked(cur == w),
             );
@@ -838,6 +866,7 @@ impl MainWindow {
         let has_id = prefill.is_some();
         self.book_id.update(cx, |f, cx| f.set(prefill.unwrap_or_default(), cx));
         self.book_alias.update(cx, |f, cx| f.set(alias, cx));
+        self.book_pw.update(cx, |f, cx| f.set("", cx));
         self.pick_tags = self.tag_filter.clone();
         let focus = if has_id { self.book_alias.read(cx).focus.clone() } else { self.book_id.read(cx).focus.clone() };
         window.focus(&focus, cx);
@@ -859,11 +888,16 @@ impl MainWindow {
             }
         };
         let alias = self.book_alias.update(cx, |f, cx| f.take(cx)).trim().to_string();
+        let pw = self.book_pw.update(cx, |f, cx| f.take(cx));
         let tags = std::mem::take(&mut self.pick_tags);
         let (w, book, _) = self.shown_book();
         let mut e = book.entry(&id).cloned().unwrap_or(BookEntry { id: id.clone(), ..Default::default() });
         if !alias.is_empty() {
             e.alias = alias;
+        }
+        // An empty box keeps the password saved before.
+        if !pw.is_empty() && w != Which::Local {
+            e.password = pw;
         }
         for t in tags {
             if !e.tags.contains(&t) {
@@ -934,7 +968,7 @@ impl MainWindow {
     }
 
     fn tag_menu(&mut self, tag: String, at: gpui::Point<gpui::Pixels>) {
-        let (a, b) = (tag.clone(), tag);
+        let (a, b, c) = (tag.clone(), tag.clone(), tag);
         self.menu = Some(Menu {
             at,
             items: vec![
@@ -946,9 +980,45 @@ impl MainWindow {
                     window.focus(&this.tag_name.read(cx).focus.clone(), cx);
                     this.dialog = Some(Dialog::RenameTag(a.clone()));
                 }),
+                MenuItem::new(tr("Change color"), move |this: &mut Self, _, _| this.color_menu(c.clone(), at)),
                 MenuItem::new(tr("Delete"), move |this: &mut Self, _, _| this.dialog = Some(Dialog::RemoveTag(b.clone()))).danger(),
             ],
         });
+    }
+
+    /// The colors a tag can have (RustDesk lets you color tags).
+    fn color_menu(&mut self, tag: String, at: gpui::Point<gpui::Pixels>) {
+        let cur = self.shown_book().1.color(&tag);
+        // Names in the order of `TAG_COLORS`, so they get translated.
+        let names = [
+            tr("Red"),
+            tr("Pink"),
+            tr("Purple"),
+            tr("Indigo"),
+            tr("Blue"),
+            tr("Cyan"),
+            tr("Teal"),
+            tr("Green"),
+            tr("Lime"),
+            tr("Amber"),
+            tr("Orange"),
+            tr("Brown"),
+        ];
+        let t0 = tag.clone();
+        let mut items = vec![MenuItem::new(tr("Default color"), move |this: &mut Self, _, cx| {
+            this.edit_book(vec![BookOp::SetTagColor { tag: t0.clone(), color: None }], cx);
+        })
+        .checked(cur.is_none())];
+        for (name, (_, rgb)) in names.into_iter().zip(tether_proto::book::TAG_COLORS) {
+            let t1 = tag.clone();
+            items.push(
+                MenuItem::new(name, move |this: &mut Self, _, cx| {
+                    this.edit_book(vec![BookOp::SetTagColor { tag: t1.clone(), color: Some(rgb) }], cx);
+                })
+                .checked(cur == Some(rgb)),
+            );
+        }
+        self.menu = Some(Menu { at, items });
     }
 
     // --- tab bar -----------------------------------------------------------
@@ -1331,7 +1401,7 @@ impl MainWindow {
                     p.tags = e.tags;
                     (e.id, p)
                 })
-                .filter(|(_, p)| self.tag_filter.is_empty() || p.tags.iter().any(|t| self.tag_filter.contains(t)))
+                .filter(|(_, p)| tag_match(&p.tags, &self.tag_filter, self.untagged, cfg.tag_and))
                 .collect(),
         };
         if self.searching && !q.is_empty() {
@@ -1356,20 +1426,20 @@ impl MainWindow {
         self.menu = Some(Menu {
             at,
             items: vec![
-                MenuItem::new(tr("Connect"), move |_, _, cx| super::open_session(cx, a.clone(), String::new(), SessionKind::Control)),
-                MenuItem::new(tr("Transfer file"), move |_, _, cx| super::open_session(cx, b.clone(), String::new(), SessionKind::FileTransfer)),
-                MenuItem::new(tr("View only"), move |_, _, cx| super::open_session(cx, c2.clone(), String::new(), SessionKind::View)),
+                MenuItem::new(tr("Connect"), move |this: &mut Self, _, cx| super::open_session(cx, a.clone(), this.book_password(&a), SessionKind::Control)),
+                MenuItem::new(tr("Transfer file"), move |this: &mut Self, _, cx| super::open_session(cx, b.clone(), this.book_password(&b), SessionKind::FileTransfer)),
+                MenuItem::new(tr("View only"), move |this: &mut Self, _, cx| super::open_session(cx, c2.clone(), this.book_password(&c2), SessionKind::View)),
                 MenuItem::new(tr("TCP tunneling"), {
                     let id = id.clone();
-                    move |_, _, cx| super::open_session(cx, id.clone(), String::new(), SessionKind::Tunnel)
+                    move |this: &mut Self, _, cx| super::open_session(cx, id.clone(), this.book_password(&id), SessionKind::Tunnel)
                 }),
                 MenuItem::new(tr("Terminal"), {
                     let id = id.clone();
-                    move |_, _, cx| super::open_session(cx, id.clone(), String::new(), SessionKind::Terminal)
+                    move |this: &mut Self, _, cx| super::open_session(cx, id.clone(), this.book_password(&id), SessionKind::Terminal)
                 }),
                 MenuItem::new(tr("View camera"), {
                     let id = id.clone();
-                    move |_, _, cx| super::open_session(cx, id.clone(), String::new(), SessionKind::Camera)
+                    move |this: &mut Self, _, cx| super::open_session(cx, id.clone(), this.book_password(&id), SessionKind::Camera)
                 }),
                 MenuItem::new(tr("Rename"), move |this: &mut Self, window, cx| {
                     let alias = this.alias_of(&d);
@@ -1561,7 +1631,7 @@ impl MainWindow {
                 PeerTab::Favorites => tr("Add computers to your favorites from their menu."),
                 PeerTab::Discovered if self.scanning => tr("Looking for computers on this network…"),
                 PeerTab::Discovered => tr("No tether computers answered on this network."),
-                PeerTab::AddressBook if !self.tag_filter.is_empty() => tr("No computers have these tags."),
+                PeerTab::AddressBook if !self.tag_filter.is_empty() || self.untagged => tr("No computers have these tags."),
                 PeerTab::AddressBook if read_only => tr("Nothing in this shared address book yet."),
                 PeerTab::AddressBook => tr("This address book is empty. Add a computer with the + button."),
             };
@@ -1615,12 +1685,12 @@ impl MainWindow {
     /// The address book's tag list: click to filter, menu to rename or delete.
     fn tag_pane(&mut self, t: Theme, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let (_, book, writable) = self.shown_book();
-        let all_tags = book.tags;
+        let (all_tags, picked) = (book.tags, book.colors);
         let mut wrap = div().flex().flex_wrap().gap(px(6.));
         for (n, tag) in all_tags.clone().into_iter().enumerate() {
             let on = self.tag_filter.contains(&tag);
             let (a, b) = (tag.clone(), tag.clone());
-            let color = tag_color(&tag, &all_tags);
+            let color = tag_color(&tag, &all_tags, &picked);
             wrap = wrap.child(
                 div()
                     .id(("tag", n))
@@ -1643,7 +1713,18 @@ impl MainWindow {
                     ),
             );
         }
-        let any = !self.tag_filter.is_empty();
+        let any = !self.tag_filter.is_empty() || self.untagged;
+        let and = self.core.cfg().tag_and;
+        if !all_tags.is_empty() {
+            wrap = wrap.child(
+                div().id("tag-untagged").child(tag_chip("tag-untagged-chip", tr("Untagged"), c(t.muted), self.untagged).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.untagged = !this.untagged;
+                        cx.notify();
+                    },
+                ))),
+            );
+        }
         div()
             .id("tag-pane")
             .w(px(180.))
@@ -1664,7 +1745,7 @@ impl MainWindow {
                     .flex()
                     .items_center()
                     .child(div().flex_1().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child(tr("Tags")))
-                    .when(writable || any, |d| d.child(icon_button(t, "tags-menu", "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    .child(div().child(icon_button(t, "tags-menu", "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         let mut items = Vec::new();
                         if writable {
                             items.push(MenuItem::new(tr("Add tag"), |this: &mut Self, window, cx| {
@@ -1674,8 +1755,15 @@ impl MainWindow {
                             }));
                         }
                         if any {
-                            items.push(MenuItem::new(tr("Unselect all tags"), |this: &mut Self, _, _| this.tag_filter.clear()));
+                            items.push(MenuItem::new(tr("Unselect all tags"), |this: &mut Self, _, _| {
+                                this.tag_filter.clear();
+                                this.untagged = false;
+                            }));
                         }
+                        items.push(
+                            MenuItem::new(tr("Filter by intersection"), |this: &mut Self, _, _| this.core.update_cfg(|c| c.tag_and = !c.tag_and))
+                                .checked(and),
+                        );
                         if !items.is_empty() {
                             this.menu = Some(Menu { at: ev.position(), items });
                         }
@@ -1705,7 +1793,7 @@ impl MainWindow {
             _ => String::new(),
         };
         let top = peer_color(&id, &p.os).opacity(0.5);
-        let all_tags = self.tag_order();
+        let (all_tags, picked) = self.tag_order();
         let (cid, mid) = (id.clone(), id.clone());
         div()
             .id(("peer", n))
@@ -1719,9 +1807,9 @@ impl MainWindow {
             .flex_col()
             .cursor_pointer()
             .hover(|s| s.shadow(elevation::level(2)))
-            .on_click(cx.listener(move |_, ev: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
-                    super::open_session(cx, cid.clone(), String::new(), SessionKind::Control);
+                    super::open_session(cx, cid.clone(), this.book_password(&cid), SessionKind::Control);
                 }
             }))
             .child(
@@ -1746,7 +1834,7 @@ impl MainWindow {
                     .gap_2()
                     .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { t.ok } else { t.hint })))
                     .child(div().flex_1().overflow_hidden().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child(Self::peer_label(&id, &p)))
-                    .children(p.tags.iter().take(4).map(|tag| div().size(px(8.)).rounded_full().bg(tag_color(tag, &all_tags))))
+                    .children(p.tags.iter().take(4).map(|tag| div().size(px(8.)).rounded_full().bg(tag_color(tag, &all_tags, &picked))))
                     .when(p.favorite, |d| d.child(icon_filled("star", 16., t.warn)))
                     .child(icon_button(t, ("peer-menu", n), "ellipsis-vertical", 14.).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         cx.stop_propagation();
@@ -1762,7 +1850,7 @@ impl MainWindow {
             (false, true) => p.hostname.clone(),
             (false, false) => format!("{}@{}", p.username, p.hostname),
         };
-        let all_tags = self.tag_order();
+        let (all_tags, picked) = self.tag_order();
         let (cid, mid) = (id.clone(), id.clone());
         div()
             .id(("peer-row", n))
@@ -1776,9 +1864,9 @@ impl MainWindow {
             .overflow_hidden()
             .cursor_pointer()
             .hover(move |s| s.bg(c(t.surface_high)))
-            .on_click(cx.listener(move |_, ev: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
-                    super::open_session(cx, cid.clone(), String::new(), SessionKind::Control);
+                    super::open_session(cx, cid.clone(), this.book_password(&cid), SessionKind::Control);
                 }
             }))
             .child(div().w(px(48.)).h_full().bg(peer_color(&id, &p.os).opacity(0.5)).flex().items_center().justify_center().child(icon(Self::os_icon(&p.os), 22., 0xffffff)))
@@ -1797,7 +1885,7 @@ impl MainWindow {
                     .border_color(c(t.border))
                     .text_size(px(font::LABEL_MEDIUM))
                     .text_color(c(t.muted))
-                    .child(div().size(px(6.)).rounded_full().bg(tag_color(tag, &all_tags)))
+                    .child(div().size(px(6.)).rounded_full().bg(tag_color(tag, &all_tags, &picked)))
                     .child(tag.clone())
             }))
             .when(p.favorite, |d| d.child(icon_filled("star", 16., t.warn)))
@@ -2823,12 +2911,13 @@ impl MainWindow {
 
     /// Tags to tick in the add and edit dialogs, with a field to make a new one.
     fn tag_picker(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
-        let all_tags = self.shown_book().1.tags;
+        let book = self.shown_book().1;
+        let (all_tags, picked) = (book.tags, book.colors);
         let mut wrap = div().flex().flex_wrap().gap(px(6.));
         for (n, tag) in all_tags.clone().into_iter().enumerate() {
             let on = self.pick_tags.contains(&tag);
             let a = tag.clone();
-            let color = tag_color(&tag, &all_tags);
+            let color = tag_color(&tag, &all_tags, &picked);
             wrap = wrap.child(tag_chip(("pick-tag", n), tag, color, on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if let Some(i) = this.pick_tags.iter().position(|t| *t == a) {
                     this.pick_tags.remove(i);
@@ -2871,7 +2960,14 @@ impl MainWindow {
                     t,
                     title,
                     Some("book-user"),
-                    div().flex().flex_col().gap_3().child(self.book_id.clone()).child(self.book_alias.clone()).child(picker),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(self.book_id.clone())
+                        .child(self.book_alias.clone())
+                        .when(w != Which::Local, |d| d.child(self.book_pw.clone()))
+                        .child(picker),
                     div().flex().child(Self::cancel_btn(t, "add-cancel", cx)).child(
                         button(t, "add-ok", tr("OK"), Btn::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.finish_add(cx))),
                     ),
@@ -3213,5 +3309,19 @@ pub(super) fn sync_cm(core: &CoreRef, cx: &mut App) {
             cx.global_mut::<Windows>().cm = None;
         }
         (false, None) => {}
+    }
+}
+
+/// Whether a computer's tags pass the address book's tag filter: any picked
+/// tag, or all of them with "Filter by intersection"; "Untagged" picks the
+/// computers with no tags.
+fn tag_match(tags: &[String], picked: &[String], untagged: bool, and: bool) -> bool {
+    if picked.is_empty() && !untagged {
+        return true;
+    }
+    if and {
+        (!untagged || tags.is_empty()) && picked.iter().all(|t| tags.contains(t))
+    } else {
+        (untagged && tags.is_empty()) || tags.iter().any(|t| picked.contains(t))
     }
 }

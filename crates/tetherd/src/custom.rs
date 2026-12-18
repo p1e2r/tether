@@ -613,6 +613,7 @@ fn apply_presets(st: &Shared, device: &str, cc: &CustomClient) {
                     alias: get("preset-address-book-alias").unwrap_or_default().to_string(),
                     tags: get("preset-address-book-tag").map(|t| t.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()).unwrap_or_default(),
                     note: get("preset-address-book-note").unwrap_or_default().to_string(),
+                    ..Default::default()
                 };
                 if let Err(e) = crate::policy::edit_book(st, &a, b.id, &[tether_proto::book::BookOp::Upsert(entry)]) {
                     warn("preset-address-book-name", e);

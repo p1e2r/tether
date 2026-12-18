@@ -188,7 +188,10 @@ pub fn peer_color(id: &str, os: &str) -> Hsla {
 
 /// A color for an address book tag, from its place in the tag list, so the
 /// first dozen or so tags all look different.
-pub fn tag_color(tag: &str, all: &[String]) -> Hsla {
+pub fn tag_color(tag: &str, all: &[String], picked: &[(String, u32)]) -> Hsla {
+    if let Some((_, rgb)) = picked.iter().find(|(t, _)| t == tag) {
+        return gpui::rgb(*rgb).into();
+    }
     let n = all.iter().position(|t| t == tag).unwrap_or_else(|| {
         let mut h: u32 = 0x811c_9dc5;
         for b in tag.bytes() {

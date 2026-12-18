@@ -18,7 +18,7 @@ use crate::{
     Shared,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     response::Response,
 };
 use maud::{html, Markup};
@@ -1172,9 +1172,9 @@ pub async fn strategy_action(State(st): State<Shared>, c: Console, Path((id, act
 
 fn right_chip(r: BookRight) -> Markup {
     match r {
-        BookRight::Manage => html! { span.chip.primary { "Can manage" } },
-        BookRight::Write => html! { span.chip.ok { "Can edit" } },
-        BookRight::Read => html! { span.chip { "Read-only" } },
+        BookRight::Manage => html! { span.chip.primary { (r.label()) } },
+        BookRight::Write => html! { span.chip.ok { (r.label()) } },
+        BookRight::Read => html! { span.chip { (r.label()) } },
     }
 }
 
@@ -1185,8 +1185,8 @@ pub async fn books(State(st): State<Shared>, c: Console) -> Response {
     };
     let body = html! {
         p.muted.narrow {
-            "Address books keep the computers people connect to: ID, name, tags and a note (never passwords). "
-            "Everyone has \"My address book\", which only they see. Shared address books can be shared with users or user groups, read-only or to edit. "
+            "Address books keep the computers people connect to: ID, name, tags, a note and, if you like, a password the apps use to connect. "
+            "Everyone has \"My address book\", which only they see. Shared address books can be shared with users, user groups or everyone: read only, read and write, or full control. "
             "The Tether app shows them when it's logged in to this server."
         }
         div.card {
@@ -1229,7 +1229,15 @@ pub async fn book_create(State(st): State<Shared>, c: Console, axum::Form(f): Fo
     }
 }
 
-pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> Response {
+/// A tag chip in its colour (the nearest one the console offers).
+fn tag_chip(book: &tether_proto::book::Book, t: &str) -> Markup {
+    match book.color(t) {
+        Some(c) => html! { span class={ "chip tag-c" (tether_proto::book::nearest_color(c)) } { (t) } },
+        None => html! { span.chip { (t) } },
+    }
+}
+
+pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>, Query(q): Query<HashMap<String, String>>) -> Response {
     let Ok((b, right)) = policy::book(&st, &c.user, id) else { return not_found(&st, &c, Nav::Books, "There's no such address book, or it isn't shared with you.") };
     let content = st.db.book_content(id).unwrap_or_default();
     let shares = st.db.book_shares(id).unwrap_or_default();
@@ -1237,6 +1245,20 @@ pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
     let manage = right == BookRight::Manage;
     let base = format!("/books/{id}");
     let (users, ugs) = if manage && !b.personal { (st.db.users().unwrap_or_default(), st.db.user_groups().unwrap_or_default()) } else { (vec![], vec![]) };
+    let bin = if write { st.db.book_bin(id).unwrap_or_default() } else { vec![] };
+    // "Import from the device list": the devices this account can see.
+    let devices = if write { adminroles::visible_devices(&st, &c.user) } else { vec![] };
+    let untagged = q.contains_key("untagged");
+    let tag = q.get("tag").cloned().unwrap_or_default();
+    let shown: Vec<&BookEntry> = content
+        .entries
+        .iter()
+        .filter(|e| match tag.as_str() {
+            _ if untagged => e.tags.is_empty(),
+            "" => true,
+            t => e.tags.iter().any(|x| x == t),
+        })
+        .collect();
     let body = html! {
         p.crumb { a href="/books" { (icon_small("arrow_back")) " All address books" } }
         div.row { (right_chip(right)) span.muted { "Owner: " (b.owner_name.clone().unwrap_or_else(|| "(deleted user)".into())) } }
@@ -1245,30 +1267,51 @@ pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
             div.card {
                 form.form-grid method="post" action={ (base) "/entry" } {
                     (view::csrf(&c.csrf))
-                    div.field { label for="ei" { "ID" } input #ei type="text" name="id" required maxlength="64" placeholder="123 456 789"; }
+                    div.field {
+                        label for="ei" { "ID" }
+                        input #ei type="text" name="id" required maxlength="64" placeholder="123 456 789" list="book-devices";
+                        @if !devices.is_empty() { span.help { "Start typing to pick from the device list." } }
+                        datalist #book-devices { @for d in &devices { option value=(d.id) { (device_name(d)) } } }
+                    }
                     div.field { label for="ea" { "Name" } input #ea type="text" name="alias" maxlength="64"; }
                     div.field { label for="et" { "Tags" } input #et type="text" name="tags" maxlength="400" placeholder="office, linux"; span.help { "Separate tags with commas." } }
                     div.field { label for="en" { "Note" } input #en type="text" name="note" maxlength="500"; }
+                    div.field {
+                        label for="ep" { "Password" }
+                        input #ep type="password" name="password" maxlength="128" autocomplete="new-password";
+                        span.help { "Optional. The apps use it to connect. Saving a computer again with this box empty keeps its password." }
+                    }
+                    label.check { input type="checkbox" name="clear_password" value="1"; " Remove the saved password" }
                     div.row.end { button.btn type="submit" { (icon("add")) "Save computer" } }
                 }
             }
         }
         h3.section { "Computers" }
+        @if !content.tags.is_empty() {
+            div.chips.filter-chips {
+                a class={ "chip" @if tag.is_empty() && !untagged { " primary" } } href=(base) { "All" }
+                a class={ "chip" @if untagged { " primary" } } href={ (base) "?untagged=1" } { "Untagged" }
+                @for t in &content.tags {
+                    a class={ "chip" @if !untagged && tag == *t { " primary" } } href={ (base) "?tag=" (urlencode(t)) } { (t) }
+                }
+            }
+        }
         div.table-wrap {
-            @if content.entries.is_empty() { div.empty { "No computers in this address book yet." } }
+            @if shown.is_empty() { div.empty { @if content.entries.is_empty() { "No computers in this address book yet." } @else { "No computers with this tag." } } }
             @else {
                 table {
-                    thead { tr { th { "ID" } th { "Name" } th { "Tags" } th { "Note" } @if write { th {} } } }
+                    thead { tr { th { "ID" } th { "Name" } th { "Tags" } th { "Note" } th { "Password" } @if write { th {} } } }
                     tbody {
-                        @for e in &content.entries {
+                        @for e in &shown {
                             tr {
                                 td.mono { (pretty_id(&e.id)) }
                                 td { (if e.alias.is_empty() { "-" } else { &e.alias }) }
-                                td { div.chips { @for t in &e.tags { span.chip { (t) } } } }
+                                td { div.chips { @for t in &e.tags { (tag_chip(&content, t)) } } }
                                 td.wrap.muted { (e.note) }
+                                td { @if !e.password.is_empty() { span.chip { "Saved" } } @else if !content.password.is_empty() { span.muted { "Book's" } } @else { "-" } }
                                 @if write {
                                     td.actions {
-                                        form.inline method="post" action={ (base) "/remove" } data-confirm="Remove this computer from the address book?" {
+                                        form.inline method="post" action={ (base) "/remove" } data-confirm="Move this computer to the recycle bin?" {
                                             (view::csrf(&c.csrf))
                                             input type="hidden" name="peer" value=(e.id);
                                             button.btn.danger-text.small type="submit" { "Remove" }
@@ -1277,6 +1320,70 @@ pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+        @if write && !content.tags.is_empty() {
+            h3.section { "Tags" }
+            div.card {
+                @for t in &content.tags {
+                    form.row method="post" action={ (base) "/tag_color" } {
+                        (view::csrf(&c.csrf))
+                        input type="hidden" name="tag" value=(t);
+                        span.grow1 { (tag_chip(&content, t)) }
+                        select name="color" aria-label={ "Colour of " (t) } {
+                            option value="" selected[content.color(t).is_none()] { "No colour" }
+                            @for (i, (name, rgb)) in tether_proto::book::TAG_COLORS.iter().enumerate() {
+                                option value=(rgb) selected[content.color(t).map(tether_proto::book::nearest_color) == Some(i)] { (name) }
+                            }
+                        }
+                        button.btn.tonal.small type="submit" { "Set" }
+                    }
+                }
+            }
+        }
+        @if write {
+            h3.section { "Recycle bin" }
+            div.card {
+                p.muted { "Removed computers stay here for " (crate::store::BIN_DAYS) " days." }
+                @if bin.is_empty() { p.muted { "The recycle bin is empty." } }
+                @for e in &bin {
+                    div.row {
+                        span.mono { (pretty_id(&e.peer)) }
+                        span.grow1 { (if e.alias.is_empty() { "" } else { &e.alias }) }
+                        span.muted { "Removed " (when(e.deleted)) }
+                        form.inline method="post" action={ (base) "/restore" } {
+                            (view::csrf(&c.csrf)) input type="hidden" name="peer" value=(e.peer);
+                            button.btn.text.small type="submit" { "Restore" }
+                        }
+                        form.inline method="post" action={ (base) "/purge" } data-confirm="Delete this computer for good?" {
+                            (view::csrf(&c.csrf)) input type="hidden" name="peer" value=(e.peer);
+                            button.btn.danger-text.small type="submit" { "Delete" }
+                        }
+                    }
+                }
+                @if !bin.is_empty() {
+                    form method="post" action={ (base) "/purge" } data-confirm="Delete everything in the recycle bin for good?" {
+                        (view::csrf(&c.csrf)) div.row.end { button.btn.danger-text type="submit" { (icon("delete")) "Empty recycle bin" } }
+                    }
+                }
+            }
+        }
+        @if manage {
+            h3.section { "Address book password" }
+            div.card {
+                p.muted { "The apps use it for any computer in this address book that has no password of its own. "
+                    @if content.password.is_empty() { "No password is set." } @else { "A password is set." } }
+                form.row method="post" action={ (base) "/password" } {
+                    (view::csrf(&c.csrf))
+                    div.field.grow1 { label for="bp" { "New password" } input #bp type="password" name="password" maxlength="128" autocomplete="new-password"; }
+                    button.btn.tonal type="submit" { "Save" }
+                }
+                @if !content.password.is_empty() {
+                    form method="post" action={ (base) "/password" } {
+                        (view::csrf(&c.csrf)) input type="hidden" name="password" value="";
+                        div.row.end { button.btn.danger-text type="submit" { "Remove password" } }
                     }
                 }
             }
@@ -1291,13 +1398,19 @@ pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                         div.field {
                             label for="sw" { "User or user group" }
                             select #sw name="to" {
+                                option value="all" { "Everyone" }
                                 optgroup label="User groups" { @for g in &ugs { option value={ "g" (g.id) } { (g.name) } } }
                                 optgroup label="Users" { @for u in &users { @if u.id != b.owner { option value={ "u" (u.id) } { (u.name) } } } }
                             }
                         }
                         div.field {
-                            label for="sr" { "They may" }
-                            select #sr name="write" { option value="0" { "Read" } option value="1" { "Read and edit" } }
+                            label for="sr" { "Permission" }
+                            select #sr name="level" {
+                                option value="0" { (BookRight::Read.label()) }
+                                option value="1" { (BookRight::Write.label()) }
+                                option value="2" { (BookRight::Manage.label()) }
+                            }
+                            span.help { "A share to a user wins over one to their group, which wins over one to everyone." }
                         }
                         div.row.end { button.btn.tonal type="submit" { (icon("share")) "Share" } }
                     }
@@ -1307,9 +1420,9 @@ pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                     @if shares.is_empty() { p.muted { "Nobody yet. Admins can always see and manage shared address books." } }
                     @for s in &shares {
                         div.row {
-                            @if s.kind == "group" { (icon_small("group")) } @else { (icon_small("person")) }
+                            @match s.kind.as_str() { "group" => (icon_small("group")), "everyone" => (icon_small("users")), _ => (icon_small("person")) }
                             span.grow1 { (s.target_name.clone().unwrap_or_else(|| "(deleted)".into())) }
-                            @if s.write { span.chip.ok { "Can edit" } } @else { span.chip { "Read-only" } }
+                            (right_chip(s.right()))
                             form.inline method="post" action={ (base) "/unshare" } {
                                 (view::csrf(&c.csrf))
                                 input type="hidden" name="share" value=(s.id);
@@ -1335,6 +1448,13 @@ pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
     page(&st, &c, Nav::Books, &b.name, None, body)
 }
 
+/// Percent-encode a query value.
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
 pub async fn book_action(State(st): State<Shared>, c: Console, Path((id, action)): Path<(i64, String)>, axum::Form(f): Form) -> Response {
     if let Err(r) = check_csrf(&c, &f) {
         return r;
@@ -1344,23 +1464,43 @@ pub async fn book_action(State(st): State<Shared>, c: Console, Path((id, action)
     let action2 = action.clone();
     let r = run(&st, &c, move |st, a| match action2.as_str() {
         "entry" => {
+            // An empty password box keeps the one saved; the tick clears it.
+            let id_in = tether_proto::book::entry_id(field(&f2, "id")).unwrap_or_default();
+            let old = st.db.book_content(id).ok().and_then(|b| b.entry(&id_in).map(|e| e.password.clone())).unwrap_or_default();
+            let pw = field(&f2, "password");
             let e = BookEntry {
                 id: field(&f2, "id").to_string(),
                 alias: field(&f2, "alias").to_string(),
                 tags: field(&f2, "tags").split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect(),
                 note: field(&f2, "note").to_string(),
+                password: if f2.contains_key("clear_password") { String::new() } else if pw.is_empty() { old } else { pw.to_string() },
             };
             policy::edit_book(st, a, id, &[BookOp::Upsert(e)]).map(|_| "Computer saved")
         }
-        "remove" => policy::edit_book(st, a, id, &[BookOp::Remove(field(&f2, "peer").to_string())]).map(|_| "Computer removed"),
+        "remove" => policy::edit_book(st, a, id, &[BookOp::Remove(field(&f2, "peer").to_string())]).map(|_| "Computer moved to the recycle bin"),
         "share" => {
             let to = field(&f2, "to");
             let target = match (to.get(..1), to.get(1..).and_then(|x| x.parse().ok())) {
+                _ if to == "all" => ShareTo::Everyone,
                 (Some("g"), Some(g)) => ShareTo::Group(g),
                 (Some("u"), Some(u)) => ShareTo::User(u),
                 _ => return Err("Pick who to share with".into()),
             };
-            policy::share_book(st, a, id, target, field(&f2, "write") == "1").map(|_| "Shared")
+            let level = BookRight::from_level(field(&f2, "level").parse().unwrap_or(if field(&f2, "write") == "1" { 1 } else { 0 }));
+            policy::share_book(st, a, id, target, level).map(|_| "Shared")
+        }
+        "tag_color" => {
+            let color = match field(&f2, "color") {
+                "" => None,
+                c => Some(c.parse::<u32>().map_err(|_| "Pick a colour".to_string())? & 0xff_ffff),
+            };
+            policy::edit_book(st, a, id, &[BookOp::SetTagColor { tag: field(&f2, "tag").to_string(), color }]).map(|_| "Tag colour saved")
+        }
+        "password" => policy::set_book_password(st, a, id, field(&f2, "password")).map(|_| "Address book password saved"),
+        "restore" => policy::restore_entry(st, a, id, field(&f2, "peer")).map(|_| "Computer restored"),
+        "purge" => {
+            let peer = field(&f2, "peer");
+            policy::purge_bin(st, a, id, Some(peer).filter(|p| !p.is_empty())).map(|_| "Deleted for good")
         }
         "unshare" => match id_of(field(&f2, "share")) {
             Some(s) => policy::unshare_book(st, a, id, s).map(|_| "No longer shared"),

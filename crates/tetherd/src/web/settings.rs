@@ -135,6 +135,15 @@ pub async fn general(State(st): State<Shared>, c: Console, headers: HeaderMap) -
                 }
             }
             div.card {
+                h3 { "Address books" }
+                p.muted { "Users who aren't admins can share their shared address books with their own user group and the users in it. Tick this to let them share with other groups, other users and everyone too." }
+                form method="post" action="/settings/books" {
+                    (view::csrf(&c.csrf))
+                    label.check { input type="checkbox" name="other_groups" value="1" checked[crate::policy::share_other_groups(&st)]; " Allow non-admins to share address books with other groups" }
+                    div.row.end { button.btn type="submit" { "Save" } }
+                }
+            }
+            div.card {
                 h3 { "Two-step verification expiry" }
                 p.muted { "Apps stay logged in. For users with two-step verification (an authenticator or emailed codes), an app's login ends after this many days and the app logs in again, code included. Console sessions end within 7 days anyway." }
                 form method="post" action="/settings/twofa" {
@@ -245,6 +254,21 @@ pub async fn alarms_save(State(st): State<Shared>, c: Console, axum::Form(f): Fo
     audit(&st, &c, "settings_changed", if list.is_empty() { "alarm emails: off".into() } else { format!("alarm emails: {}", list.join(", ")) });
     let note = if !list.is_empty() && !crate::idp::smtp_config(&st).usable() { "Saved. Email isn't set up yet, so nothing is sent until it is." } else { "Saved" };
     flash_to(&st, &c, true, note, "/settings")
+}
+
+pub async fn books_save(State(st): State<Shared>, c: Console, axum::Form(f): Form) -> Response {
+    if let Some(r) = admins(&st, &c) {
+        return r;
+    }
+    if let Err(r) = check_csrf(&c, &f) {
+        return r;
+    }
+    let on = field(&f, "other_groups") == "1";
+    if st.db.set_setting(crate::policy::SHARE_OTHER_GROUPS, on.then_some("1")).is_err() {
+        return flash_to(&st, &c, false, "The server couldn't save it", "/settings");
+    }
+    audit(&st, &c, "settings_changed", format!("non-admins may share address books with other groups: {}", if on { "yes" } else { "no" }));
+    flash_to(&st, &c, true, "Saved", "/settings")
 }
 
 pub async fn twofa_save(State(st): State<Shared>, c: Console, axum::Form(f): Form) -> Response {
