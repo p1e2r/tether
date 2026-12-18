@@ -457,8 +457,8 @@ Built (second half of round 6):
       enrolls into the group and strategy (`Enroll`). Packages per system are
       made from the release files in `TETHER_CLIENT_DIR`.
 - [x] Web client at `/web/`: `crates/tether-web`, the protocol compiled to
-      WebAssembly (wasm-bindgen, web-sys), with a few lines of JavaScript to
-      start it. ID and password, screen (JPEG tiles on a canvas), mouse,
+      WebAssembly (wasm-bindgen, web-sys); `cargo xtask web` writes the
+      one-line module that starts it. ID and password, screen (JPEG tiles on a canvas), mouse,
       wheel, keyboard, pasting text (Ctrl+V or the "Type it" box), view only,
       Ctrl+Alt+Del, full screen and disconnect. Like RustDesk's web client it
       also has a screen picker for computers with more than one screen, chat,
