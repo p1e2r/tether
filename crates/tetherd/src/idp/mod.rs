@@ -67,6 +67,7 @@ const LDAP_KEY: &str = "ldap";
 const LDAP_SECRET: &str = "ldap.bind_password";
 const SMTP_KEY: &str = "smtp";
 const SMTP_SECRET: &str = "smtp.password";
+const SMTP_CLIENT_SECRET: &str = "smtp.client_secret";
 const EMAIL_REQUIRED: &str = "email_login_required";
 const PUBLIC_URL: &str = "public_url";
 
@@ -88,7 +89,13 @@ pub fn save_ldap(st: &AppState, c: &ldap::Config, password: Option<&str>) -> any
 pub fn smtp_config(st: &AppState) -> mail::SmtpConfig {
     let mut c: mail::SmtpConfig = st.db.setting(SMTP_KEY).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
     c.password = st.db.setting(SMTP_SECRET).ok().flatten().unwrap_or_default();
+    c.client_secret = st.db.setting(SMTP_CLIENT_SECRET).ok().flatten().unwrap_or_default();
     c
+}
+
+/// Save the Microsoft 365 app's client secret ("" removes it).
+pub fn save_smtp_client_secret(st: &AppState, secret: &str) -> anyhow::Result<()> {
+    st.db.set_setting(SMTP_CLIENT_SECRET, Some(secret).filter(|s| !s.is_empty()))
 }
 
 pub fn save_smtp(st: &AppState, c: &mail::SmtpConfig, password: Option<&str>) -> anyhow::Result<()> {

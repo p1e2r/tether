@@ -677,8 +677,23 @@ pub async fn email(State(st): State<Shared>, c: Console) -> Response {
                         label for="mf" { "From" }
                         input #mf type="text" name="from" value=(m.from) placeholder="Tether <tether@example.com>" maxlength="200";
                     }
-                    div.field { label for="mu" { "Username" } input #mu type="text" name="username" value=(m.username) maxlength="200" autocomplete="off" spellcheck="false"; span.help { "Empty: no login." } }
-                    (secret_field("mw", "password", "Password", !m.password.is_empty(), ""))
+                    div.field {
+                        label for="ma" { "Login" }
+                        select #ma name="auth" {
+                            option value="password" selected[!m.oauth()] { "Username and password" }
+                            option value="m365" selected[m.oauth()] { "Microsoft 365 (OAuth 2.0)" }
+                        }
+                        span.help { "Microsoft 365: server smtp.office365.com, port 587, STARTTLS." }
+                    }
+                    div.field { label for="mu" { "Username" } input #mu type="text" name="username" value=(m.username) maxlength="200" autocomplete="off" spellcheck="false"; span.help { "Empty: no login. Microsoft 365: the mailbox that sends." } }
+                    (secret_field("mw", "password", "Password", !m.password.is_empty(), "Not used with Microsoft 365."))
+                }
+                h3.section { "Microsoft 365" }
+                p.small.muted { "For Login: Microsoft 365. An Entra ID app with the Office 365 Exchange Online application permission SMTP.SendAsApp (admin consent), allowed to send as the mailbox. Tether gets a token with the app's client ID and secret and logs in with XOAUTH2." }
+                div.form-grid {
+                    div.field { label for="mtn" { "Tenant ID" } input #mtn type="text" name="tenant_id" value=(m.tenant_id) placeholder="00000000-0000-0000-0000-000000000000" maxlength="100" spellcheck="false"; }
+                    div.field { label for="mci" { "Client ID" } input #mci type="text" name="client_id" value=(m.client_id) placeholder="00000000-0000-0000-0000-000000000000" maxlength="200" spellcheck="false"; }
+                    (secret_field("mcs", "client_secret", "Client secret", !m.client_secret.is_empty(), ""))
                 }
                 label.check { input type="checkbox" name="insecure" value="1" checked[m.insecure]; span { "Don't check the server's certificate" span.sub { "Testing only." } } }
                 div.row.end { button.btn type="submit" { "Save" } }
@@ -733,6 +748,7 @@ pub async fn email_save(State(st): State<Shared>, c: Console, axum::Form(f): For
     }
     let old = idp::smtp_config(&st);
     let pw = field(&f, "password");
+    let cs = field(&f, "client_secret").trim();
     let mut m = mail::SmtpConfig {
         enabled: checked(&f, "enabled"),
         host: field(&f, "host").trim().to_string(),
@@ -742,8 +758,15 @@ pub async fn email_save(State(st): State<Shared>, c: Console, axum::Form(f): For
         password: if pw.is_empty() { old.password.clone() } else { pw.to_string() },
         from: field(&f, "from").trim().to_string(),
         insecure: checked(&f, "insecure"),
+        auth: if field(&f, "auth") == "m365" { "m365".into() } else { "password".into() },
+        tenant_id: field(&f, "tenant_id").trim().to_string(),
+        client_id: field(&f, "client_id").trim().to_string(),
+        client_secret: if cs.is_empty() { old.client_secret.clone() } else { cs.to_string() },
     };
-    if m.username.is_empty() {
+    if m.oauth() && m.host.is_empty() {
+        m.host = mail::M365_HOST.into();
+    }
+    if m.username.is_empty() || m.oauth() {
         m.password.clear();
     }
     if m.enabled {
@@ -751,13 +774,19 @@ pub async fn email_save(State(st): State<Shared>, c: Console, axum::Form(f): For
             return flash_to(&st, &c, false, p, "/settings/email");
         }
     }
-    let new_pw = if m.username.is_empty() { Some("") } else { (!pw.is_empty()).then_some(pw) };
-    if idp::save_smtp(&st, &m, new_pw).is_err() {
+    let new_pw = if m.username.is_empty() || m.oauth() { Some("") } else { (!pw.is_empty()).then_some(pw) };
+    if idp::save_smtp(&st, &m, new_pw).is_err() || (!cs.is_empty() && idp::save_smtp_client_secret(&st, cs).is_err()) {
         return flash_to(&st, &c, false, "The server couldn't save it", "/settings/email");
     }
     let mut detail = format!("{}: {}:{} ({}), from {}", if m.enabled { "on" } else { "off" }, m.host, m.port, m.security, m.from);
-    if !pw.is_empty() {
+    if m.oauth() {
+        detail.push_str(&format!(", Microsoft 365 OAuth 2.0 (tenant {}, client {})", m.tenant_id, m.client_id));
+    }
+    if !pw.is_empty() && !m.oauth() {
         detail.push_str(", password set");
+    }
+    if !cs.is_empty() {
+        detail.push_str(", client secret set");
     }
     audit(&st, &c, "smtp_settings_changed", detail);
     flash_to(&st, &c, true, "Saved", "/settings/email")

@@ -346,7 +346,22 @@ Tether user with the same name keeps their Tether password.
 
 Settings › Email: server, port, security (STARTTLS on 587, TLS on 465, or
 none for a local relay), username and password, and the From address. "Send
-a test email" checks them. With email working:
+a test email" checks them.
+
+Microsoft 365 (which is turning off passwords for SMTP): pick Login ›
+Microsoft 365 (OAuth 2.0). In the Entra admin center, register an app, give
+it the Office 365 Exchange Online application permission `SMTP.SendAsApp`
+(with admin consent) and a client secret, register its service principal in
+Exchange Online and give it rights on the sending mailbox
+(`New-ServicePrincipal`, `Add-MailboxPermission`), and make sure SMTP AUTH is
+allowed for that mailbox. In Tether, set the username to that mailbox, the
+tenant ID, client ID and client secret (stored, never shown again); the
+server is `smtp.office365.com`, port 587, STARTTLS. Tether gets an access
+token from `login.microsoftonline.com` with the client-credentials grant
+(scope `https://outlook.office365.com/.default`), keeps it until 5 minutes
+before it expires, and logs in with XOAUTH2.
+
+With email working:
 
 - Users set an email address under My account and confirm it with a code.
 - Users can turn on a 6-digit code emailed after their password (10 minutes,
