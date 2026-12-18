@@ -265,7 +265,11 @@ jobs:
           tag="v$VERSION"
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             # Run by hand: the tag must be new, or already on this commit.
-            have=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>/dev/null || true)
+            # gh prints the error body on stdout when the tag doesn't exist,
+            # so only a successful lookup counts.
+            if ! have=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>/dev/null); then
+              have=""
+            fi
             if [[ -n "$have" && "$have" != "$GITHUB_SHA" ]]; then
               echo "::error::Tag $tag is already on another commit ($have). Raise the version in Cargo.toml first."
               exit 1
