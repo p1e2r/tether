@@ -146,6 +146,22 @@ pub enum ToServer {
     /// anonymous where the admin allows it); `pubkey` is the browser's
     /// session key, which the host checks in the Noise handshake.
     WebHello { ticket: String, pubkey: Vec<u8> },
+    /// `tether assign`: file this registered device under a user, strategy,
+    /// device group and address book with an admin's API token (answer: `Assigned`).
+    Assign { req: u32, assign: Assign },
+}
+
+/// What `tether assign` asks for (names, as in the console).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Assign {
+    pub token: String,
+    pub user: Option<String>,
+    pub strategy: Option<String>,
+    pub device_group: Option<String>,
+    pub book: Option<String>,
+    pub book_tag: Vec<String>,
+    pub book_alias: Option<String>,
+    pub note: Option<String>,
 }
 
 /// A single sign-on button.
@@ -258,4 +274,6 @@ pub enum FromServer {
     SsoStarted { req: u32, result: Result<SsoBegin, String> },
     /// `None`: still waiting for the browser.
     SsoPolled { req: u32, result: Option<LoginResult> },
+    /// Answer to `Assign`: what was assigned, or why not.
+    Assigned { req: u32, result: Result<String, String> },
 }

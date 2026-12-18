@@ -14,6 +14,7 @@
 mod access;
 mod actions;
 mod api;
+mod assign;
 mod auth;
 mod db;
 mod idp;

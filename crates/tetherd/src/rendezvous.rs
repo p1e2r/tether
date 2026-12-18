@@ -550,6 +550,17 @@ fn on_message(
             };
             let _ = tx.send(FromServer::SsoStarted { req, result });
         }
+        ToServer::Assign { req, assign } => {
+            let result = match me.id.clone() {
+                None => Err("this computer isn't registered with the server yet".to_string()),
+                Some(id) if !st.throttle.allow(&format!("assign:{id}"), 10, 600, crate::now()) => {
+                    let _ = id;
+                    Err("too many tries, wait a few minutes".to_string())
+                }
+                Some(id) => crate::assign::assign(st, ip, &id, &assign),
+            };
+            let _ = tx.send(FromServer::Assigned { req, result });
+        }
         ToServer::Enroll { token } => {
             let Some(id) = me.id.clone() else { return Ok(Flow::Continue) };
             if st.throttle.allow(&format!("enroll:{id}"), 5, 600, crate::now()) {

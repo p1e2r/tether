@@ -609,9 +609,9 @@ impl Core {
                     }
                 }
                 FromServer::Kill { session } => self.kill(&session, &tx),
-                m @ (FromServer::SsoProviders { .. } | FromServer::SsoStarted { .. } | FromServer::SsoPolled { .. }) => {
+                m @ (FromServer::SsoProviders { .. } | FromServer::SsoStarted { .. } | FromServer::SsoPolled { .. } | FromServer::Assigned { .. }) => {
                     let req = match &m {
-                        FromServer::SsoProviders { req, .. } | FromServer::SsoStarted { req, .. } | FromServer::SsoPolled { req, .. } => *req,
+                        FromServer::SsoProviders { req, .. } | FromServer::SsoStarted { req, .. } | FromServer::SsoPolled { req, .. } | FromServer::Assigned { req, .. } => *req,
                         _ => unreachable!(),
                     };
                     self.sso_answer(req, m);
