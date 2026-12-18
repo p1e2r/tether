@@ -125,9 +125,23 @@ impl Permissions {
     pub fn for_kind(self, kind: SessionKind) -> Permissions {
         match kind {
             SessionKind::Control => self,
-            SessionKind::View => Permissions { input: false, clipboard: false, tunnel: false, actions: false, privacy: false, ..self },
-            SessionKind::FileTransfer => Permissions { file_transfer: self.file_transfer, chat: self.chat, ..Permissions::NONE },
-            SessionKind::Tunnel => Permissions { tunnel: self.tunnel, ..Permissions::NONE },
+            SessionKind::View => Permissions {
+                input: false,
+                clipboard: false,
+                tunnel: false,
+                actions: false,
+                privacy: false,
+                ..self
+            },
+            SessionKind::FileTransfer => Permissions {
+                file_transfer: self.file_transfer,
+                chat: self.chat,
+                ..Permissions::NONE
+            },
+            SessionKind::Tunnel => Permissions {
+                tunnel: self.tunnel,
+                ..Permissions::NONE
+            },
         }
     }
 }
@@ -138,7 +152,7 @@ impl Default for Permissions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DisplayInfo {
     pub index: u8,
     pub name: String,
@@ -205,7 +219,7 @@ pub enum RemoteAction {
     PrivacyOff,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub name: String,
     pub is_dir: bool,
@@ -214,7 +228,7 @@ pub struct FileEntry {
     pub modified: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostInfo {
     pub id: String,
     pub hostname: String,
@@ -225,7 +239,7 @@ pub struct HostInfo {
 
 /// Every message in a session. Unknown variants make the peer drop the session,
 /// so new variants must only be added at the end.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Msg {
     // ---- handshake (after the Noise handshake) ----
     /// Controller -> host, first message.
@@ -267,21 +281,49 @@ pub enum Msg {
 
     // ---- screen ----
     /// One video frame as changed tiles. `full` means tiles cover the display.
-    Frame { seq: u32, display: u8, width: u32, height: u32, full: bool, tiles: Vec<Tile> },
+    Frame {
+        seq: u32,
+        display: u8,
+        width: u32,
+        height: u32,
+        full: bool,
+        tiles: Vec<Tile>,
+    },
     /// Controller acknowledges frame `seq` (flow control).
-    FrameAck { seq: u32 },
-    Cursor { x: i32, y: i32, visible: bool },
+    FrameAck {
+        seq: u32,
+    },
+    Cursor {
+        x: i32,
+        y: i32,
+        visible: bool,
+    },
     SelectDisplay(u8),
     /// quality 10..=95 (JPEG), fps 1..=60.
-    SetQuality { quality: u8, fps: u8 },
+    SetQuality {
+        quality: u8,
+        fps: u8,
+    },
     /// Ask for a full refresh.
     Refresh,
 
     // ---- input ----
-    MouseMove { x: i32, y: i32 },
-    MouseButton { button: MouseButton, down: bool },
-    Scroll { dx: i32, dy: i32 },
-    Key { key: Key, down: bool },
+    MouseMove {
+        x: i32,
+        y: i32,
+    },
+    MouseButton {
+        button: MouseButton,
+        down: bool,
+    },
+    Scroll {
+        dx: i32,
+        dy: i32,
+    },
+    Key {
+        key: Key,
+        down: bool,
+    },
     Text(String),
     Action(RemoteAction),
 
@@ -290,30 +332,85 @@ pub enum Msg {
     Chat(String),
 
     // ---- files ----
-    ListDir { req: u32, path: String },
-    DirEntries { req: u32, path: String, entries: Vec<FileEntry> },
+    ListDir {
+        req: u32,
+        path: String,
+    },
+    DirEntries {
+        req: u32,
+        path: String,
+        entries: Vec<FileEntry>,
+    },
     /// Host home directory / drive roots.
-    Roots { req: u32 },
-    RootsList { req: u32, roots: Vec<String> },
-    Mkdir { req: u32, path: String },
-    Remove { req: u32, path: String },
-    Rename { req: u32, from: String, to: String },
-    FsOk { req: u32 },
-    FsError { req: u32, msg: String },
+    Roots {
+        req: u32,
+    },
+    RootsList {
+        req: u32,
+        roots: Vec<String>,
+    },
+    Mkdir {
+        req: u32,
+        path: String,
+    },
+    Remove {
+        req: u32,
+        path: String,
+    },
+    Rename {
+        req: u32,
+        from: String,
+        to: String,
+    },
+    FsOk {
+        req: u32,
+    },
+    FsError {
+        req: u32,
+        msg: String,
+    },
     /// Controller wants file `path` from the host.
-    Download { xfer: u32, path: String },
+    Download {
+        xfer: u32,
+        path: String,
+    },
     /// Start of a file in either direction.
-    FileStart { xfer: u32, path: String, size: u64 },
-    FileChunk { xfer: u32, data: Vec<u8> },
-    FileEnd { xfer: u32 },
-    FileError { xfer: u32, msg: String },
-    FileCancel { xfer: u32 },
+    FileStart {
+        xfer: u32,
+        path: String,
+        size: u64,
+    },
+    FileChunk {
+        xfer: u32,
+        data: Vec<u8>,
+    },
+    FileEnd {
+        xfer: u32,
+    },
+    FileError {
+        xfer: u32,
+        msg: String,
+    },
+    FileCancel {
+        xfer: u32,
+    },
 
     // ---- TCP tunnel (port forwarding) ----
-    TunnelOpen { id: u32, host: String, port: u16 },
-    TunnelOpened { id: u32 },
-    TunnelData { id: u32, data: Vec<u8> },
-    TunnelClose { id: u32 },
+    TunnelOpen {
+        id: u32,
+        host: String,
+        port: u16,
+    },
+    TunnelOpened {
+        id: u32,
+    },
+    TunnelData {
+        id: u32,
+        data: Vec<u8>,
+    },
+    TunnelClose {
+        id: u32,
+    },
 
     // ---- misc ----
     Ping(u64),
@@ -325,17 +422,26 @@ pub enum Msg {
     // ---- files, continued ----
     /// Controller -> host: the files of transfer `xfer` that follow go into
     /// folder `dir` on the host.
-    Upload { xfer: u32, dir: String },
+    Upload {
+        xfer: u32,
+        dir: String,
+    },
     /// End of transfer `xfer` (download or upload). In a transfer, FileStart
     /// paths are relative to the destination folder, with `/` separators; a
     /// path ending in `/` is an empty folder. The receiver answers an upload
     /// with its own TransferDone once everything is written.
-    TransferDone { xfer: u32, error: Option<String> },
+    TransferDone {
+        xfer: u32,
+        error: Option<String>,
+    },
 
     // ---- round 6: sound, recording, privacy mode, actions ----
     /// Host -> controller: one Opus packet of what the host is playing
     /// (48 kHz, stereo, 20 ms).
-    Audio { seq: u32, data: Vec<u8> },
+    Audio {
+        seq: u32,
+        data: Vec<u8>,
+    },
     /// Controller -> host: send the sound, or stop (muted).
     AudioOn(bool),
     /// Host -> controller: the sound can't be sent, and why.
@@ -343,15 +449,25 @@ pub enum Msg {
     /// Controller -> host: the controller started or stopped recording this
     /// session (shown to the person at the host, and audited). `file` is the
     /// recording's file name; `seconds` its length once it stops.
-    Recording { on: bool, file: String, seconds: u64 },
+    Recording {
+        on: bool,
+        file: String,
+        seconds: u64,
+    },
     /// Host -> controller: the host records this session itself (its
     /// organization's strategy asks it to).
     HostRecording(bool),
     /// Host -> controller: privacy mode is on or off now, or why it couldn't
     /// be turned on.
-    PrivacyState { on: bool, error: Option<String> },
+    PrivacyState {
+        on: bool,
+        error: Option<String>,
+    },
     /// Host -> controller: an action (lock, restart, Ctrl+Alt+Del) ran, or why not.
-    ActionDone { action: RemoteAction, error: Option<String> },
+    ActionDone {
+        action: RemoteAction,
+        error: Option<String>,
+    },
 }
 
 /// Sound in sessions: Opus at this rate, in frames of this many samples per channel.

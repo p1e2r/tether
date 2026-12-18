@@ -464,7 +464,12 @@ Built (second half of round 6):
       WebAssembly (wasm-bindgen, web-sys), with a few lines of JavaScript to
       start it. ID and password, screen (JPEG tiles on a canvas), mouse,
       wheel, keyboard, pasting text (Ctrl+V or the "Type it" box), view only,
-      Ctrl+Alt+Del, full screen and disconnect. End-to-end encrypted (Noise,
+      Ctrl+Alt+Del, full screen and disconnect. Like RustDesk's web client it
+      also has a screen picker for computers with more than one screen, chat,
+      file transfer (browse, download files, download a folder as a .zip,
+      upload into the open folder) and the other computer's clipboard (a
+      "Copy their clipboard" button; view only turns it off, as in
+      RustDesk). Each follows the host's permissions. End-to-end encrypted (Noise,
       like the app); the host's key is pinned in the browser's local storage
       on first use. The page hands the browser a ticket tied to the console
       session (`WebHello`), so access rules apply as that user; anonymous use
@@ -491,15 +496,22 @@ How it was tested (Linux cloud machine, Xvfb, debug builds, local servers):
   on the host; the "Type it" box typed a second one; a paste put its text on
   the host's clipboard (checked with xclip); view only hid the controls and
   Ctrl+Alt+Del; disconnect went back to the form. The audit log showed
-  "Web browser" with the user (or none when signed out). Unit tests cover
+  "Web browser" with the user (or none when signed out). Later, against a
+  headless host: chat both ways, the file list, a download (byte for byte),
+  a folder as Docs.zip (300 KB file and a subfolder, identical), two uploads
+  (one 200 KB, checked), and the host's clipboard reaching the page.
+  Unit tests cover
   the session state machine (password retry, pinned and changed keys,
   refusals) and the key map; the server's tests cover tickets (a disabled
   user, an ended or half-finished console session, the setting off).
 
 Not done or not tested:
 
-- The web client: one monitor (the first), no file transfer, chat, tunnels,
-  sound or recording; nothing comes back from the host's clipboard. Tested in WebKitGTK only, not in Chrome, Firefox or Safari, and
+- The web client: no tunnels, sound or recording (RustDesk's web client has
+  none of these either); clipboard is text only, no images. The screen
+  picker was only tested by unit tests (the test X server had one screen).
+  Rename and delete aren't offered from the browser. Downloads are kept in
+  memory, up to 1 GB each. Tested in WebKitGTK only, not in Chrome, Firefox or Safari, and
   never over HTTPS (it needs `wss://` behind HTTPS like the app). Input was
   tested with events from a script, not a person; IME, dead keys and other
   keyboard layouts weren't tried. A host's changed key can be accepted with

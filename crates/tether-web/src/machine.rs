@@ -5,7 +5,7 @@
 
 use tether_proto::{
     crypto::{self, KeyPair},
-    msg::{HostInfo, Msg, Permissions, SessionKind, Tile},
+    msg::{DisplayInfo, HostInfo, Msg, Permissions, SessionKind, Tile},
     rendezvous::{ConnectResult, FromServer, ToServer},
     secure::{Decryptor, Encryptor, Handshake},
 };
@@ -35,14 +35,37 @@ pub enum Action {
     /// A line for the status bar.
     Status(String),
     /// The host takes a password and none (or a wrong one) was given.
-    NeedPassword { error: Option<String> },
+    NeedPassword {
+        error: Option<String>,
+    },
     /// Remember this host key for this ID.
-    Pin { id: String, key: Vec<u8> },
-    Connected { name: String, os: String, perms: Permissions, fingerprint: String },
+    Pin {
+        id: String,
+        key: Vec<u8>,
+    },
+    Connected {
+        name: String,
+        os: String,
+        perms: Permissions,
+        fingerprint: String,
+        displays: Vec<DisplayInfo>,
+    },
     /// Draw these tiles, then call `frame_drawn(seq)`.
-    Frame { seq: u32, width: u32, height: u32, full: bool, tiles: Vec<Tile> },
+    Frame {
+        seq: u32,
+        width: u32,
+        height: u32,
+        full: bool,
+        tiles: Vec<Tile>,
+    },
     /// The host's clipboard text.
     Clipboard(String),
+    /// A chat line from the person at the other computer.
+    Chat(String),
+    /// A file browser answer or a piece of a download: `RootsList`,
+    /// `DirEntries`, `FsOk`, `FsError`, `FileStart`, `FileChunk`, `FileEnd`,
+    /// `FileError` or `TransferDone`.
+    Files(Msg),
     Perms(Permissions),
     /// The session is over (closes both sockets).
     Closed(String),
@@ -56,8 +79,13 @@ enum Stage {
     /// Connect sent.
     Asking,
     /// Waiting for the relay socket.
-    RelayOpening { pubkey: Vec<u8> },
-    Handshaking { hs: Box<Handshake>, pubkey: Vec<u8> },
+    RelayOpening {
+        pubkey: Vec<u8>,
+    },
+    Handshaking {
+        hs: Box<Handshake>,
+        pubkey: Vec<u8>,
+    },
     /// Msg::Hello sent; waiting for the challenge.
     Challenged,
     /// Proof sent or approval asked.
@@ -81,6 +109,8 @@ pub struct Session {
     pw_ok: bool,
     perms: Permissions,
     host_os: String,
+    displays: Vec<DisplayInfo>,
+    display: u8,
 }
 
 fn out_rv(m: &ToServer) -> Action {
@@ -106,6 +136,8 @@ impl Session {
             pw_ok: false,
             perms: Permissions::NONE,
             host_os: String::new(),
+            displays: Vec::new(),
+            display: 0,
         }
     }
 
@@ -127,6 +159,27 @@ impl Session {
 
     pub fn host_os(&self) -> &str {
         &self.host_os
+    }
+
+    /// The other computer's screens, as it reported them.
+    pub fn displays(&self) -> &[DisplayInfo] {
+        &self.displays
+    }
+
+    /// The screen being shown (an index into `displays`).
+    pub fn display(&self) -> u8 {
+        self.display
+    }
+
+    /// Show another of the other computer's screens.
+    pub fn select_display(&mut self, i: u8) -> Vec<Action> {
+        if !self.live()
+            || (!self.displays.is_empty() && !self.displays.iter().any(|d| d.index == i))
+        {
+            return vec![];
+        }
+        self.display = i;
+        self.seal(&Msg::SelectDisplay(i)).unwrap_or_default()
     }
 
     pub fn view_only(&self) -> bool {
@@ -159,17 +212,30 @@ impl Session {
         self.stage = Stage::Hello;
         vec![
             Action::Status("Asking the server…".into()),
-            out_rv(&ToServer::WebHello { ticket: self.opts.ticket.clone(), pubkey: self.keys.public.clone() }),
+            out_rv(&ToServer::WebHello {
+                ticket: self.opts.ticket.clone(),
+                pubkey: self.keys.public.clone(),
+            }),
         ]
     }
 
     pub fn rendezvous_message(&mut self, b: &[u8]) -> Vec<Action> {
-        let Ok(m) = tether_proto::decode::<FromServer>(b) else { return vec![] };
+        let Ok(m) = tether_proto::decode::<FromServer>(b) else {
+            return vec![];
+        };
         match (m, &self.stage) {
             (FromServer::HelloOk { .. }, Stage::Hello) => {
                 self.stage = Stage::Asking;
-                let kind = if self.opts.view_only { SessionKind::View } else { SessionKind::Control };
-                vec![out_rv(&ToServer::Connect { req: 1, target: self.target.clone(), kind })]
+                let kind = if self.opts.view_only {
+                    SessionKind::View
+                } else {
+                    SessionKind::Control
+                };
+                vec![out_rv(&ToServer::Connect {
+                    req: 1,
+                    target: self.target.clone(),
+                    kind,
+                })]
             }
             (FromServer::ConnectResult { req: 1, result }, Stage::Asking) => match result {
                 ConnectResult::Ok { relay, pubkey, .. } => {
@@ -185,7 +251,11 @@ impl Session {
                     let sep = if relay.url.contains('?') { '&' } else { '?' };
                     let url = format!("{}{sep}t={}", relay.url, relay.token);
                     self.stage = Stage::RelayOpening { pubkey };
-                    vec![Action::CloseRendezvous, Action::Status("Connecting…".into()), Action::OpenRelay(url)]
+                    vec![
+                        Action::CloseRendezvous,
+                        Action::Status("Connecting…".into()),
+                        Action::OpenRelay(url),
+                    ]
                 }
                 ConnectResult::Offline => self.fail("That computer is offline"),
                 ConnectResult::NotFound => self.fail("No computer has that ID"),
@@ -197,14 +267,19 @@ impl Session {
     }
 
     pub fn relay_open(&mut self) -> Vec<Action> {
-        let Stage::RelayOpening { pubkey } = std::mem::replace(&mut self.stage, Stage::Done) else { return vec![] };
+        let Stage::RelayOpening { pubkey } = std::mem::replace(&mut self.stage, Stage::Done) else {
+            return vec![];
+        };
         let mut hs = match Handshake::initiator(&self.keys) {
             Ok(h) => h,
             Err(e) => return self.fail(format!("encryption: {e}")),
         };
         match hs.write() {
             Ok(first) => {
-                self.stage = Stage::Handshaking { hs: Box::new(hs), pubkey };
+                self.stage = Stage::Handshaking {
+                    hs: Box::new(hs),
+                    pubkey,
+                };
                 vec![Action::SendRelay(first)]
             }
             Err(e) => self.fail(format!("encryption: {e}")),
@@ -246,16 +321,31 @@ impl Session {
                 self.dec = Some(dec);
                 self.hash = hash;
                 self.stage = Stage::Challenged;
-                let kind = if self.opts.view_only { SessionKind::View } else { SessionKind::Control };
-                let hello = Msg::Hello { kind, name: "Web browser".into(), from_id: None, user: None, version: env!("CARGO_PKG_VERSION").into() };
+                let kind = if self.opts.view_only {
+                    SessionKind::View
+                } else {
+                    SessionKind::Control
+                };
+                let hello = Msg::Hello {
+                    kind,
+                    name: "Web browser".into(),
+                    from_id: None,
+                    user: None,
+                    version: env!("CARGO_PKG_VERSION").into(),
+                };
                 out.extend(self.seal(&hello).unwrap_or_default());
-                out.push(Action::Pin { id: self.target.clone(), key: pubkey });
+                out.push(Action::Pin {
+                    id: self.target.clone(),
+                    key: pubkey,
+                });
                 out
             }
             Stage::Done => vec![],
             stage => {
                 self.stage = stage;
-                let Some(dec) = self.dec.as_mut() else { return vec![] };
+                let Some(dec) = self.dec.as_mut() else {
+                    return vec![];
+                };
                 match dec.open(b) {
                     Ok(Some(pt)) => match tether_proto::decode::<Msg>(&pt) {
                         Ok(m) => self.on_msg(m),
@@ -269,25 +359,52 @@ impl Session {
     }
 
     fn proof(&self, pw: &str) -> Msg {
-        Msg::Auth { proof: Some(crypto::password_proof(&crypto::password_verifier(&self.salt, pw.trim()), &self.hash).to_vec()), ask_approval: false }
+        Msg::Auth {
+            proof: Some(
+                crypto::password_proof(
+                    &crypto::password_verifier(&self.salt, pw.trim()),
+                    &self.hash,
+                )
+                .to_vec(),
+            ),
+            ask_approval: false,
+        }
     }
 
     fn on_msg(&mut self, m: Msg) -> Vec<Action> {
         let mut out = Vec::new();
         match (m, &self.stage) {
-            (Msg::Challenge { salt, password, approval, preauthorized }, Stage::Challenged) => {
+            (
+                Msg::Challenge {
+                    salt,
+                    password,
+                    approval,
+                    preauthorized,
+                },
+                Stage::Challenged,
+            ) => {
                 self.salt = salt;
                 self.pw_ok = password;
                 self.stage = Stage::Authenticating;
                 let pw = self.opts.password.trim().to_string();
                 if preauthorized {
-                    out.push(Action::Status("Let in by your organization's access rules…".into()));
+                    out.push(Action::Status(
+                        "Let in by your organization's access rules…".into(),
+                    ));
                 } else if !pw.is_empty() && password {
                     out.extend(self.seal(&self.proof(&pw)).unwrap_or_default());
                 } else {
                     if approval {
-                        out.extend(self.seal(&Msg::Auth { proof: None, ask_approval: true }).unwrap_or_default());
-                        out.push(Action::Status("Waiting for the person there to accept…".into()));
+                        out.extend(
+                            self.seal(&Msg::Auth {
+                                proof: None,
+                                ask_approval: true,
+                            })
+                            .unwrap_or_default(),
+                        );
+                        out.push(Action::Status(
+                            "Waiting for the person there to accept…".into(),
+                        ));
                     } else if !password {
                         return self.fail("That computer only lets people in when someone there clicks Accept, and nobody is there");
                     }
@@ -296,31 +413,108 @@ impl Session {
                     }
                 }
             }
-            (Msg::AuthResult { ok: true, perms, info, .. }, Stage::Authenticating | Stage::Challenged) => {
+            (
+                Msg::AuthResult {
+                    ok: true,
+                    perms,
+                    info,
+                    displays,
+                    ..
+                },
+                Stage::Authenticating | Stage::Challenged,
+            ) => {
                 self.stage = Stage::Live;
                 self.perms = perms;
-                let info: HostInfo = info.unwrap_or(HostInfo { id: self.target.clone(), hostname: String::new(), os: String::new(), username: String::new(), version: String::new() });
+                self.displays = displays.into_iter().take(16).collect();
+                self.display = self
+                    .displays
+                    .iter()
+                    .find(|d| d.primary)
+                    .or(self.displays.first())
+                    .map(|d| d.index)
+                    .unwrap_or(0);
+                let info: HostInfo = info.unwrap_or(HostInfo {
+                    id: self.target.clone(),
+                    hostname: String::new(),
+                    os: String::new(),
+                    username: String::new(),
+                    version: String::new(),
+                });
                 self.host_os = info.os.clone();
-                let name = if info.hostname.is_empty() { tether_proto::id::pretty(&self.target) } else { info.hostname };
-                let fp = self.opts.pinned.as_deref().map(crypto::fingerprint).unwrap_or_default();
-                out.push(Action::Connected { name, os: info.os, perms, fingerprint: fp });
+                let name = if info.hostname.is_empty() {
+                    tether_proto::id::pretty(&self.target)
+                } else {
+                    info.hostname
+                };
+                let fp = self
+                    .opts
+                    .pinned
+                    .as_deref()
+                    .map(crypto::fingerprint)
+                    .unwrap_or_default();
+                out.push(Action::Connected {
+                    name,
+                    os: info.os,
+                    perms,
+                    fingerprint: fp,
+                    displays: self.displays.clone(),
+                });
             }
-            (Msg::AuthResult { ok: false, reason, .. }, _) => {
+            (
+                Msg::AuthResult {
+                    ok: false, reason, ..
+                },
+                _,
+            ) => {
                 let reason = reason.unwrap_or_else(|| "access denied".into());
                 if reason == "wrong password" && self.pw_ok {
-                    out.push(Action::NeedPassword { error: Some("Wrong password".into()) });
+                    out.push(Action::NeedPassword {
+                        error: Some("Wrong password".into()),
+                    });
                 } else {
                     return self.fail(reason);
                 }
             }
-            (Msg::Frame { seq, width, height, full, tiles, .. }, Stage::Live) => {
+            (
+                Msg::Frame {
+                    seq,
+                    width,
+                    height,
+                    full,
+                    tiles,
+                    ..
+                },
+                Stage::Live,
+            ) => {
                 if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
                     out.extend(self.seal(&Msg::FrameAck { seq }).unwrap_or_default());
                 } else {
-                    out.push(Action::Frame { seq, width, height, full, tiles });
+                    out.push(Action::Frame {
+                        seq,
+                        width,
+                        height,
+                        full,
+                        tiles,
+                    });
                 }
             }
-            (Msg::Clipboard(t), Stage::Live) => out.push(Action::Clipboard(t)),
+            (Msg::Clipboard(t), Stage::Live) if self.perms.clipboard && !self.opts.view_only => {
+                out.push(Action::Clipboard(t))
+            }
+            (Msg::Clipboard(_), Stage::Live) => {}
+            (Msg::Chat(t), Stage::Live) => out.push(Action::Chat(t)),
+            (
+                m @ (Msg::RootsList { .. }
+                | Msg::DirEntries { .. }
+                | Msg::FsOk { .. }
+                | Msg::FsError { .. }
+                | Msg::FileStart { .. }
+                | Msg::FileChunk { .. }
+                | Msg::FileEnd { .. }
+                | Msg::FileError { .. }
+                | Msg::TransferDone { .. }),
+                Stage::Live,
+            ) => out.push(Action::Files(m)),
             (Msg::Perms(p), Stage::Live) => {
                 self.perms = p;
                 out.push(Action::Perms(p));
@@ -328,7 +522,11 @@ impl Session {
             (Msg::Ping(n), _) => out.extend(self.seal(&Msg::Pong(n)).unwrap_or_default()),
             (Msg::Bye(why), _) => {
                 self.stage = Stage::Done;
-                out.push(Action::Closed(if why.is_empty() { "The other computer ended the session".into() } else { format!("The other computer ended the session: {why}") }));
+                out.push(Action::Closed(if why.is_empty() {
+                    "The other computer ended the session".into()
+                } else {
+                    format!("The other computer ended the session: {why}")
+                }));
             }
             (Msg::ActionDone { error: Some(e), .. }, _) => out.push(Action::Status(e)),
             _ => {}
@@ -359,9 +557,24 @@ impl Session {
             return vec![];
         }
         let allowed = match &m {
-            Msg::MouseMove { .. } | Msg::MouseButton { .. } | Msg::Scroll { .. } | Msg::Key { .. } | Msg::Text(_) => !self.opts.view_only && self.perms.input,
+            Msg::MouseMove { .. }
+            | Msg::MouseButton { .. }
+            | Msg::Scroll { .. }
+            | Msg::Key { .. }
+            | Msg::Text(_) => !self.opts.view_only && self.perms.input,
             Msg::Clipboard(_) => !self.opts.view_only && self.perms.clipboard,
             Msg::Action(_) => !self.opts.view_only && self.perms.actions,
+            Msg::Chat(_) => self.perms.chat,
+            Msg::Roots { .. }
+            | Msg::ListDir { .. }
+            | Msg::Mkdir { .. }
+            | Msg::Download { .. }
+            | Msg::Upload { .. }
+            | Msg::FileStart { .. }
+            | Msg::FileChunk { .. }
+            | Msg::FileEnd { .. }
+            | Msg::FileCancel { .. }
+            | Msg::TransferDone { .. } => self.perms.file_transfer,
             Msg::Refresh | Msg::SetQuality { .. } => true,
             _ => false,
         };
@@ -384,10 +597,18 @@ impl Session {
         match (&self.stage, relay) {
             (Stage::Done, _) => vec![],
             // The rendezvous socket is closed on purpose once the relay is known.
-            (Stage::RelayOpening { .. } | Stage::Handshaking { .. } | Stage::Challenged | Stage::Authenticating | Stage::Live, false) => vec![],
+            (
+                Stage::RelayOpening { .. }
+                | Stage::Handshaking { .. }
+                | Stage::Challenged
+                | Stage::Authenticating
+                | Stage::Live,
+                false,
+            ) => vec![],
             (Stage::Live, true) => self.fail("The connection closed"),
             (_, true) => self.fail("The relay closed the connection"),
-            (_, false) => self.fail("The server closed the connection (is web access allowed? sign in again?)"),
+            (_, false) => self
+                .fail("The server closed the connection (is web access allowed? sign in again?)"),
         }
     }
 }
@@ -398,16 +619,39 @@ mod tests {
     use tether_proto::rendezvous::RelayInfo;
 
     fn session(pw: &str, pinned: Option<Vec<u8>>) -> Session {
-        Session::new(Options { ticket: "tk".into(), target: "123 456 789".into(), password: pw.into(), view_only: false, pinned })
+        Session::new(Options {
+            ticket: "tk".into(),
+            target: "123 456 789".into(),
+            password: pw.into(),
+            view_only: false,
+            pinned,
+        })
     }
 
     fn rv(a: &[Action]) -> ToServer {
-        let b = a.iter().find_map(|a| if let Action::SendRendezvous(b) = a { Some(b.clone()) } else { None }).unwrap();
+        let b = a
+            .iter()
+            .find_map(|a| {
+                if let Action::SendRendezvous(b) = a {
+                    Some(b.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
         tether_proto::decode(&b).unwrap()
     }
 
     fn relay_frames(a: &[Action]) -> Vec<Vec<u8>> {
-        a.iter().filter_map(|a| if let Action::SendRelay(b) = a { Some(b.clone()) } else { None }).collect()
+        a.iter()
+            .filter_map(|a| {
+                if let Action::SendRelay(b) = a {
+                    Some(b.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     /// A fake host: the responder side of the session.
@@ -421,7 +665,13 @@ mod tests {
     impl Host {
         fn new() -> Self {
             let keys = KeyPair::generate();
-            Host { hs: Some(Handshake::responder(&keys).unwrap()), keys, enc: None, dec: None, hash: vec![] }
+            Host {
+                hs: Some(Handshake::responder(&keys).unwrap()),
+                keys,
+                enc: None,
+                dec: None,
+                hash: vec![],
+            }
         }
         /// Feed a frame; returns frames to send back.
         fn feed(&mut self, f: &[u8]) -> (Vec<Vec<u8>>, Option<Msg>) {
@@ -443,7 +693,11 @@ mod tests {
             (vec![], pt.map(|p| tether_proto::decode(&p).unwrap()))
         }
         fn send(&mut self, m: &Msg) -> Vec<Vec<u8>> {
-            self.enc.as_mut().unwrap().seal(&tether_proto::encode(m).unwrap()).unwrap()
+            self.enc
+                .as_mut()
+                .unwrap()
+                .seal(&tether_proto::encode(m).unwrap())
+                .unwrap()
         }
     }
 
@@ -451,20 +705,31 @@ mod tests {
     fn to_challenge(s: &mut Session, host: &mut Host, host_key: Vec<u8>) -> Vec<Action> {
         let a = s.rendezvous_open();
         assert!(matches!(rv(&a), ToServer::WebHello { ref ticket, .. } if ticket == "tk"));
-        let a = s.rendezvous_message(&tether_proto::encode(&FromServer::HelloOk { account: None }).unwrap());
-        assert!(matches!(rv(&a), ToServer::Connect { req: 1, ref target, kind: SessionKind::Control } if target == "123456789"));
+        let a = s.rendezvous_message(
+            &tether_proto::encode(&FromServer::HelloOk { account: None }).unwrap(),
+        );
+        assert!(
+            matches!(rv(&a), ToServer::Connect { req: 1, ref target, kind: SessionKind::Control } if target == "123456789")
+        );
         let ok = FromServer::ConnectResult {
             req: 1,
             result: ConnectResult::Ok {
                 session: "s".into(),
-                relay: RelayInfo { url: "wss://r.example.com/ws/relay".into(), token: "T".into() },
+                relay: RelayInfo {
+                    url: "wss://r.example.com/ws/relay".into(),
+                    token: "T".into(),
+                },
                 pubkey: host_key,
                 direct_addrs: vec![],
                 host_public_ip: None,
             },
         };
         let a = s.rendezvous_message(&tether_proto::encode(&ok).unwrap());
-        assert!(a.contains(&Action::OpenRelay("wss://r.example.com/ws/relay?t=T".into())) && a.contains(&Action::CloseRendezvous));
+        assert!(
+            a.contains(&Action::OpenRelay(
+                "wss://r.example.com/ws/relay?t=T".into()
+            )) && a.contains(&Action::CloseRendezvous)
+        );
         // Rendezvous closing now is expected.
         assert!(s.socket_closed(false).is_empty());
         let mut pending = relay_frames(&s.relay_open());
@@ -483,7 +748,9 @@ mod tests {
                 for f in next {
                     let (_, m) = host.feed(&f);
                     if let Some(m) = m {
-                        assert!(matches!(m, Msg::Hello { name, kind: SessionKind::Control, .. } if name == "Web browser"));
+                        assert!(
+                            matches!(m, Msg::Hello { name, kind: SessionKind::Control, .. } if name == "Web browser")
+                        );
                     }
                 }
                 break;
@@ -502,10 +769,18 @@ mod tests {
         let salt = crypto::random_bytes::<16>().to_vec();
         let mut s = session(&pw, None);
         let a = to_challenge(&mut s, &mut host, key.clone());
-        assert!(a.contains(&Action::Pin { id: "123456789".into(), key: key.clone() }));
+        assert!(a.contains(&Action::Pin {
+            id: "123456789".into(),
+            key: key.clone()
+        }));
         // Challenge: the password proof goes out at once.
         let mut proof = None;
-        for f in host.send(&Msg::Challenge { salt: salt.clone(), password: true, approval: false, preauthorized: false }) {
+        for f in host.send(&Msg::Challenge {
+            salt: salt.clone(),
+            password: true,
+            approval: false,
+            preauthorized: false,
+        }) {
             for f in relay_frames(&s.relay_message(&f)) {
                 if let (_, Some(Msg::Auth { proof: p, .. })) = host.feed(&f) {
                     proof = p;
@@ -516,30 +791,224 @@ mod tests {
         assert_eq!(proof.unwrap(), want.to_vec());
         // Accepted.
         let mut got = vec![];
-        for f in host.send(&Msg::AuthResult { ok: true, reason: None, perms: Permissions::ALL, displays: vec![], info: None }) {
+        for f in host.send(&Msg::AuthResult {
+            ok: true,
+            reason: None,
+            perms: Permissions::ALL,
+            displays: vec![],
+            info: None,
+        }) {
             got.extend(s.relay_message(&f));
         }
         assert!(matches!(&got[0], Action::Connected { .. }) && s.live());
         // A frame, drawn, acknowledged.
         let mut got = vec![];
-        for f in host.send(&Msg::Frame { seq: 7, display: 0, width: 640, height: 480, full: true, tiles: vec![] }) {
+        for f in host.send(&Msg::Frame {
+            seq: 7,
+            display: 0,
+            width: 640,
+            height: 480,
+            full: true,
+            tiles: vec![],
+        }) {
             got.extend(s.relay_message(&f));
         }
-        assert!(matches!(got[0], Action::Frame { seq: 7, width: 640, .. }));
+        assert!(matches!(
+            got[0],
+            Action::Frame {
+                seq: 7,
+                width: 640,
+                ..
+            }
+        ));
         let ack = relay_frames(&s.frame_drawn(7));
-        assert!(matches!(host.feed(&ack[0]).1, Some(Msg::FrameAck { seq: 7 })));
+        assert!(matches!(
+            host.feed(&ack[0]).1,
+            Some(Msg::FrameAck { seq: 7 })
+        ));
         // Input goes out; not while watching only.
-        let k = relay_frames(&s.input(Msg::Key { key: tether_proto::msg::Key::Enter, down: true }));
-        assert!(matches!(host.feed(&k[0]).1, Some(Msg::Key { down: true, .. })));
+        let k = relay_frames(&s.input(Msg::Key {
+            key: tether_proto::msg::Key::Enter,
+            down: true,
+        }));
+        assert!(matches!(
+            host.feed(&k[0]).1,
+            Some(Msg::Key { down: true, .. })
+        ));
         s.set_view_only(true);
         assert!(s.input(Msg::MouseMove { x: 1, y: 1 }).is_empty());
-        assert!(s.input(Msg::Action(tether_proto::msg::RemoteAction::CtrlAltDel)).is_empty());
+        assert!(s
+            .input(Msg::Action(tether_proto::msg::RemoteAction::CtrlAltDel))
+            .is_empty());
         let r = relay_frames(&s.input(Msg::Refresh));
         assert!(matches!(host.feed(&r[0]).1, Some(Msg::Refresh)));
         // Disconnect says goodbye.
         let a = s.disconnect();
-        assert!(matches!(host.feed(&relay_frames(&a)[0]).1, Some(Msg::Bye(_))));
+        assert!(matches!(
+            host.feed(&relay_frames(&a)[0]).1,
+            Some(Msg::Bye(_))
+        ));
         assert!(s.done() && matches!(a.last(), Some(Action::Closed(_))));
+    }
+
+    /// A live session with `perms` and two screens (the second is primary).
+    fn live(perms: Permissions) -> (Session, Host) {
+        let mut host = Host::new();
+        let key = host.keys.public.clone();
+        let mut s = session(&crypto::random_password(8), None);
+        to_challenge(&mut s, &mut host, key);
+        let salt = crypto::random_bytes::<16>().to_vec();
+        for f in host.send(&Msg::Challenge {
+            salt,
+            password: true,
+            approval: false,
+            preauthorized: false,
+        }) {
+            for f in relay_frames(&s.relay_message(&f)) {
+                host.feed(&f);
+            }
+        }
+        let displays = vec![
+            DisplayInfo {
+                index: 0,
+                name: "Left".into(),
+                width: 1280,
+                height: 720,
+                primary: false,
+            },
+            DisplayInfo {
+                index: 1,
+                name: "Main".into(),
+                width: 1920,
+                height: 1080,
+                primary: true,
+            },
+        ];
+        let mut got = vec![];
+        for f in host.send(&Msg::AuthResult {
+            ok: true,
+            reason: None,
+            perms,
+            displays,
+            info: None,
+        }) {
+            got.extend(s.relay_message(&f));
+        }
+        assert!(matches!(&got[0], Action::Connected { displays, .. } if displays.len() == 2));
+        (s, host)
+    }
+
+    fn sent(host: &mut Host, a: &[Action]) -> Vec<Msg> {
+        relay_frames(a)
+            .iter()
+            .filter_map(|f| host.feed(f).1)
+            .collect()
+    }
+
+    #[test]
+    fn screens_chat_and_files() {
+        let (mut s, mut host) = live(Permissions::ALL);
+        // The primary screen is the one shown first; switching asks the host.
+        assert_eq!(s.display(), 1);
+        let a = s.select_display(0);
+        assert!(matches!(sent(&mut host, &a)[..], [Msg::SelectDisplay(0)]));
+        assert_eq!(s.display(), 0);
+        assert!(s.select_display(5).is_empty());
+        // Chat both ways.
+        let a = s.input(Msg::Chat("hi".into()));
+        assert!(matches!(&sent(&mut host, &a)[..], [Msg::Chat(t)] if t == "hi"));
+        let mut got = vec![];
+        for f in host.send(&Msg::Chat("hello".into())) {
+            got.extend(s.relay_message(&f));
+        }
+        assert_eq!(got, vec![Action::Chat("hello".into())]);
+        // The host's clipboard comes back.
+        let mut got = vec![];
+        for f in host.send(&Msg::Clipboard("copied".into())) {
+            got.extend(s.relay_message(&f));
+        }
+        assert_eq!(got, vec![Action::Clipboard("copied".into())]);
+        // File browsing and transfers pass through.
+        let a = s.input(Msg::ListDir {
+            req: 3,
+            path: "/tmp".into(),
+        });
+        assert!(matches!(
+            sent(&mut host, &a)[..],
+            [Msg::ListDir { req: 3, .. }]
+        ));
+        let a = s.input(Msg::Upload {
+            xfer: 1,
+            dir: "/tmp".into(),
+        });
+        assert!(matches!(
+            sent(&mut host, &a)[..],
+            [Msg::Upload { xfer: 1, .. }]
+        ));
+        for m in [
+            Msg::DirEntries {
+                req: 3,
+                path: "/tmp".into(),
+                entries: vec![],
+            },
+            Msg::FileStart {
+                xfer: 2,
+                path: "a.txt".into(),
+                size: 1,
+            },
+            Msg::TransferDone {
+                xfer: 2,
+                error: None,
+            },
+        ] {
+            let mut got = vec![];
+            for f in host.send(&m) {
+                got.extend(s.relay_message(&f));
+            }
+            assert!(matches!(got[..], [Action::Files(_)]), "{m:?}");
+        }
+        // Deleting and renaming on the other computer aren't offered here.
+        assert!(s
+            .input(Msg::Remove {
+                req: 4,
+                path: "/tmp/a".into()
+            })
+            .is_empty());
+        assert!(s
+            .input(Msg::Rename {
+                req: 5,
+                from: "a".into(),
+                to: "b".into()
+            })
+            .is_empty());
+    }
+
+    #[test]
+    fn chat_and_files_follow_the_hosts_permissions() {
+        let (mut s, _host) = live(Permissions {
+            chat: false,
+            file_transfer: false,
+            ..Permissions::ALL
+        });
+        assert!(s.input(Msg::Chat("hi".into())).is_empty());
+        assert!(s.input(Msg::Roots { req: 1 }).is_empty());
+        assert!(s
+            .input(Msg::Download {
+                xfer: 1,
+                path: "/etc/hosts".into()
+            })
+            .is_empty());
+        // Watching only still allows chat and files when the host does.
+        let (mut s, mut host) = live(Permissions::ALL);
+        s.set_view_only(true);
+        assert!(matches!(
+            sent(&mut host, &s.input(Msg::Chat("x".into())))[..],
+            [Msg::Chat(_)]
+        ));
+        assert!(matches!(
+            sent(&mut host, &s.input(Msg::Roots { req: 1 }))[..],
+            [Msg::Roots { req: 1 }]
+        ));
     }
 
     #[test]
@@ -549,19 +1018,46 @@ mod tests {
         let mut s = session("", None);
         to_challenge(&mut s, &mut host, key);
         let mut got = vec![];
-        for f in host.send(&Msg::Challenge { salt: b"s".to_vec(), password: true, approval: true, preauthorized: false }) {
+        for f in host.send(&Msg::Challenge {
+            salt: b"s".to_vec(),
+            password: true,
+            approval: true,
+            preauthorized: false,
+        }) {
             got.extend(s.relay_message(&f));
         }
         assert!(got.contains(&Action::NeedPassword { error: None }));
         // The approval request went out too.
-        let asked = relay_frames(&got).iter().any(|f| matches!(host.feed(f).1, Some(Msg::Auth { ask_approval: true, .. })));
+        let asked = relay_frames(&got).iter().any(|f| {
+            matches!(
+                host.feed(f).1,
+                Some(Msg::Auth {
+                    ask_approval: true,
+                    ..
+                })
+            )
+        });
         assert!(asked);
         let mut got = vec![];
-        for f in host.send(&Msg::AuthResult { ok: false, reason: Some("wrong password".into()), perms: Permissions::NONE, displays: vec![], info: None }) {
+        for f in host.send(&Msg::AuthResult {
+            ok: false,
+            reason: Some("wrong password".into()),
+            perms: Permissions::NONE,
+            displays: vec![],
+            info: None,
+        }) {
             got.extend(s.relay_message(&f));
         }
-        assert_eq!(got, vec![Action::NeedPassword { error: Some("Wrong password".into()) }]);
-        assert_eq!(relay_frames(&s.password(&crypto::random_password(8))).len(), 1);
+        assert_eq!(
+            got,
+            vec![Action::NeedPassword {
+                error: Some("Wrong password".into())
+            }]
+        );
+        assert_eq!(
+            relay_frames(&s.password(&crypto::random_password(8))).len(),
+            1
+        );
     }
 
     #[test]
@@ -569,10 +1065,21 @@ mod tests {
         let host = Host::new();
         let mut s = session("x", Some(vec![1; 32]));
         s.rendezvous_open();
-        s.rendezvous_message(&tether_proto::encode(&FromServer::HelloOk { account: None }).unwrap());
+        s.rendezvous_message(
+            &tether_proto::encode(&FromServer::HelloOk { account: None }).unwrap(),
+        );
         let ok = FromServer::ConnectResult {
             req: 1,
-            result: ConnectResult::Ok { session: "s".into(), relay: RelayInfo { url: "ws://r/ws/relay".into(), token: "T".into() }, pubkey: host.keys.public.clone(), direct_addrs: vec![], host_public_ip: None },
+            result: ConnectResult::Ok {
+                session: "s".into(),
+                relay: RelayInfo {
+                    url: "ws://r/ws/relay".into(),
+                    token: "T".into(),
+                },
+                pubkey: host.keys.public.clone(),
+                direct_addrs: vec![],
+                host_public_ip: None,
+            },
         };
         let a = s.rendezvous_message(&tether_proto::encode(&ok).unwrap());
         assert!(matches!(a.last(), Some(Action::Closed(m)) if m.contains("key changed")));
@@ -586,10 +1093,21 @@ mod tests {
         let other = KeyPair::generate().public;
         let mut s = session("x", None);
         s.rendezvous_open();
-        s.rendezvous_message(&tether_proto::encode(&FromServer::HelloOk { account: None }).unwrap());
+        s.rendezvous_message(
+            &tether_proto::encode(&FromServer::HelloOk { account: None }).unwrap(),
+        );
         let ok = FromServer::ConnectResult {
             req: 1,
-            result: ConnectResult::Ok { session: "s".into(), relay: RelayInfo { url: "ws://r/ws/relay".into(), token: "T".into() }, pubkey: other, direct_addrs: vec![], host_public_ip: None },
+            result: ConnectResult::Ok {
+                session: "s".into(),
+                relay: RelayInfo {
+                    url: "ws://r/ws/relay".into(),
+                    token: "T".into(),
+                },
+                pubkey: other,
+                direct_addrs: vec![],
+                host_public_ip: None,
+            },
         };
         s.rendezvous_message(&tether_proto::encode(&ok).unwrap());
         let first = relay_frames(&s.relay_open());
@@ -602,15 +1120,34 @@ mod tests {
     fn refusals_and_bad_ids() {
         let mut s = session("", None);
         s.opts.target = "12".into();
-        let mut s2 = Session::new(Options { target: "12".into(), ..Default::default() });
-        assert!(matches!(s2.rendezvous_open().last(), Some(Action::Closed(_))));
+        let mut s2 = Session::new(Options {
+            target: "12".into(),
+            ..Default::default()
+        });
+        assert!(matches!(
+            s2.rendezvous_open().last(),
+            Some(Action::Closed(_))
+        ));
         s.rendezvous_open();
-        let a = s.rendezvous_message(&tether_proto::encode(&FromServer::Error("web access is off".into())).unwrap());
+        let a = s.rendezvous_message(
+            &tether_proto::encode(&FromServer::Error("web access is off".into())).unwrap(),
+        );
         assert_eq!(a.last(), Some(&Action::Closed("web access is off".into())));
         let mut s = session("", None);
         s.rendezvous_open();
-        s.rendezvous_message(&tether_proto::encode(&FromServer::HelloOk { account: Some("ann".into()) }).unwrap());
-        let a = s.rendezvous_message(&tether_proto::encode(&FromServer::ConnectResult { req: 1, result: ConnectResult::Denied("not allowed".into()) }).unwrap());
+        s.rendezvous_message(
+            &tether_proto::encode(&FromServer::HelloOk {
+                account: Some("ann".into()),
+            })
+            .unwrap(),
+        );
+        let a = s.rendezvous_message(
+            &tether_proto::encode(&FromServer::ConnectResult {
+                req: 1,
+                result: ConnectResult::Denied("not allowed".into()),
+            })
+            .unwrap(),
+        );
         assert_eq!(a.last(), Some(&Action::Closed("not allowed".into())));
     }
 }

@@ -56,7 +56,11 @@ fn client(ticket: &str, prefill: &str, ready: bool) -> Markup {
                         b #w-title {}
                         span #w-status.muted {}
                         div.grow {}
+                        select #w-screens hidden title="Which screen to show" aria-label="Screen" {}
                         label.check.compact { input #w-viewonly type="checkbox"; span { "View only" } }
+                        button #w-chat-btn.btn.tonal type="button" hidden title="Chat with the person at the other computer" { "Chat" }
+                        button #w-files-btn.btn.tonal type="button" hidden title="Send and get files" { "Files" }
+                        button #w-clip.btn.tonal type="button" hidden title="Copy the text the other computer copied" { "Copy their clipboard" }
                         button #w-cad.btn.tonal type="button" title="Send Ctrl+Alt+Del" { "Ctrl+Alt+Del" }
                         button #w-full.btn.tonal type="button" title="Full screen" { "Full screen" }
                         button #w-bye.btn type="button" { (icon("close")) "Disconnect" }
@@ -70,6 +74,27 @@ fn client(ticket: &str, prefill: &str, ready: bool) -> Markup {
                         input #w-type type="text" maxlength="2000" placeholder="Type text on the other computer (or paste with Ctrl+V into the screen)";
                         button.btn.tonal type="submit" { "Type it" }
                     }
+                    div #w-chat.web-panel hidden {
+                        div.web-panel-head { b { "Chat" } div.grow {} button #w-chat-x.btn.text type="button" title="Close" { (icon("close")) } }
+                        div #w-chat-log.web-chat-log aria-live="polite" {}
+                        form #w-chat-form.web-bar autocomplete="off" {
+                            input #w-chat-in type="text" maxlength="2000" placeholder="Write a message";
+                            button.btn.tonal type="submit" { "Send" }
+                        }
+                    }
+                    div #w-files.web-panel hidden {
+                        div.web-panel-head {
+                            b { "Files on the other computer" }
+                            button #w-files-up.btn.text type="button" title="Up one folder" { "Up" }
+                            span #w-files-path.mono.muted {}
+                            div.grow {}
+                            label.btn.tonal for="w-files-pick" title="Send files from this computer into this folder" { "Upload here" }
+                            input #w-files-pick type="file" multiple hidden;
+                            button #w-files-x.btn.text type="button" title="Close" { (icon("close")) }
+                        }
+                        p #w-files-msg.muted {}
+                        ul #w-files-list.web-files {}
+                    }
                     div #w-screen.web-screen {
                         canvas #w-canvas tabindex="0" width="1280" height="720" {}
                     }
@@ -82,8 +107,14 @@ fn client(ticket: &str, prefill: &str, ready: bool) -> Markup {
 
 /// The page's own policy: WebAssembly, and WebSockets to this server and its relays.
 fn with_csp(st: &Shared, headers: &HeaderMap, mut r: Response) -> Response {
-    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("localhost");
-    let host: String = host.chars().filter(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(*c)).collect();
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost");
+    let host: String = host
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(*c))
+        .collect();
     let csp = format!(
         "default-src 'none'; style-src 'self'; img-src 'self' data:; script-src 'self' 'wasm-unsafe-eval'; connect-src {}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         webclient::connect_sources(st, &host)
@@ -98,22 +129,51 @@ pub async fn redirect() -> Redirect {
     Redirect::to("/web/")
 }
 
-pub async fn index(State(st): State<Shared>, c: Result<Console, Response>, headers: HeaderMap, ext: axum::http::Extensions, Query(q): Query<HashMap<String, String>>) -> Response {
-    let prefill: String = q.get("id").map(|s| s.chars().filter(|c| c.is_ascii_digit() || *c == ' ').take(20).collect()).unwrap_or_default();
+pub async fn index(
+    State(st): State<Shared>,
+    c: Result<Console, Response>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let prefill: String = q
+        .get("id")
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_digit() || *c == ' ')
+                .take(20)
+                .collect()
+        })
+        .unwrap_or_default();
     let ready = webclient::assets_present(&st);
     match c {
         Ok(c) => {
             let body = if webclient::enabled(&st) {
-                client(&webclient::issue(&st, Some((c.user.id, c.sess.clone()))), &prefill, ready)
+                client(
+                    &webclient::issue(&st, Some((c.user.id, c.sess.clone()))),
+                    &prefill,
+                    ready,
+                )
             } else {
                 html! { div.card { p { "The web client is turned off on this server." } @if c.user.is_admin() { a.btn.tonal href="/settings/web" { "Settings" } } } }
             };
-            with_csp(&st, &headers, page(&st, &c, Nav::Web, "Web client", None, body))
+            with_csp(
+                &st,
+                &headers,
+                page(&st, &c, Nav::Web, "Web client", None, body),
+            )
         }
         Err(_) if webclient::anonymous(&st) => {
             let ip = ip_of(&headers, &ext);
-            if !st.throttle.allow(&format!("web-page:{ip}"), 60, 600, crate::now()) {
-                return (StatusCode::TOO_MANY_REQUESTS, "Too many requests; wait a few minutes").into_response();
+            if !st
+                .throttle
+                .allow(&format!("web-page:{ip}"), 60, 600, crate::now())
+            {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many requests; wait a few minutes",
+                )
+                    .into_response();
             }
             let body = client(&webclient::issue(&st, None), &prefill, ready);
             let m = html! {
@@ -137,13 +197,18 @@ pub async fn index(State(st): State<Shared>, c: Result<Console, Response>, heade
 pub async fn app_js() -> Response {
     let mut r = APP_JS.into_response();
     let h = r.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/javascript; charset=utf-8"),
+    );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     r
 }
 
 pub async fn asset(State(st): State<Shared>, Path(file): Path<String>) -> Response {
-    let Some((name, ct)) = webclient::ASSETS.iter().find(|(n, _)| *n == file) else { return StatusCode::NOT_FOUND.into_response() };
+    let Some((name, ct)) = webclient::ASSETS.iter().find(|(n, _)| *n == file) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     match tokio::fs::read(webclient::asset_dir(&st).join(name)).await {
         Ok(b) => {
             let mut r = b.into_response();
@@ -173,8 +238,8 @@ pub async fn settings(State(st): State<Shared>, c: Console, headers: HeaderMap) 
             div.card {
                 h3 { (icon("desktop")) "Web client" }
                 p.muted {
-                    "People control a computer from a browser at " a href="/web/" { (base) "/web/" } ": its ID and password, the screen, mouse and keyboard, "
-                    "pasting text, view only and Ctrl+Alt+Del. Sessions are end-to-end encrypted like the app's; access rules and audit apply, and the audit log names them \"Web browser\"."
+                    "People control a computer from a browser at " a href="/web/" { (base) "/web/" } ": its ID and password, the screen (and which screen), mouse and keyboard, "
+                    "pasting text, the other computer's clipboard, chat, file transfer, view only and Ctrl+Alt+Del. Sessions are end-to-end encrypted like the app's; access rules and audit apply, and the audit log names them \"Web browser\"."
                 }
                 form method="post" action="/settings/web" {
                     (view::csrf(&c.csrf))
@@ -206,10 +271,29 @@ pub async fn settings_save(State(st): State<Shared>, c: Console, axum::Form(f): 
     }
     let on = checked(&f, "on");
     let anon = checked(&f, "anonymous") && on;
-    let r = st.db.set_setting(webclient::SETTING_ON, Some(if on { "1" } else { "0" })).and_then(|_| st.db.set_setting(webclient::SETTING_ANON, anon.then_some("1")));
+    let r = st
+        .db
+        .set_setting(webclient::SETTING_ON, Some(if on { "1" } else { "0" }))
+        .and_then(|_| {
+            st.db
+                .set_setting(webclient::SETTING_ANON, anon.then_some("1"))
+        });
     if let Err(e) = r {
         return flash_to(&st, &c, false, &e.to_string(), "/settings/web");
     }
-    c.actor().audit(&st, "settings_changed", "", format!("web client {}{}", if on { "on" } else { "off" }, if anon { ", also for people not signed in" } else { "" }));
+    c.actor().audit(
+        &st,
+        "settings_changed",
+        "",
+        format!(
+            "web client {}{}",
+            if on { "on" } else { "off" },
+            if anon {
+                ", also for people not signed in"
+            } else {
+                ""
+            }
+        ),
+    );
     flash_to(&st, &c, true, "Saved", "/settings/web")
 }

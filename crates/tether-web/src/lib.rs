@@ -5,6 +5,7 @@
 
 pub mod keys;
 pub mod machine;
+pub mod zip;
 
 #[cfg(target_arch = "wasm32")]
 mod app;
