@@ -1,14 +1,26 @@
 # Builds the apps for Windows, macOS and Linux and the server for Linux.
 # Pushing a tag like v0.2.0 also publishes a GitHub Release with the files
 # and pushes the server image to ghcr.io/p1e2r/tetherd.
-# Running it by hand (Actions > Release > Run workflow), or a pull request that
-# changes packaging, only builds the files.
+# Running it by hand (Actions > Release > Run workflow) builds the files, and
+# two checkboxes there publish a GitHub Release (tag v + the version in
+# Cargo.toml, made on the commit that was built) and push the server image.
+# Both are off by default and only work from main. A pull request that
+# changes packaging only builds the files.
 name: Release
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish a GitHub Release with the files (tag v + version in Cargo.toml)
+        type: boolean
+        default: false
+      build_docker:
+        description: Build and push the server image to ghcr.io/p1e2r/tetherd
+        type: boolean
+        default: false
   # Also build (never publish) on pull requests that change packaging.
   pull_request:
     paths:
@@ -45,6 +57,13 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match the version in Cargo.toml ($version)"
             exit 1
           fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && ( "$PUBLISH" == true || "$DOCKER" == true ) && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Publishing by hand only works from main (this run is on $GITHUB_REF_NAME)"
+            exit 1
+          fi
+        env:
+          PUBLISH: ${{ inputs.publish_release }}
+          DOCKER: ${{ inputs.build_docker }}
 
   linux:
     name: Linux x86_64
@@ -76,6 +95,8 @@ jobs:
           cp target/release/tetherd LICENSE $srv/
           cp -r target/web $srv/web
           tar czf dist/$srv.tar.gz $srv
+      - name: Debian package
+        run: sh packaging/linux/build-deb.sh "$VERSION" target/release/tether dist
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -111,7 +132,12 @@ jobs:
           sed "s/APP_VERSION/$VERSION/g" packaging/macos/Info.plist > $app/Info.plist
           cd dist
           ditto -c -k --keepParent Tether.app tether-$VERSION-macos-${{ matrix.arch }}.zip
-          rm -rf Tether.app
+          # The disk image: Tether.app beside a link to Applications, to drag across.
+          mkdir dmg
+          mv Tether.app dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname "Tether $VERSION" -srcfolder dmg -ov -format UDZO tether-$VERSION-macos-${{ matrix.arch }}.dmg
+          rm -rf dmg
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
@@ -156,7 +182,7 @@ jobs:
   docker:
     name: Server image
     needs: version
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.build_docker)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -186,7 +212,7 @@ jobs:
   release:
     name: GitHub Release
     needs: [version, linux, macos, windows]
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -200,14 +226,25 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
+          tag="v$VERSION"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            # Run by hand: the tag must be new, or already on this commit.
+            have=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>/dev/null || true)
+            if [[ -n "$have" && "$have" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag $tag is already on another commit ($have). Raise the version in Cargo.toml first."
+              exit 1
+            fi
+          fi
           # A release made by hand on GitHub (which also makes the tag) gets
           # the files added; otherwise the release is made here.
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* \
+            gh release create "$tag" dist/* \
               --repo "$GITHUB_REPOSITORY" \
-              --title "Tether ${{ needs.version.outputs.version }}" \
+              --target "$GITHUB_SHA" \
+              --title "Tether $VERSION" \
               --generate-notes
           fi
