@@ -805,6 +805,58 @@ Not done or not tested:
 - Microsoft 365 email OAuth and LDAP search scope were tested against local
   stand-ins only.
 
+## Round 13, UI cleanup and polish
+
+Done in the app (Linux, light and dark theme, checked in screenshots):
+online dots on the peer cards from the server (registered devices only), a
+build with no warnings, settings sections that open at the top, About rows
+that line up, the Linux service text, plain words for connection errors in
+the status bar, the brand name in every string that names the app, the
+password box focused when a session asks for it, and peer card colours dark
+enough for white text.
+
+Not done or not checked:
+
+- The web console was checked as text (every page answers, no empty tables
+  without a message), not looked at in a browser: there's none here.
+- The web client wasn't looked at in a browser either.
+- Windows and macOS screens were not seen (never run).
+
+## Round 14, optimization
+
+Measured here (Linux, release build):
+
+| What | Before | After |
+| --- | --- | --- |
+| Audit log, filter by computer (500k rows) | 59 ms | 0.02 ms |
+| Audit log, date range (500k rows) | 36 ms | 0.2 ms |
+| Audit retention clean-up count (500k rows) | 26 ms | 0.1 ms |
+| Session's host lookup (500k rows) | 48 ms | 0.01 ms |
+| App binary, Linux x86_64 | 115 MB | 79 MB |
+| Host CPU, still 2560x800 screen at 30 fps (X11) | 48% of a core | 9% |
+| Server image base | debian-slim (116 MB) | distroless cc (37 MB); whole image 59 MB |
+
+- Database: indexes on the audit log's time, computer and session, and on
+  devices', tokens' and web sessions' owners; WAL with synchronous=NORMAL
+  (durable across crashes of the server, can lose the last moment of
+  writes on a power cut).
+- App size: only the Rounded Material Symbols font is built in (the app
+  and the kit draw nothing else); a test loads every icon they draw.
+- Linux X11 capture: one X connection, shared memory when the X server is
+  local, and no conversion or comparison when the picture didn't change.
+  Wayland keeps xcap and the portal; ssh -X falls back to the socket.
+- Server image: distroless (no shell), same user id 10001 so data volumes
+  keep working; `tetherd health` is the health check. Built and run here:
+  healthy, console and web client answer, `tetherd doctor` works in it.
+
+Not done or not measured:
+
+- Windows and macOS capture weren't touched or measured (never run here).
+- Release settings stay at thin LTO and 4 codegen units: full LTO would
+  make every release build much longer for a few MB.
+- Frame latency and bandwidth per codec weren't measured on a real network.
+- App start time and memory weren't compared (no earlier numbers).
+
 ## Known gaps
 
 - The Docker image isn't published to a registry yet; `docker compose up

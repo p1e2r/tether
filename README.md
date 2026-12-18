@@ -177,6 +177,8 @@ goes in the audit log.
   the TCP and UDP ports are free (or in use by the running server), the
   public address is set and HTTPS, and email is set up; one line each, exit
   code 1 if something is broken.
+- `tetherd health`: exit code 0 if the server on this machine answers on
+  its port; the Docker image's health check (the image has no shell).
 - `tetherd help`: the list.
 
 Direct connections: the server also answers on UDP port 21800 so two devices

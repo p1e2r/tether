@@ -278,11 +278,13 @@ pub(crate) struct Coder {
 
 impl Coder {
     /// The display of the last picture (`u32::MAX` before the first).
+    #[cfg(target_os = "linux")]
     pub(crate) fn last_display(&self) -> u32 {
         self.prev.as_ref().map_or(u32::MAX, |(i, _)| *i)
     }
 
     /// Whether the next picture must be coded even if it didn't change.
+    #[cfg(target_os = "linux")]
     pub(crate) fn wants_frame(&self) -> bool {
         self.h264_again
     }

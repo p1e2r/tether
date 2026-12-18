@@ -147,17 +147,22 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
       Linux headless (virtual display). Windows virtual display needs a
       signed driver and stays out unless that becomes possible. Done, with
       the X11 login screen instead of DRM capture; see UNFINISHED.md.
-- [ ] **Round 13, UI cleanup and polish**: go through every screen of the
+- [x] **Round 13, UI cleanup and polish**: go through every screen of the
       app, the web console and the web client. Consistent spacing, sizes,
       icons and wording; empty, loading and error states; dialogs and menus
       that line up; keyboard focus and shortcuts; light and dark themes
-      checked side by side; screenshots before and after in the PR.
-- [ ] **Round 14 (final), optimization**: measure, then make it faster and
+      checked side by side; screenshots before and after in the PR. Done
+      for the app; the web console was checked page by page as text only
+      (no browser here); see UNFINISHED.md.
+- [x] **Round 14 (final), optimization**: measure, then make it faster and
       lighter. Capture and encode time per frame, frame latency, bandwidth
       per codec, CPU and memory of the host, the app and the server, app
       start time, binary and Docker image sizes, release build settings
       (LTO, codegen units, stripping), and the server's database queries.
-      Numbers before and after go in the PR.
+      Numbers before and after go in the PR. Done: audit log indexes, the
+      app without unused icon fonts (115 to 79 MB), a distroless server
+      image, and a faster Linux X11 capture (a still screen from 48% to 9%
+      of a core); see UNFINISHED.md.
 
 Mobile apps stay out, because the app is built on GPUI. The full comparison
 with RustDesk is in `rustdesk-gap.md` in the project files: the round 7 list
