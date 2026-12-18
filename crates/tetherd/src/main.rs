@@ -13,6 +13,7 @@
 
 mod access;
 mod actions;
+mod adminroles;
 mod api;
 mod assign;
 mod auth;

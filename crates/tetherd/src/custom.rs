@@ -467,7 +467,7 @@ impl Db {
 // --- changes (admins, audited) ---------------------------------------------------------
 
 pub fn save(st: &Shared, a: &crate::actions::Actor, id: Option<i64>, i: &ClientInput) -> Result<i64, String> {
-    a.admin()?;
+    a.need(st, crate::adminroles::Perm::CustomClientsEdit, crate::adminroles::On::Any)?;
     let i = i.clean(st)?;
     let new = id.is_none();
     let id = st.db.save_custom_client(id, &i).map_err(|e| e.to_string())?;
@@ -476,7 +476,7 @@ pub fn save(st: &Shared, a: &crate::actions::Actor, id: Option<i64>, i: &ClientI
 }
 
 pub fn remove(st: &Shared, a: &crate::actions::Actor, id: i64) -> Result<(), String> {
-    a.admin()?;
+    a.need(st, crate::adminroles::Perm::CustomClientsEdit, crate::adminroles::On::Any)?;
     let cc = st.db.custom_client(id).map_err(|e| e.to_string())?.ok_or("No such custom client")?;
     st.db.delete_custom_client(id).map_err(|e| e.to_string())?;
     a.audit(st, "custom_client_delete", "", cc.name);
@@ -839,7 +839,7 @@ pub fn package(st: &Shared, cc: &CustomClient, t: Target) -> Result<(String, Vec
 
 /// Make a package and audit the download.
 pub fn download(st: &Shared, a: &crate::actions::Actor, id: i64, t: Target) -> Result<(String, Vec<u8>), String> {
-    a.admin()?;
+    a.need(st, crate::adminroles::Perm::CustomClientsView, crate::adminroles::On::Any)?;
     let cc = st.db.custom_client(id).map_err(|e| e.to_string())?.ok_or("No such custom client")?;
     let (name, bytes, with_app) = package(st, &cc, t).map_err(|e| format!("Couldn't make the package: {e:#}"))?;
     a.audit(st, "custom_client_download", "", format!("{} for {}{}", cc.name, t.label(), if with_app { "" } else { " (settings file only)" }));

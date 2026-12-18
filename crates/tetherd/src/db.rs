@@ -443,7 +443,9 @@ impl Db {
         crate::idp::store::migrate(c)?;
         // Round 6: relay nodes.
         crate::relays::migrate(c)?;
-    crate::custom::migrate(c)?;
+        crate::custom::migrate(c)?;
+        // Round 8: admin roles.
+        crate::adminroles::migrate(c)?;
         Ok(())
     }
 
@@ -648,6 +650,7 @@ impl Db {
         tx.execute("DELETE FROM recovery_codes WHERE user_id=?1", [id])?;
         tx.execute("UPDATE devices SET owner=NULL WHERE owner=?1", [id])?;
         crate::store::forget_user(&tx, id)?;
+        crate::adminroles::forget_user(&tx, id)?;
         tx.execute("DELETE FROM users WHERE id=?1", [id])?;
         tx.commit()?;
         Ok(())

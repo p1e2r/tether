@@ -435,6 +435,7 @@ impl Db {
             tx.execute("DELETE FROM access_rules WHERE user_group=?1", [id])?;
             tx.execute("DELETE FROM book_shares WHERE kind='group' AND target=?1", [id])?;
         }
+        crate::adminroles::forget_group(&tx, device, id)?;
         tx.execute(&format!("DELETE FROM {table} WHERE id=?1"), [id])?;
         tx.commit()?;
         Ok(())

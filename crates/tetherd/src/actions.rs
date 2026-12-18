@@ -3,6 +3,7 @@
 //! person (or API caller) when it is refused.
 
 use crate::{
+    adminroles::{self, On, Perm},
     auth,
     db::{Device, NewAudit, Role, TokenKind, User},
     AppState,
@@ -36,6 +37,13 @@ impl Actor<'_> {
             Err("Only admins can do that".into())
         }
     }
+    /// Full admins, or an admin role that covers `p` on `on`.
+    pub(crate) fn need(&self, st: &AppState, p: Perm, on: On) -> Res {
+        adminroles::need(st, self.user, p, on)
+    }
+    pub(crate) fn can(&self, st: &AppState, p: Perm, on: On) -> bool {
+        adminroles::can(st, self.user, p, on)
+    }
 }
 
 pub(crate) fn internal(e: anyhow::Error) -> String {
@@ -43,25 +51,34 @@ pub(crate) fn internal(e: anyhow::Error) -> String {
     "The server ran into a problem; see its log".into()
 }
 
-/// A device the actor may see and manage: admins see all, users their own.
+/// A device the actor may see: admins see all, users their own, and an
+/// admin role with `devices.view` what it covers.
 pub fn device(st: &AppState, a: &Actor, id: &str) -> Res<Device> {
     match st.db.device(id).map_err(internal)? {
-        Some(d) if a.user.is_admin() || d.owner == Some(a.user.id) => Ok(d),
+        Some(d) if a.user.is_admin() || d.owner == Some(a.user.id) || a.can(st, Perm::DevicesView, On::Device(&d)) => Ok(d),
         _ => Err("No such device".into()),
     }
 }
 
+fn mine(a: &Actor, d: &Device) -> bool {
+    a.user.is_admin() || d.owner == Some(a.user.id)
+}
+
 pub fn device_info(st: &AppState, a: &Actor, id: &str, alias: &str, note: &str) -> Res {
     let d = device(st, a, id)?;
+    if !mine(a, &d) {
+        a.need(st, Perm::DevicesEditInfo, On::Device(&d))?;
+    }
     st.db.set_device_info(&d.id, alias.trim(), note.trim()).map_err(internal)?;
     a.audit(st, "device_update", &d.id, format!("name \"{}\"", alias.trim()));
     Ok(())
 }
 
-/// Give a device to a user (by name), or take it away (`None`). Admins only.
+/// Give a device to a user (by name), or take it away (`None`). Admins
+/// and `devices.assign_to_user`.
 pub fn device_owner(st: &AppState, a: &Actor, id: &str, owner: Option<&str>) -> Res {
-    a.admin()?;
     let d = device(st, a, id)?;
+    a.need(st, Perm::DevicesAssignToUser, On::Device(&d))?;
     let user = match owner.map(str::trim).filter(|o| !o.is_empty()) {
         Some(name) => Some(st.db.user_by_name(name).map_err(internal)?.ok_or_else(|| format!("No user named {name}"))?),
         None => None,
@@ -76,8 +93,13 @@ pub fn device_owner(st: &AppState, a: &Actor, id: &str, owner: Option<&str>) -> 
     Ok(())
 }
 
+/// Change a device's ID: its owner and admins (RustDesk has no role
+/// permission for this).
 pub fn device_change_id(st: &AppState, a: &Actor, id: &str, new_id: &str) -> Res<String> {
     let d = device(st, a, id)?;
+    if !mine(a, &d) {
+        return Err("Only admins and the device's owner can change its ID".into());
+    }
     let new = auth::validate_new_id(new_id).map_err(str::to_string)?;
     if new == d.id {
         return Ok(new);
@@ -90,6 +112,9 @@ pub fn device_change_id(st: &AppState, a: &Actor, id: &str, new_id: &str) -> Res
 
 pub fn device_disabled(st: &AppState, a: &Actor, id: &str, disabled: bool) -> Res {
     let d = device(st, a, id)?;
+    if !mine(a, &d) {
+        a.need(st, Perm::DevicesEnableDisable, On::Device(&d))?;
+    }
     st.db.set_device_disabled(&d.id, disabled).map_err(internal)?;
     if disabled {
         st.hub.disconnect(&d.id, "this device was disabled on the server");
@@ -100,8 +125,8 @@ pub fn device_disabled(st: &AppState, a: &Actor, id: &str, disabled: bool) -> Re
 
 /// Delete a device. If it's online it gets a new ID when it next registers.
 pub fn device_delete(st: &AppState, a: &Actor, id: &str) -> Res {
-    a.admin()?;
     let d = device(st, a, id)?;
+    a.need(st, Perm::DevicesDelete, On::Device(&d))?;
     st.db.delete_device(&d.id).map_err(internal)?;
     st.hub.disconnect(&d.id, "this device was removed from the server");
     a.audit(st, "device_delete", &d.id, format!("{} ({})", d.hostname, d.os));
@@ -133,10 +158,36 @@ pub fn kill_session(st: &AppState, a: &Actor, session: &str) -> Res {
     Ok(())
 }
 
-// --- users (admins only) -------------------------------------------------------------
+// --- users (admins, and admin roles) ---------------------------------------------------
+
+/// Who may add a user, and where: full admins anything; an admin role only
+/// users (not admins), in a user group its scope covers.
+fn may_add(st: &AppState, a: &Actor, p: Perm, role: Role, group: Option<i64>) -> Res<Option<i64>> {
+    if a.user.is_admin() {
+        return Ok(group);
+    }
+    a.need(st, p, On::Any)?;
+    if role == Role::Admin {
+        return Err("Only admins can make admins".into());
+    }
+    let g = adminroles::Grants::of(st, a.user);
+    let group = match group {
+        Some(id) => id,
+        None => st.db.default_user_group().map_err(internal)?,
+    };
+    if !g.can_user_group(p, group) {
+        return Err("Your admin role doesn't cover that user group".into());
+    }
+    Ok(Some(group))
+}
 
 pub fn create_user(st: &AppState, a: &Actor, name: &str, password: &str, role: Role) -> Res<i64> {
-    a.admin()?;
+    create_user_in(st, a, name, password, role, None)
+}
+
+/// Add a user, in a user group (`None`: the default group).
+pub fn create_user_in(st: &AppState, a: &Actor, name: &str, password: &str, role: Role, group: Option<i64>) -> Res<i64> {
+    let group = may_add(st, a, Perm::UsersCreate, role, group)?;
     let name = name.trim();
     if !auth::valid_username(name) {
         return Err("A username is 1 to 32 letters, digits, '.', '_' or '-'".into());
@@ -146,6 +197,9 @@ pub fn create_user(st: &AppState, a: &Actor, name: &str, password: &str, role: R
     }
     let h = auth::hash_password(password);
     let id = st.db.create_user(name, &h, role, true).map_err(|e| if e.to_string().contains("taken") { "That username is taken".to_string() } else { internal(e) })?;
+    if let Some(g) = group {
+        st.db.set_users_group(&[id], Some(g)).map_err(internal)?;
+    }
     a.audit(st, "user_create", "", format!("{name} ({})", role.as_str()));
     Ok(id)
 }
@@ -156,7 +210,11 @@ pub const INVITE_SECS: i64 = 7 * 24 * 3600;
 /// Add a user who chooses their own password from an emailed link. Returns
 /// the new user's id and the link's token; the caller sends the email.
 pub fn invite_user(st: &AppState, a: &Actor, name: &str, email: &str, role: Role) -> Res<(i64, String)> {
-    a.admin()?;
+    invite_user_in(st, a, name, email, role, None)
+}
+
+pub fn invite_user_in(st: &AppState, a: &Actor, name: &str, email: &str, role: Role, group: Option<i64>) -> Res<(i64, String)> {
+    let group = may_add(st, a, Perm::UsersInvite, role, group)?;
     let name = name.trim();
     if !auth::valid_username(name) {
         return Err("A username is 1 to 32 letters, digits, '.', '_' or '-'".into());
@@ -166,6 +224,9 @@ pub fn invite_user(st: &AppState, a: &Actor, name: &str, email: &str, role: Role
     let h = auth::hash_password(&auth::random_secret());
     let id = st.db.create_user(name, &h, role, false).map_err(|e| if e.to_string().contains("taken") { "That username is taken".to_string() } else { internal(e) })?;
     st.db.set_user_email(id, &email, false).map_err(internal)?;
+    if let Some(g) = group {
+        st.db.set_users_group(&[id], Some(g)).map_err(internal)?;
+    }
     let token = new_invite(st, id)?;
     a.audit(st, "user_invite", "", format!("{name} ({}) at {}", role.as_str(), crate::idp::mail::mask(&email)));
     Ok((id, token))
@@ -173,8 +234,7 @@ pub fn invite_user(st: &AppState, a: &Actor, name: &str, email: &str, role: Role
 
 /// A fresh invite link for a user who hasn't logged in yet (the old one stops working).
 pub fn reinvite_user(st: &AppState, a: &Actor, id: i64) -> Res<(User, String)> {
-    a.admin()?;
-    let u = target(st, id)?;
+    let u = target_for(st, a, id, Perm::UsersInvite)?;
     if u.last_login != 0 || u.email.is_empty() || u.is_ldap() || !u.has_password() {
         return Err("Only a user who was invited by email and hasn't logged in yet can get a new invite".into());
     }
@@ -191,6 +251,18 @@ fn new_invite(st: &AppState, id: i64) -> Res<String> {
 
 fn target(st: &AppState, id: i64) -> Res<User> {
     st.db.user(id).map_err(internal)?.ok_or_else(|| "No such user".to_string())
+}
+
+/// A user the actor may do `p` to. Users they can't see are "no such user".
+pub fn target_for(st: &AppState, a: &Actor, id: i64, p: Perm) -> Res<User> {
+    let u = target(st, id)?;
+    if !a.user.is_admin() {
+        if !a.can(st, Perm::UsersView, On::User(&u)) && !a.can(st, p, On::User(&u)) {
+            return Err("No such user".into());
+        }
+        a.need(st, p, On::User(&u))?;
+    }
+    Ok(u)
 }
 
 /// Refuse to leave the server without an enabled admin.
@@ -216,8 +288,7 @@ pub fn set_role(st: &AppState, a: &Actor, id: i64, role: Role) -> Res {
 }
 
 pub fn reset_password(st: &AppState, a: &Actor, id: i64, password: &str) -> Res {
-    a.admin()?;
-    let u = target(st, id)?;
+    let u = target_for(st, a, id, Perm::UsersEditPassword)?;
     if let Some(p) = auth::password_problem(password) {
         return Err(p.into());
     }
@@ -229,8 +300,7 @@ pub fn reset_password(st: &AppState, a: &Actor, id: i64, password: &str) -> Res 
 }
 
 pub fn set_user_disabled(st: &AppState, a: &Actor, id: i64, disabled: bool) -> Res {
-    a.admin()?;
-    let u = target(st, id)?;
+    let u = target_for(st, a, id, Perm::UsersEnableDisable)?;
     if disabled {
         if u.id == a.user.id {
             return Err("You can't disable yourself".into());
@@ -246,8 +316,7 @@ pub fn set_user_disabled(st: &AppState, a: &Actor, id: i64, disabled: bool) -> R
 }
 
 pub fn delete_user(st: &AppState, a: &Actor, id: i64) -> Res {
-    a.admin()?;
-    let u = target(st, id)?;
+    let u = target_for(st, a, id, Perm::UsersDelete)?;
     if u.id == a.user.id {
         return Err("You can't delete yourself".into());
     }
@@ -262,8 +331,7 @@ pub fn delete_user(st: &AppState, a: &Actor, id: i64) -> Res {
 /// Log a user out everywhere: console sessions, logged-in apps and live
 /// app logins, as RustDesk's "force logout". Their tokens for scripts stay.
 pub fn force_logout(st: &AppState, a: &Actor, id: i64) -> Res<usize> {
-    a.admin()?;
-    let u = target(st, id)?;
+    let u = target_for(st, a, id, Perm::UsersForceLogout)?;
     if u.id == a.user.id {
         return Err("Use Log out on your own account page instead".into());
     }
@@ -277,8 +345,7 @@ pub fn force_logout(st: &AppState, a: &Actor, id: i64) -> Res<usize> {
 
 /// Require two-step verification for a user (or stop requiring it).
 pub fn set_require_2fa(st: &AppState, a: &Actor, id: i64, on: bool) -> Res {
-    a.admin()?;
-    let u = target(st, id)?;
+    let u = target_for(st, a, id, Perm::UsersManage2fa)?;
     if u.require_2fa == on {
         return Ok(());
     }
@@ -288,8 +355,7 @@ pub fn set_require_2fa(st: &AppState, a: &Actor, id: i64, on: bool) -> Res {
 }
 
 pub fn reset_2fa(st: &AppState, a: &Actor, id: i64) -> Res {
-    a.admin()?;
-    let u = target(st, id)?;
+    let u = target_for(st, a, id, Perm::UsersManage2fa)?;
     st.db.set_totp(id, None, 0, &[]).map_err(internal)?;
     a.audit(st, "2fa_reset", "", u.name.clone());
     Ok(())
