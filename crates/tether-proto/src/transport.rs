@@ -52,6 +52,18 @@ pub fn set_proxy(p: Option<Proxy>) {
     *PROXY.write().unwrap() = p;
 }
 
+/// A TCP stream to `host:port`, through the proxy when one is set (the
+/// update check uses this, like the server connection).
+pub async fn tcp_connect(host: &str, port: u16) -> Result<TcpStream> {
+    let proxy = PROXY.read().unwrap().clone();
+    let s = match proxy {
+        Some(p) => p.connect(host, port).await?,
+        None => TcpStream::connect((host, port)).await.with_context(|| format!("couldn't reach {host}:{port}"))?,
+    };
+    let _ = s.set_nodelay(true);
+    Ok(s)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyKind {
     Socks5,

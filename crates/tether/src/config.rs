@@ -148,6 +148,12 @@ pub struct Config {
     /// Reach the server and relays through this proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxySetting>,
+    /// Look for a newer release when the app starts.
+    #[serde(default = "yes")]
+    pub check_updates: bool,
+    /// Install it without asking (an installed Windows app).
+    #[serde(default)]
+    pub auto_update: bool,
 }
 
 fn six() -> u8 {
@@ -617,6 +623,8 @@ impl Config {
                 two_factor_step: 0,
                 trusted: Vec::new(),
                 proxy: None,
+                check_updates: true,
+                auto_update: false,
             },
         };
         if let Err(e) = apply_provision(&mut cfg, prov) {

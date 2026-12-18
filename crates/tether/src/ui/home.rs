@@ -165,6 +165,9 @@ pub struct MainWindow {
     service: Option<crate::service::Status>,
     /// Installing or removing it.
     service_busy: bool,
+    /// A newer release, once the update check finds one.
+    update: Option<crate::update::Release>,
+    updating: bool,
 }
 
 impl HasMenu for MainWindow {
@@ -218,7 +221,7 @@ impl MainWindow {
         window.focus(&connect_id.read(cx).focus.clone(), cx);
         // Re-render on system light/dark changes.
         super::prepare_window(window, cx);
-        MainWindow {
+        let mut w = MainWindow {
             core,
             page: Page::Home,
             settings_open: false,
@@ -269,7 +272,106 @@ impl MainWindow {
             book_chosen: false,
             service: None,
             service_busy: false,
+            update: None,
+            updating: false,
+        };
+        w.check_update(false, cx);
+        w
+    }
+
+    // --- updates ---------------------------------------------------------------
+
+    /// Ask GitHub for the latest release: on start (when on in Settings), or
+    /// from "Check for updates".
+    fn check_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        let cfg = self.core.cfg();
+        if !crate::update::allowed(&cfg) {
+            if manual {
+                self.toast(tr("Your organization provides the updates for this app"), cx);
+            }
+            return;
         }
+        if !manual && !cfg.check_updates {
+            return;
+        }
+        let job = self.core.rt.spawn(crate::update::latest());
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| {
+                match r {
+                    Ok(Ok(rel)) if crate::update::newer(&rel.version, crate::update::current()) => {
+                        let auto = this.core.cfg().auto_update && crate::update::installer(&rel).is_some();
+                        this.update = Some(rel);
+                        if auto {
+                            this.install_update(cx);
+                        }
+                    }
+                    Ok(Ok(_)) if manual => this.toast(tr("This is the latest version"), cx),
+                    Ok(Err(e)) if manual => this.toast(trf("Couldn't check for updates: {0}", &[&e]), cx),
+                    Ok(Err(e)) => tracing::info!("update check: {e:#}"),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Install the update (an installed Windows app), or open its download page.
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(rel) = self.update.clone() else { return };
+        if crate::update::installer(&rel).is_none() {
+            if let Err(e) = crate::sso::open_browser(&rel.page) {
+                self.toast(e.to_string(), cx);
+            }
+            return;
+        }
+        if self.updating {
+            return;
+        }
+        self.updating = true;
+        cx.notify();
+        let job = self.core.rt.spawn(async move { crate::update::install(&rel).await });
+        cx.spawn(async move |this, cx| {
+            let r = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.updating = false;
+                match r {
+                    // The installer replaces this copy and opens the new one.
+                    Ok(Ok(())) => cx.quit(),
+                    Ok(Err(e)) => this.toast(trf("The update didn't install: {0}", &[&e]), cx),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn update_banner(&mut self, t: Theme, cx: &mut Context<Self>) -> Option<Div> {
+        let rel = self.update.as_ref()?;
+        let installs = crate::update::installer(rel).is_some();
+        let label = if self.updating {
+            tr("Updating...")
+        } else if installs {
+            tr("Update")
+        } else {
+            tr("Download")
+        };
+        Some(
+            div()
+                .mr(px(12.))
+                .mt(px(12.))
+                .px(px(16.))
+                .py(px(10.))
+                .rounded(px(shape::MEDIUM))
+                .bg(c(t.pane))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().min_w_0().text_size(px(font::BODY_MEDIUM)).text_color(c(t.text)).child(trf("{0} {1} is available", &[&brand::name(), &rel.version])))
+                .child(button(t, "update-now", label, Btn::Primary).disabled(self.updating).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.install_update(cx)))),
+        )
     }
 
     // --- system service --------------------------------------------------------
@@ -1786,6 +1888,7 @@ impl MainWindow {
                             .pl(px(12.))
                             .flex()
                             .flex_col()
+                            .children(self.update_banner(t, cx))
                             .child(div().mt(px(22.)).child(self.connect_box(t, cx)))
                             .child(div().mt(px(12.)).mr(px(12.)).h(px(1.)).bg(c(t.border)))
                             .child(self.peer_section(t, cx)),
@@ -2085,6 +2188,28 @@ impl MainWindow {
                             }))),
                     );
                 body = body.child(recs);
+                let allowed = crate::update::allowed(&cfg);
+                let mut updates = Self::card(t, tr("Updates")).child(muted(trf("This is version {0}.", &[&crate::update::current()])));
+                if allowed {
+                    updates = updates.child(checkbox(t, "check-updates", tr("Check for updates on startup"), cfg.check_updates).on_change(cx.listener(|this, on: &CheckboxState, _, cx| {
+                        let on = *on == CheckboxState::Checked;
+                        this.core.update_cfg(|c| c.check_updates = on);
+                        cx.notify();
+                    })));
+                    if cfg!(windows) && crate::update::installed() {
+                        updates = updates
+                            .child(checkbox(t, "auto-update", tr("Install updates automatically"), cfg.auto_update).on_change(cx.listener(|this, on: &CheckboxState, _, cx| {
+                                let on = *on == CheckboxState::Checked;
+                                this.core.update_cfg(|c| c.auto_update = on);
+                                cx.notify();
+                            })))
+                            .child(muted(tr("The new version installs when the app starts, then opens again.").into()));
+                    }
+                    updates = updates.child(div().flex().justify_end().child(button(t, "check-now", tr("Check for updates"), Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_update(true, cx)))));
+                } else {
+                    updates = updates.child(muted(tr("Your organization provides the updates for this app").into()));
+                }
+                body = body.child(updates);
             }
             Section::Security => {
                 let mut approve = Self::card(t, tr("Accept incoming connections"));

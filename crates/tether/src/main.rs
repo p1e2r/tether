@@ -70,6 +70,7 @@ mod sso;
 mod term;
 mod camera;
 mod tunnel;
+mod update;
 #[cfg(target_os = "linux")]
 mod wayland;
 mod ui;
