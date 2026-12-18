@@ -80,6 +80,8 @@ mod tunnel;
 mod update;
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(target_os = "linux")]
+mod x11grab;
 mod ui;
 
 use anyhow::{bail, Context, Result};
