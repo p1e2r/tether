@@ -24,6 +24,8 @@ fn kind_refused(kind: SessionKind, p: Permissions) -> Option<&'static str> {
         SessionKind::Control | SessionKind::View if !p.view => Some("seeing the screen isn't allowed on this computer"),
         SessionKind::FileTransfer if !p.file_transfer => Some("file transfer isn't allowed on this computer"),
         SessionKind::Tunnel if !p.tunnel => Some("TCP tunnels aren't allowed on this computer"),
+        SessionKind::Terminal if !p.terminal => Some("the terminal isn't allowed on this computer"),
+        SessionKind::Camera if !p.camera => Some("the camera isn't allowed on this computer"),
         _ => None,
     }
 }
@@ -53,9 +55,20 @@ pub async fn run(
     let _ = to_server.send(ToServer::Accepted { session: session.clone() });
     let started = Instant::now();
     let joined = async {
-        let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
-        let e = transport::handshake(sink, stream, &core.cfg().keypair, false, controller_pubkey.as_deref()).await?;
-        serve(&core, &to_server, &session, &controller, Some(kind), server_perms, e, false).await
+        let keypair = core.cfg().keypair;
+        let pinned = controller_pubkey.as_deref();
+        // The controller comes over the relay, or over a direct path
+        // through the routers when one opens: whichever it starts on.
+        let relayed = async {
+            let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
+            transport::handshake(sink, stream, &keypair, false, pinned).await
+        };
+        let punched = async {
+            let (sink, stream) = crate::punch::host(&core, &to_server, &session).await.ok_or_else(|| anyhow!("no direct path"))?;
+            transport::handshake(sink, stream, &keypair, false, pinned).await
+        };
+        let (e, direct) = first_ok(relayed, punched).await?;
+        serve(&core, &to_server, &session, &controller, Some(kind), server_perms, e, direct).await
     };
     match joined.await {
         Ok(true) => {
@@ -69,6 +82,30 @@ pub async fn run(
     }
     core.state.lock().unwrap().incoming.retain(|i| i.session != session);
     core.changed();
+}
+
+/// The first of two ways in that works: `(relayed, false)` or `(punched,
+/// true)`. The relay's error wins when neither does.
+async fn first_ok<T>(relayed: impl std::future::Future<Output = Result<T>>, punched: impl std::future::Future<Output = Result<T>>) -> Result<(T, bool)> {
+    tokio::pin!(relayed);
+    tokio::pin!(punched);
+    let (mut relay_done, mut punch_done) = (false, false);
+    let mut relay_err = None;
+    loop {
+        tokio::select! {
+            r = &mut relayed, if !relay_done => match r {
+                Ok(e) => return Ok((e, false)),
+                Err(e) => { relay_done = true; relay_err = Some(e); }
+            },
+            r = &mut punched, if !punch_done => match r {
+                Ok(e) => return Ok((e, true)),
+                Err(_) => punch_done = true,
+            },
+        }
+        if relay_done && punch_done {
+            return Err(relay_err.unwrap_or_else(|| anyhow!("no way in")));
+        }
+    }
 }
 
 /// Returns Ok(true) when the session was authenticated.
@@ -241,7 +278,38 @@ async fn serve(
         return Ok(false);
     }
 
-    let displays = capture::displays();
+    let displays = if kind == SessionKind::Camera { tokio::task::spawn_blocking(crate::camera::list).await? } else if wayland_screen() { Vec::new() } else { capture::displays() };
+    if kind == SessionKind::Camera && displays.is_empty() {
+        info!("refused {who}: no camera");
+        e.tx.send(&refuse("this computer has no camera")).await?;
+        return Ok(false);
+    }
+    // On Wayland the desktop portal shares the screen (and the mouse and
+    // keyboard), after asking the person here once.
+    #[cfg(target_os = "linux")]
+    let mut portal: Option<std::sync::Arc<crate::wayland::Portal>> = None;
+    #[cfg(target_os = "linux")]
+    let displays = if (perms.view || perms.input) && crate::wayland::active() {
+        let (want_input, token) = (perms.input, cfg.wayland_token.clone());
+        match tokio::task::spawn_blocking(move || crate::wayland::Portal::start(want_input, token)).await? {
+            Ok((p, token)) => {
+                if token.is_some() && token != cfg.wayland_token {
+                    core.update_cfg(|c| c.wayland_token = token);
+                }
+                let d = p.displays();
+                portal = Some(p);
+                d
+            }
+            Err(err) => {
+                let reason = format!("{err:#}");
+                info!("refused {who}: {reason}");
+                e.tx.send(&refuse(&reason)).await?;
+                return Ok(false);
+            }
+        }
+    } else {
+        displays
+    };
     let cfg_id = core.state.lock().unwrap().id.clone().unwrap_or_default();
     e.tx.send(&Msg::AuthResult {
         ok: true,
@@ -297,7 +365,31 @@ async fn serve(
     ctl.fps.fetch_min(max_fps as u32, Ordering::Relaxed);
     let mut told_input = false;
     let (frame_tx, mut frame_rx) = mpsc::channel::<Msg>(2);
-    let capture_thread = perms.view.then(|| capture::spawn(ctl.clone(), frame_tx));
+    #[cfg(target_os = "linux")]
+    let wayland_capture = portal.clone().filter(|_| perms.view);
+    #[cfg(not(target_os = "linux"))]
+    let wayland_capture: Option<()> = None;
+    let capture_thread = if let Some(p) = wayland_capture {
+        ctl.display.store(0, Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        let t = crate::wayland::spawn_capture(p, ctl.clone(), frame_tx);
+        #[cfg(not(target_os = "linux"))]
+        let t = {
+            let () = p;
+            capture::spawn(ctl.clone(), frame_tx)
+        };
+        Some(t)
+    } else if perms.view {
+        Some(capture::spawn(ctl.clone(), frame_tx))
+    } else if perms.camera {
+        ctl.display.store(0, Ordering::Relaxed);
+        Some(crate::camera::spawn(ctl.clone(), frame_tx))
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let injector = perms.input.then(|| Injector::spawn(ctl.clone(), portal.clone().filter(|p| p.input)));
+    #[cfg(not(target_os = "linux"))]
     let injector = perms.input.then(|| Injector::spawn(ctl.clone()));
     let mut clip = perms.clipboard.then(crate::clipboard::subscribe);
     // File manager replies and outgoing file data, produced on blocking threads.
@@ -305,7 +397,16 @@ async fn serve(
     let mut downloads: std::collections::HashMap<u32, std::sync::Arc<crate::files::Progress>> = Default::default();
     let mut uploads = crate::files::Receiver::default();
     let mut upload_failed = std::collections::HashSet::<u32>::new();
+    // Copied files from the controller being written, and where they go.
+    let mut clip_in = std::collections::HashMap::<u32, std::path::PathBuf>::new();
+    let mut clip_image = crate::clipboard::ImageParts::default();
+    // Our own transfer numbers for copied files sent the other way; the
+    // controller numbers its own from 1.
+    let mut clip_xfer = 0xC000_0000u32;
     let (mut tunnels, mut tunnel_rx) = crate::tunnel::Tunnels::new();
+    // A Terminal session's shell, started when the controller says its size.
+    let (term_tx, mut term_rx) = mpsc::channel::<crate::term::Ev>(64);
+    let mut shell: Option<crate::term::Shell> = None;
     // Show something about this session in the connection window.
     let flag = |f: &dyn Fn(&mut crate::core::Incoming)| {
         if let Some(i) = core.state.lock().unwrap().incoming.iter_mut().find(|i| i.session == session) {
@@ -368,9 +469,23 @@ async fn serve(
         }};
     }
 
+    // Which display the pointer or the window in front is on, when the
+    // controller follows them.
+    let (follow_tx, mut follow_rx) = mpsc::channel::<u8>(4);
+    let follow = (kind == SessionKind::Control && perms.view).then(|| crate::follow::Follow::spawn(follow_tx));
     let mut rx = e.rx;
+    // Displays whose size the person connected changed: their size before.
+    let mut resized: std::collections::HashMap<u8, (u32, u32)> = std::collections::HashMap::new();
     let result: Result<()> = async {
         update_audio!();
+        if kind == SessionKind::Control && perms.input {
+            let all = tokio::task::spawn_blocking(|| (0..capture::displays().len()).filter_map(|i| crate::resolution::modes(i).map(|m| (i, m))).collect::<Vec<_>>()).await?;
+            for (i, m) in all {
+                if m.list.len() > 1 {
+                    tx.send(&Msg::Resolutions { display: i as u8, current: m.current, list: m.list }).await?;
+                }
+            }
+        }
         loop {
             tokio::select! {
                 _ = cancel.notified() => break,
@@ -402,6 +517,14 @@ async fn serve(
                     tx.send(&m).await?
                 }
                 Some(p) = voice_rx.recv() => if voice.is_some() { tx.send(&Msg::Voice(p)).await? },
+                Some(ev) = term_rx.recv() => match ev {
+                    crate::term::Ev::Data(d) => tx.send(&Msg::TermData(d)).await?,
+                    crate::term::Ev::Exit(code) => {
+                        info!("the terminal for {who} ended ({code:?})");
+                        shell = None;
+                        tx.send(&Msg::TermExit { code, error: None }).await?;
+                    }
+                },
                 Some(m) = fs_rx.recv() => {
                     if let Msg::TransferDone { xfer, error } = &m {
                         downloads.remove(xfer);
@@ -409,8 +532,41 @@ async fn serve(
                     }
                     tx.send(&m).await?
                 }
-                Some(t) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
-                    if live.lock().unwrap().clipboard { tx.send(&Msg::Clipboard(t)).await? }
+                Some(c) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
+                    use crate::clipboard::Content;
+                    let perms = *live.lock().unwrap();
+                    if perms.clipboard {
+                        match c {
+                            Content::Text(t) => tx.send(&Msg::Clipboard(t)).await?,
+                            Content::Image(png) => {
+                                let n = png.len().div_ceil(crate::clipboard::IMAGE_CHUNK);
+                                for (i, part) in png.chunks(crate::clipboard::IMAGE_CHUNK).enumerate() {
+                                    tx.send(&Msg::ClipboardImage { png: part.to_vec(), more: i + 1 < n }).await?;
+                                }
+                            }
+                            Content::Files(paths) if perms.file_transfer => {
+                                let size = tokio::task::spawn_blocking({
+                                    let paths = paths.clone();
+                                    move || crate::clipboard::files_size(&paths, crate::clipboard::MAX_FILES)
+                                }).await?;
+                                if size > crate::clipboard::MAX_FILES {
+                                    info!("copied files are too big to send to {who}");
+                                } else {
+                                    clip_xfer = clip_xfer.wrapping_add(1).max(0xC000_0001);
+                                    let xfer = clip_xfer;
+                                    for p in &paths {
+                                        let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path: p.display().to_string(), size, upload: false }));
+                                    }
+                                    tx.send(&Msg::ClipboardFiles { xfer }).await?;
+                                    let progress = std::sync::Arc::new(crate::files::Progress::default());
+                                    downloads.insert(xfer, progress.clone());
+                                    let fs_tx = fs_tx.clone();
+                                    tokio::task::spawn_blocking(move || crate::files::send_many(xfer, &paths, &fs_tx, &progress));
+                                }
+                            }
+                            Content::Files(_) => {}
+                        }
+                    }
                 }
                 Some(ev) = tunnel_rx.recv() => {
                     use crate::tunnel::Ev;
@@ -441,11 +597,14 @@ async fn serve(
                         tx.send(&Msg::Audio { seq: audio_seq, data: p }).await?;
                     }
                 }
+                Some(d) = follow_rx.recv() => tx.send(&Msg::FollowDisplay(d)).await?,
                 Some((action, error)) = act_rx.recv() => {
                     audit(AuditEvent::Action { session: session.to_string(), action: crate::actions::name(action).into(), error: error.clone() });
                     tx.send(&Msg::ActionDone { action, error }).await?;
                 }
-                f = frame_rx.recv() => match f {
+                // Only while capturing: a closed channel is always ready and
+                // would spin this loop (file transfer, tunnel and terminal sessions).
+                f = frame_rx.recv(), if capture_thread.is_some() => match f {
                     Some(f) => {
                         if let (Some(r), Msg::Frame { width, height, full, tiles, .. }) = (rec.as_mut(), &f) {
                             r.frame(*width, *height, *full, tiles);
@@ -455,7 +614,7 @@ async fn serve(
                         }
                         tx.send(&f).await?
                     }
-                    None => if perms.view { bail!("capture stopped") },
+                    None => if perms.view || perms.camera { bail!("capture stopped") },
                 },
                 m = rx.recv() => {
                     let Some(m) = m? else { break };
@@ -464,6 +623,10 @@ async fn serve(
                         // The person here turned privacy mode off.
                         flag(&|i| i.privacy = false);
                         tx.send(&Msg::PrivacyState { on: false, error: Some("the person at that computer turned privacy mode off".into()) }).await?;
+                    }
+                    if !perms.terminal && shell.take().is_some() {
+                        // The person here turned the terminal off.
+                        tx.send(&Msg::TermExit { code: None, error: Some("the person at that computer turned the terminal off".into()) }).await?;
                     }
                     if !perms.tunnel && !tunnels.is_empty() {
                         // The person here turned tunnels off.
@@ -482,6 +645,37 @@ async fn serve(
                             ctl.fps.store(fps.min(max_fps) as u32, Ordering::Relaxed);
                         }
                         Msg::Refresh => ctl.force_full.store(true, Ordering::Release),
+                        Msg::SetFollow { cursor, window } => if let Some(f) = &follow { f.set(cursor, window) },
+                        Msg::SetResolution { display, width, height } if kind == SessionKind::Control && perms.input => {
+                            let i = display as usize;
+                            let r = tokio::task::spawn_blocking(move || {
+                                let before = crate::resolution::modes(i).map(|m| m.current);
+                                crate::resolution::set(i, width, height).map(|_| (before, crate::resolution::modes(i)))
+                            })
+                            .await?;
+                            match r {
+                                Ok((before, now)) => {
+                                    info!("{who} set display {} to {width}x{height}", i + 1);
+                                    if let Some(b) = before {
+                                        resized.entry(display).or_insert(b);
+                                    }
+                                    ctl.relist.store(true, Ordering::Release);
+                                    ctl.force_full.store(true, Ordering::Release);
+                                    if let Some(m) = now {
+                                        tx.send(&Msg::Resolutions { display, current: m.current, list: m.list }).await?;
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("{who}: changing display {} to {width}x{height}: {e:#}", i + 1);
+                                    if let Some(m) = tokio::task::spawn_blocking(move || crate::resolution::modes(i)).await? {
+                                        tx.send(&Msg::Resolutions { display, current: m.current, list: m.list }).await?;
+                                    }
+                                }
+                            }
+                        }
+                        // A recording here keeps JPEG tiles, which is what
+                        // the recording file holds.
+                        Msg::SetCodec(c) => ctl.set_codec(if rec.is_some() { tether_proto::msg::VideoCodec::Jpeg } else { c }),
                         m @ (Msg::MouseMove { .. } | Msg::MouseButton { .. } | Msg::Scroll { .. } | Msg::Key { .. } | Msg::Text(_)) => {
                             if perms.input {
                                 if let Some(inj) = &injector { inj.send(m) }
@@ -600,6 +794,24 @@ async fn serve(
                             }
                         }
                         Msg::Clipboard(t) => if perms.clipboard { crate::clipboard::set(t) },
+                        Msg::ClipboardImage { png, more } => {
+                            if let Some(png) = clip_image.push(png, more) {
+                                if perms.clipboard { crate::clipboard::set_content(crate::clipboard::Content::Image(png)) }
+                            }
+                        }
+                        Msg::ClipboardFiles { xfer } if perms.clipboard && perms.file_transfer => {
+                            match crate::clipboard::new_files_dir() {
+                                Ok(dir) => {
+                                    info!("{who} copied files; writing them to {}", dir.display());
+                                    // Only the newest copy counts.
+                                    for old in clip_in.drain().map(|(x, _)| x).collect::<Vec<_>>() { uploads.cancel(old) }
+                                    uploads.expect(xfer, dir.clone(), None);
+                                    clip_in.insert(xfer, dir);
+                                }
+                                Err(e) => warn!("no folder for copied files: {e}"),
+                            }
+                        }
+                        Msg::ClipboardFiles { .. } => {}
                         Msg::Chat(t) => if perms.chat() {
                             info!("chat from {who}: {t}");
                             let mut st = core.state.lock().unwrap();
@@ -655,7 +867,14 @@ async fn serve(
                                 match r {
                                     crate::files::Received::Done { error, .. } => {
                                         upload_failed.remove(&xfer);
-                                        tx.send(&Msg::TransferDone { xfer, error }).await?;
+                                        if let Some(dir) = clip_in.remove(&xfer) {
+                                            match error {
+                                                Some(e) => info!("copied files from {who} failed: {e}"),
+                                                None => crate::clipboard::set_content(crate::clipboard::Content::Files(crate::clipboard::files_in(&dir))),
+                                            }
+                                        } else {
+                                            tx.send(&Msg::TransferDone { xfer, error }).await?;
+                                        }
                                     }
                                     crate::files::Received::Progress => {
                                         if let Some(e) = uploads.error(xfer) {
@@ -677,6 +896,26 @@ async fn serve(
                         Msg::TunnelClose { id } => {
                             tunnels.close(id);
                         }
+                        Msg::TermSize { cols, rows } if kind == SessionKind::Terminal && perms.terminal => match &shell {
+                            Some(sh) => sh.resize(cols, rows),
+                            None => {
+                                let t = term_tx.clone();
+                                match tokio::task::spawn_blocking(move || crate::term::Shell::spawn(cols, rows, t)).await? {
+                                    Ok(sh) => {
+                                        info!("{who} opened a terminal");
+                                        shell = Some(sh);
+                                    }
+                                    Err(err) => tx.send(&Msg::TermExit { code: None, error: Some(format!("{err:#}")) }).await?,
+                                }
+                            }
+                        },
+                        Msg::TermData(d) if perms.terminal => {
+                            if let Some(sh) = shell.as_mut() {
+                                if let Err(err) = sh.write(&d) {
+                                    info!("terminal for {who}: {err:#}");
+                                }
+                            }
+                        }
                         Msg::Ping(n) => tx.send(&Msg::Pong(n)).await?,
                         Msg::Bye(_) => break,
                         _ => {}
@@ -694,6 +933,18 @@ async fn serve(
         let (path, took) = r.finish();
         info!("recording saved: {}", path.display());
         audit(AuditEvent::Recording { session: session.to_string(), file: name, seconds: took.as_secs(), start: false });
+    }
+    if !resized.is_empty() {
+        // Put back the sizes the session changed.
+        let _ = tokio::task::spawn_blocking(move || {
+            for (d, (w, h)) in resized {
+                match crate::resolution::set(d as usize, w, h) {
+                    Ok(()) => info!("display {} back to {w}x{h}", d + 1),
+                    Err(e) => warn!("putting display {} back to {w}x{h}: {e:#}", d + 1),
+                }
+            }
+        })
+        .await;
     }
     ctl.stop.store(true, Ordering::Release);
     drop(frame_rx);
@@ -792,4 +1043,12 @@ async fn bind_dual(port: u16) -> std::io::Result<tokio::net::TcpListener> {
 
 async fn recv_timeout(rx: &mut transport::SecureStream, secs: u64) -> Result<Option<Msg>> {
     tokio::time::timeout(Duration::from_secs(secs), rx.recv()).await.map_err(|_| anyhow!("peer timed out"))?
+}
+
+/// Whether this computer's screen is shared through the Wayland portal.
+fn wayland_screen() -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::wayland::active();
+    #[cfg(not(target_os = "linux"))]
+    false
 }

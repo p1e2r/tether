@@ -18,8 +18,8 @@ fn set_raw(raw: RawWindowHandle, on: bool) -> Result<(), String> {
     let win: u32 = match raw {
         RawWindowHandle::Xlib(h) => h.window as u32,
         RawWindowHandle::Xcb(h) => h.window.get(),
-        RawWindowHandle::Wayland(_) => return Err("Wayland doesn't let apps keep a window on top".into()),
-        _ => return Err("not supported on this desktop".into()),
+        RawWindowHandle::Wayland(_) => return Err(crate::i18n::tr("Wayland doesn't let apps keep a window on top").into()),
+        _ => return Err(crate::i18n::tr("not supported on this desktop").into()),
     };
     let (conn, screen) = x11rb::connect(None).map_err(|e| format!("can't open the display: {e}"))?;
     let root = conn.setup().roots[screen].root;
@@ -60,5 +60,5 @@ fn set_raw(raw: RawWindowHandle, on: bool) -> Result<(), String> {
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn set_raw(_: RawWindowHandle, _: bool) -> Result<(), String> {
-    Err("not supported on this system".into())
+    Err(crate::i18n::tr("not supported on this system").into())
 }

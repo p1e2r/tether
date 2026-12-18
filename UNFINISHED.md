@@ -8,7 +8,8 @@ full feature list and rounds.
 - macOS and Windows builds. Everything so far was built and tested on Linux
   (X11, in a cloud machine). The Mac and Windows code paths compile in theory
   but have never run.
-- Wayland screen capture and input (only X11 was tested).
+- Wayland on a real desktop (GNOME, KDE, sway with a GPU). Only the
+  PipeWire picture and the portal's questions were tried; see round 9.
 - Multiple monitors: the screen picker is built but was only seen with one
   display.
 - Quality presets (Fast, Balanced, Best): built, not tuned on a real network.
@@ -643,6 +644,121 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
       and in the console; not with the real GeoLite2 file, which needs a
       MaxMind account. Computers on a private network have no location, so
       their sessions go by load.
+
+## Round 9, media and platform
+
+- [x] NAT hole punching (RustDesk's UDP punching): the server answers STUN
+      binding requests on UDP (same port as the web, 21800/udp), both apps
+      learn their public address, swap it through the server right after the
+      host accepts, and punch a UDP path through both routers. The session
+      then runs over QUIC on that path, with the same Noise encryption and
+      pinned keys inside; the host's QUIC certificate is throwaway. The host
+      tries the relay and the punched path at the same time and takes the
+      first that works; the controller tries punching for a few seconds and
+      falls back to the relay. "Enable UDP hole punching" in Settings ›
+      Network, and a strategy that turns off direct connections also turns
+      this off. Tested with unit tests (STUN against RFC 5769's sample,
+      punching and QUIC on loopback, no path) and live between two apps and a
+      server on one machine, both on and off on each side. Not tried through
+      real routers yet: symmetric NAT (many mobile networks) won't punch and
+      uses the relay. IPv6 candidates and TCP punching aren't done. A server
+      behind a Cloudflare tunnel gets no UDP: set `TETHER_STUN_ADDR` to a
+      reachable `host:port` or leave punching to fail over to the relay.
+      Older apps keep using the relay.
+- [x] H.264 video (one of RustDesk's codecs), built from Cisco's OpenH264
+      source (BSD-2, C++, about the only part of the app that isn't Rust).
+      Settings › Display › Codec: Auto (H.264), H.264 or JPEG tiles. The
+      host encodes the whole screen with OpenH264's screen-content mode at a
+      bitrate set from the quality and fps, and falls back to JPEG tiles for
+      the rest of the session if the encoder fails. Recordings, the web
+      client and older apps use JPEG tiles. Tested with unit tests (odd
+      sizes, colours, key frames) and live on Linux (H.264 and JPEG, same
+      picture). Not done: VP8, VP9, AV1 and H.265, hardware encoding,
+      adaptive bitrate, 4:4:4, and a codec choice inside the session. AV1
+      (rav1e) was tried and dropped: it held 3 to 4 frames back even in
+      low-latency mode. Patents: H.264 is covered by patents in some
+      countries. Cisco pays the licence only for its own prebuilt binary,
+      and this build compiles the source, so check this before shipping
+      builds commercially where that matters.
+
+- **Session menus (part).** The actions button is a lightning bolt, as in
+  RustDesk. Its menu: Transfer file, TCP tunneling, Note, Insert Ctrl + Alt
+  + Del, Insert Lock, OS password (typed over there with Enter, not saved),
+  Send clipboard keystrokes, Take screenshot (PNG in Pictures/Tether),
+  Restart remote device and Switch sides. The display menu lists the
+  resolutions of the display shown; picking one changes it over there, and
+  the host puts the old size back when the session ends. Linux (X11 RandR)
+  tested live; Windows (ChangeDisplaySettingsEx, temporary) compiles but
+  isn't run; macOS (Core Graphics display modes) only builds in CI. Also
+  in the display menu: Custom quality (image quality and fps), Codec
+  (Auto, H.264, JPEG tiles) for this session, and Full screen. View
+  options, saved per device: Scale N% (custom scale, 10 to 1000%), scroll
+  with the mouse or with scroll bars, follow remote cursor, follow remote
+  window focus (switches display), zoom cursor, and keyboard Map mode
+  (keys by position) or Translate mode (typed text). The toolbar has a pin;
+  unpinned, it hides when the mouse moves down the screen. Long menus
+  scroll. Follow window focus and display switching on follow aren't
+  tested live (the test machine has one display). Not done: relative
+  mouse mode (GPUI has no pointer lock or cursor warp). Block user input is
+  in round 12.
+- [x] Displays in separate windows (RustDesk's "Show displays as individual
+      windows", Settings › General › Remote windows): a session opens one
+      window per display of the other computer, each its own session.
+      Off by default. Not tried with two real monitors (the test machine's
+      fake monitors aren't listed by the capture library).
+- [x] Clipboard pictures and files, both ways. Pictures go as PNG. Copied
+      files and folders go as a transfer into a temp folder on the other
+      side, which then holds them on its clipboard, up to 2 GiB; needs the
+      clipboard and file transfer permissions and is audited like
+      transfers. Tested on Linux X11 (xclip), where a copied picture only
+      shows up for programs that ask for PNG.
+- [x] Frame rate up to 240 (RustDesk stops at 120; asked for). The custom
+      quality dialog goes 5 to 60, then 75, 90, 120, 144, 165, 200 and 240.
+      A strategy's max_fps in the console replaces the ceiling, higher or
+      lower, from 1 up. Above 60, what you actually get depends on how fast
+      the host can capture and encode and on the network. Wire change: the
+      fps fields are 16-bit now, so upgrade the server and all apps
+      together.
+- [x] Terminal (RustDesk's "Terminal" connection): a shell on the other
+      computer in its own window, on a pseudo terminal, with a permission
+      switch and audit. It runs as the user the host runs as, which is
+      SYSTEM or root under the service. Tested on Linux; the Windows
+      ConPTY path builds but wasn't run.
+- [x] View camera (RustDesk's "View camera"): shows the other computer's
+      camera, with its own permission and accept prompt; a computer with no
+      camera says so. Built on nokhwa (V4L2, Media Foundation,
+      AVFoundation). Not tried on a real camera yet. macOS will ask for
+      camera access the first time.
+- [x] Wayland. The host asks the desktop portal to share the screen, and
+      the mouse and keyboard where the desktop offers RemoteDesktop (GNOME,
+      KDE). The picture comes from PipeWire. The portal's restore token is
+      saved, so the person is asked once where the desktop supports that.
+      On wlroots desktops (sway, Hyprland), which share the screen but not
+      input, input goes through enigo's virtual keyboard and pointer. If
+      the person says no, the other side is told so. Tested: reading a
+      PipeWire video stream (right colours, stride), and the portal session
+      on headless sway up to the start, where sway's portal needs a GPU
+      this test machine doesn't have. Not tested on a real GNOME, KDE or
+      sway desktop, so the RemoteDesktop input path hasn't run. The login
+      screen isn't reachable on Wayland (round 12 has DRM capture).
+- [x] Languages (RustDesk's "Language"): Settings › General › Language,
+      following the system by default, with 15 translations: Indonesian,
+      Spanish, French, German, Brazilian Portuguese, Italian, Dutch, Polish,
+      Russian, Turkish, Vietnamese, Simplified and Traditional Chinese,
+      Japanese and Korean. The translations are machine-quality and need a
+      native speaker's check. Still English: error messages from the
+      connection and some platform messages. Chinese, Japanese and Korean
+      need a system font that has them.
+- [x] Fixes found on the way: the host no longer spins a CPU core at 100%
+      during sessions without a screen (terminal, files), and a refusal
+      over a direct path now reaches the other side instead of showing as
+      a lost connection.
+- [ ] Virtual display: moved to round 12. RustDesk's Windows virtual
+      display needs a signed display driver, which needs a Microsoft
+      hardware dev account and EV certificate; that isn't possible here, so
+      Windows stays without it unless that changes. Linux headless (a
+      virtual X display with a desktop session when no monitor is attached)
+      is the part planned.
 
 ## Known gaps
 

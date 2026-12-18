@@ -114,8 +114,50 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
 - [x] **Round 8, admin and session**: admin roles like RustDesk's, GeoIP
       relay choice, voice call, switch sides, view options, tabs, connection
       notes.
-- [ ] **Round 9, media and platform**: NAT punching, video codecs, file and
-      image clipboard, terminal, camera, virtual display, Wayland, languages.
+- [x] **Round 9, media and platform**: NAT punching, video codecs, file and
+      image clipboard, terminal, camera, Wayland, languages.
+      Session menus like RustDesk's: Transfer file and TCP tunnel in the
+      actions menu, resolution change, enter OS password, send clipboard as
+      keystrokes, take screenshot, custom quality and fps, codec choice in
+      the session, custom scale, scroll style, follow remote cursor and
+      window, zoom cursor, keyboard mode, full screen, pin toolbar, all
+      displays in separate windows. Relative mouse isn't possible yet (GPUI
+      has no pointer lock).
+- [ ] **Round 10, client options**: the rest of RustDesk's client settings
+      and custom client keys: verification method, numeric one-time
+      password, unlock settings with a PIN, trusted devices, ID whitelist,
+      idle disconnect, remember password, default connect password, proxy,
+      the hide-*, disable-* and preset-* keys with RustDesk's Override,
+      Strategy, User and Default layers, tray icon, auto update, CLI flags
+      (`--get-id`, `--set-id`, `--silent-install`, `--import-config`,
+      `--deploy`), config export and import, MSI installer, deb, rpm and
+      AppImage packages.
+- [ ] **Round 11, console parity**: control role states and per-user
+      roles, the remaining permission switches, audit authentication column,
+      file log, more alarms and alarm emails, address book passwords,
+      Everyone and Full Control sharing, recycle bin, tag colours, device
+      edits and filters, strategy per user, 2FA expiry, SMTP OAuth2 for
+      Microsoft 365, LDAP search scope, relay bandwidth limits and block
+      lists, `ALWAYS_USE_RELAY`, server utility commands. Drop the built-in
+      "View only" and "Support without files" roles and the separate view
+      permission, which RustDesk doesn't have.
+- [ ] **Round 12, Windows and Linux extras**: request elevation and
+      portable elevation, block user input, login screen and UAC capture,
+      remote printer, RDP shortcut, Linux DRM capture for the login screen,
+      Linux headless (virtual display). Windows virtual display needs a
+      signed driver and stays out unless that becomes possible.
+- [ ] **Round 13, UI cleanup and polish**: go through every screen of the
+      app, the web console and the web client. Consistent spacing, sizes,
+      icons and wording; empty, loading and error states; dialogs and menus
+      that line up; keyboard focus and shortcuts; light and dark themes
+      checked side by side; screenshots before and after in the PR.
+- [ ] **Round 14 (final), optimization**: measure, then make it faster and
+      lighter. Capture and encode time per frame, frame latency, bandwidth
+      per codec, CPU and memory of the host, the app and the server, app
+      start time, binary and Docker image sizes, release build settings
+      (LTO, codegen units, stripping), and the server's database queries.
+      Numbers before and after go in the PR.
 
-The full comparison with RustDesk is in the gap list made for round 7
-(`rustdesk-gap.md` in the project files).
+Mobile apps stay out, because the app is built on GPUI. The full comparison
+with RustDesk is in `rustdesk-gap.md` in the project files: the round 7 list
+plus a full crawl of all 48 RustDesk docs pages and its videos (December 18).

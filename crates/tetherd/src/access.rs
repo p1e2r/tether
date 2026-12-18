@@ -145,6 +145,8 @@ pub fn kind_refused(kind: SessionKind, p: Permissions) -> Option<&'static str> {
         SessionKind::Control | SessionKind::View if !p.view => Some("your control role doesn't allow seeing the screen"),
         SessionKind::FileTransfer if !p.file_transfer => Some("your control role doesn't allow file transfer"),
         SessionKind::Tunnel if !p.tunnel => Some("your control role doesn't allow TCP tunnels"),
+        SessionKind::Terminal if !p.terminal => Some("your control role doesn't allow the terminal"),
+        SessionKind::Camera if !p.camera => Some("your control role doesn't allow the camera"),
         _ => None,
     }
 }

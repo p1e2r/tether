@@ -15,12 +15,12 @@ use std::{
 };
 use tether_proto::{
     crypto,
-    msg::{DisplayInfo, HostInfo, Msg, Permissions, RemoteAction, SessionKind},
+    msg::{DisplayInfo, HostInfo, Msg, Permissions, RemoteAction, SessionKind, VideoCodec},
     rendezvous::ConnectResult,
     transport,
 };
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{info, warn};
 
 /// A decoded rectangle of the remote screen (RGBA).
 pub struct Patch {
@@ -67,8 +67,16 @@ pub enum Event {
     Voice { on: bool, error: Option<String> },
     /// Privacy mode on the other computer is on or off now (or why not).
     Privacy { on: bool, error: Option<String> },
+    /// The sizes a display of the other computer can switch to, and its size now.
+    Resolutions { display: u8, current: (u32, u32), list: Vec<(u32, u32)> },
+    /// The pointer or the window in front moved to this display over there.
+    FollowDisplay(u8),
     /// An action (lock, restart, Ctrl+Alt+Del) ran over there, or why not.
     ActionDone { action: RemoteAction, error: Option<String> },
+    /// Terminal sessions: what the shell over there printed.
+    Term(Vec<u8>),
+    /// The shell over there ended, or couldn't start (why).
+    TermExit { code: Option<i32>, error: Option<String> },
     Closed(String),
 }
 
@@ -179,8 +187,26 @@ async fn run(
         };
         let (fp, changed) = trust(core, &target, &pubkey);
         emit(Event::Status("Connecting…".into()));
-        let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
-        let e = transport::handshake(sink, stream, &cfg.keypair, true, Some(&pubkey)).await?;
+        // A direct path through the routers first, then the relay.
+        let session = server_session.clone().unwrap_or_default();
+        let direct = match crate::punch::controller(core, &session).await {
+            Some((sink, stream)) => match tokio::time::timeout(Duration::from_secs(8), transport::handshake(sink, stream, &cfg.keypair, true, Some(&pubkey))).await {
+                Ok(Ok(e)) => Some(e),
+                Ok(Err(err)) => {
+                    info!("direct path: {err:#}; using the relay");
+                    None
+                }
+                Err(_) => None,
+            },
+            None => None,
+        };
+        let e = match direct {
+            Some(e) => e,
+            None => {
+                let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
+                transport::handshake(sink, stream, &cfg.keypair, true, Some(&pubkey)).await?
+            }
+        };
         (e, target, fp, changed)
     };
     let my_id = core.state.lock().unwrap().id.clone();
@@ -257,11 +283,18 @@ async fn run(
     let mut active: HashMap<u32, Arc<Progress>> = HashMap::new();
     let mut uploads: HashMap<u32, Arc<Progress>> = HashMap::new();
     let (up_tx, mut up_rx) = mpsc::channel::<Msg>(16);
+    // Copied files: ours going over (to stop on an error) and theirs coming
+    // here, with the folder they go to.
+    let mut clip_out: HashMap<u32, Arc<Progress>> = HashMap::new();
+    let mut clip_in: HashMap<u32, std::path::PathBuf> = HashMap::new();
+    let mut clip_image = crate::clipboard::ImageParts::default();
+    let mut clip_xfer = 0x8000_0000u32;
+    let clip_files = sync_clipboard && perms.file_transfer;
     let (mut tunnels, mut tunnel_rx) = Tunnels::new();
     let next_tunnel = Arc::new(AtomicU32::new(1));
     let mut listeners = Listeners::default();
     let mut tick = tokio::time::interval(Duration::from_millis(300));
-    let screen = matches!(kind, SessionKind::Control | SessionKind::View);
+    let screen = matches!(kind, SessionKind::Control | SessionKind::View | SessionKind::Camera);
     // Delay checks for the quality monitor.
     let mut ping = tokio::time::interval(Duration::from_secs(2));
     let started = std::time::Instant::now();
@@ -286,6 +319,14 @@ async fn run(
     let mut voice: Option<crate::audio::Voice> = None;
     let mut rec: Option<crate::recording::Recorder> = None;
     let mut asked_full = std::time::Instant::now();
+    // The screen as H.264 unless JPEG tiles were chosen; recordings hold
+    // JPEG tiles, so recording switches back to them.
+    let mut want_codec = cfg.codec.codec();
+    if screen && want_codec != VideoCodec::Jpeg {
+        tx.send(&Msg::SetCodec(want_codec)).await?;
+    }
+    let mut h264: Option<crate::video::Decoder> = None;
+    let mut asked_key = std::time::Instant::now() - Duration::from_secs(10);
     let report = |xfer: u32, p: &Progress, done: bool, error: Option<String>| Event::Transfer {
         xfer,
         file: p.file.lock().unwrap().clone(),
@@ -300,7 +341,21 @@ async fn run(
                     emit(report(*x, p, false, None));
                 }
             }
-            Some(m) = up_rx.recv() => tx.send(&m).await?,
+            Some(m) = up_rx.recv() => {
+                // A codec picked in the session: remembered for after a
+                // recording, which keeps JPEG tiles until it stops.
+                if let Msg::SetCodec(c) = m {
+                    want_codec = c;
+                    if rec.is_none() {
+                        tx.send(&m).await?;
+                    }
+                } else {
+                    if let Msg::TransferDone { xfer, .. } = &m {
+                        clip_out.remove(xfer);
+                    }
+                    tx.send(&m).await?;
+                }
+            }
             Some(p) = voice_rx.recv() => if voice.is_some() { tx.send(&Msg::Voice(p)).await? },
             Some(on) = rec_rx.recv() => {
                 if on && rec.is_none() {
@@ -313,6 +368,9 @@ async fn run(
                         Ok(r) => {
                             info!("recording to {}", r.path().display());
                             tx.send(&Msg::Recording { on: true, file: r.file_name(), seconds: 0 }).await?;
+                            if want_codec != VideoCodec::Jpeg {
+                                tx.send(&Msg::SetCodec(VideoCodec::Jpeg)).await?;
+                            }
                             // The recording starts with a full picture.
                             tx.send(&Msg::Refresh).await?;
                             asked_full = std::time::Instant::now();
@@ -325,6 +383,9 @@ async fn run(
                     if let Some(r) = rec.take() {
                         let (file, seconds) = stop_recording(r);
                         tx.send(&Msg::Recording { on: false, file: file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), seconds }).await?;
+                        if want_codec != VideoCodec::Jpeg {
+                            tx.send(&Msg::SetCodec(want_codec)).await?;
+                        }
                         emit(Event::Recording { on: false, file: Some(file), error: None });
                     }
                 }
@@ -392,9 +453,38 @@ async fn run(
                     }
                 }
             },
-            Some(t) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
+            Some(c) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
+                use crate::clipboard::Content;
                 if clip_on.load(Ordering::Relaxed) {
-                    tx.send(&Msg::Clipboard(t)).await?
+                    match c {
+                        Content::Text(t) => tx.send(&Msg::Clipboard(t)).await?,
+                        Content::Image(png) => {
+                            let n = png.len().div_ceil(crate::clipboard::IMAGE_CHUNK);
+                            for (i, part) in png.chunks(crate::clipboard::IMAGE_CHUNK).enumerate() {
+                                tx.send(&Msg::ClipboardImage { png: part.to_vec(), more: i + 1 < n }).await?;
+                            }
+                        }
+                        Content::Files(paths) if clip_files => {
+                            let size = tokio::task::spawn_blocking({
+                                let paths = paths.clone();
+                                move || crate::clipboard::files_size(&paths, crate::clipboard::MAX_FILES)
+                            }).await?;
+                            if size > crate::clipboard::MAX_FILES {
+                                info!("copied files are too big to send");
+                            } else {
+                                // Only the newest copy is worth finishing.
+                                for p in clip_out.values() { p.cancel.store(true, Ordering::Relaxed) }
+                                clip_xfer = clip_xfer.wrapping_add(1).max(0x8000_0001);
+                                let xfer = clip_xfer;
+                                let p = Arc::new(Progress::default());
+                                clip_out.insert(xfer, p.clone());
+                                tx.send(&Msg::ClipboardFiles { xfer }).await?;
+                                let up_tx = up_tx.clone();
+                                tokio::task::spawn_blocking(move || files::send_many(xfer, &paths, &up_tx, &p));
+                            }
+                        }
+                        Content::Files(_) => {}
+                    }
                 }
             }
             _ = ping.tick(), if screen => {
@@ -423,6 +513,55 @@ async fn run(
                         tx.send(&Msg::FrameAck { seq }).await?;
                         emit(Event::Frame { size: (width as usize, height as usize), full, patches, bytes });
                     }
+                    Msg::Video { seq, width, height, codec: VideoCodec::H264, key, data, .. } => {
+                        if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) || rec.is_some() {
+                            tx.send(&Msg::FrameAck { seq }).await?;
+                            continue;
+                        }
+                        if h264.is_none() && !key {
+                            // Joined mid-stream (or after an error): wait for a key frame.
+                            tx.send(&Msg::FrameAck { seq }).await?;
+                            if asked_key.elapsed() > Duration::from_secs(1) {
+                                tx.send(&Msg::Refresh).await?;
+                                asked_key = std::time::Instant::now();
+                            }
+                            continue;
+                        }
+                        let dec = match h264.take() {
+                            Some(d) => d,
+                            None => match crate::video::Decoder::new() {
+                                Ok(d) => d,
+                                Err(err) => {
+                                    // Can't decode here: ask for JPEG tiles.
+                                    warn!("{err:#}");
+                                    tx.send(&Msg::SetCodec(VideoCodec::Jpeg)).await?;
+                                    tx.send(&Msg::FrameAck { seq }).await?;
+                                    continue;
+                                }
+                            },
+                        };
+                        let bytes = data.len();
+                        let (w, h) = (width as usize, height as usize);
+                        let (dec, out) = tokio::task::spawn_blocking(move || {
+                            let mut dec = dec;
+                            let out = dec.decode(&data, w, h);
+                            (dec, out)
+                        })
+                        .await?;
+                        tx.send(&Msg::FrameAck { seq }).await?;
+                        match out {
+                            Ok(Some(rgba)) => {
+                                h264 = Some(dec);
+                                emit(Event::Frame { size: (w, h), full: true, patches: vec![Patch { x: 0, y: 0, w, h, rgba }], bytes });
+                            }
+                            Ok(None) => h264 = Some(dec),
+                            Err(err) => {
+                                warn!("{err:#}");
+                                tx.send(&Msg::Refresh).await?;
+                                asked_key = std::time::Instant::now();
+                            }
+                        }
+                    }
                     Msg::Cursor { x, y, .. } => emit(Event::Cursor { x, y }),
                     Msg::Clipboard(t) => {
                         if sync_clipboard && clip_on.load(Ordering::Relaxed) {
@@ -430,12 +569,33 @@ async fn run(
                         }
                         emit(Event::Clipboard(t));
                     }
+                    Msg::ClipboardImage { png, more } => {
+                        if let Some(png) = clip_image.push(png, more) {
+                            if sync_clipboard && clip_on.load(Ordering::Relaxed) {
+                                crate::clipboard::set_content(crate::clipboard::Content::Image(png));
+                            }
+                        }
+                    }
+                    Msg::ClipboardFiles { xfer } => {
+                        if clip_files && clip_on.load(Ordering::Relaxed) {
+                            match crate::clipboard::new_files_dir() {
+                                Ok(dir) => {
+                                    for old in clip_in.drain().map(|(x, _)| x).collect::<Vec<_>>() { downloads.cancel(old) }
+                                    downloads.expect(xfer, dir.clone(), None);
+                                    clip_in.insert(xfer, dir);
+                                }
+                                Err(e) => warn!("no folder for copied files: {e}"),
+                            }
+                        }
+                    }
                     Msg::Chat(t) => emit(Event::Chat(t)),
+                    Msg::TermData(d) => emit(Event::Term(d)),
+                    Msg::TermExit { code, error } => emit(Event::TermExit { code, error }),
                     Msg::Perms(p) => emit(Event::Perms(p)),
                     m @ (Msg::RootsList { .. } | Msg::DirEntries { .. } | Msg::FsOk { .. } | Msg::FsError { .. }) => emit(Event::Fs(m)),
                     Msg::FileError { xfer, msg } => {
                         // The other side can't take the rest of an upload.
-                        if let Some(p) = uploads.get(&xfer) {
+                        if let Some(p) = uploads.get(&xfer).or(clip_out.get(&xfer)) {
                             p.cancel.store(true, Ordering::Relaxed);
                         }
                         if let Some(p) = active.get(&xfer) {
@@ -450,7 +610,12 @@ async fn run(
                     }
                     m @ (Msg::FileStart { .. } | Msg::FileChunk { .. } | Msg::FileEnd { .. } | Msg::TransferDone { .. }) => {
                         if let Some((xfer, Received::Done { error, .. })) = downloads.handle(m) {
-                            if let Some(p) = active.remove(&xfer) {
+                            if let Some(dir) = clip_in.remove(&xfer) {
+                                match error {
+                                    Some(e) => info!("copied files from the other side failed: {e}"),
+                                    None => crate::clipboard::set_content(crate::clipboard::Content::Files(crate::clipboard::files_in(&dir))),
+                                }
+                            } else if let Some(p) = active.remove(&xfer) {
                                 emit(report(xfer, &p, true, error));
                             }
                         }
@@ -498,6 +663,8 @@ async fn run(
                     Msg::Voice(d) => if let Some(v) = &voice { v.push(d) },
                     Msg::HostRecording(on) => emit(Event::HostRecording(on)),
                     Msg::PrivacyState { on, error } => emit(Event::Privacy { on, error }),
+                    Msg::Resolutions { display, current, list } => emit(Event::Resolutions { display, current, list }),
+                    Msg::FollowDisplay(d) => emit(Event::FollowDisplay(d)),
                     Msg::ActionDone { action, error } => emit(Event::ActionDone { action, error }),
                     Msg::Bye(r) => {
                         if let Some(r) = rec.take() {

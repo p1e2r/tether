@@ -7,6 +7,7 @@ use super::{
     widgets::{Btn, Submit, TextField, button, icon, icon_filled, indicator},
 };
 use crate::core::{Call, ChatLine, CoreRef};
+use crate::i18n::{n_, tr, trf};
 use gpui::{
     ClickEvent, Context, Div, Entity, FontWeight, Render, SharedString, Window, div, prelude::*, px,
 };
@@ -42,7 +43,7 @@ struct Item {
 
 impl CmWindow {
     pub fn new(core: CoreRef, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let reply = cx.new(|cx| TextField::new("Reply", false, cx));
+        let reply = cx.new(|cx| TextField::new(n_("Reply"), false, cx));
         cx.subscribe_in(&reply, window, |this, field, _: &Submit, _, cx| {
             let text = field.update(cx, |f, cx| f.take(cx)).trim().to_string();
             if let (false, Some(s)) = (text.is_empty(), this.selected.clone()) {
@@ -105,12 +106,15 @@ impl CmWindow {
     fn card(&self, it: &Item, t: Theme) -> Div {
         let letter = it.who.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
         let what = match (it.ask, it.kind) {
-            (true, SessionKind::FileTransfer) => "wants to transfer files with this computer".to_string(),
-            (true, SessionKind::View) => "wants to view this screen".to_string(),
-            (true, _) => "wants to control this computer".to_string(),
+            (true, SessionKind::FileTransfer) => tr("wants to transfer files with this computer").to_string(),
+            (true, SessionKind::View) => tr("wants to view this screen").to_string(),
+            (true, SessionKind::Camera) => tr("wants to view this computer's camera").to_string(),
+            (true, SessionKind::Terminal) => tr("wants to open a terminal on this computer").to_string(),
+            (true, SessionKind::Tunnel) => tr("wants to open a TCP tunnel through this computer").to_string(),
+            (true, _) => tr("wants to control this computer").to_string(),
             (false, _) => {
                 let s = it.secs;
-                format!("Connected  {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+                trf("Connected  {0}", &[&format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)])
             }
         };
         div()
@@ -154,7 +158,7 @@ impl CmWindow {
                                 .gap(px(4.))
                                 .text_size(px(font::BODY_SMALL))
                                 .child(icon("shield-check", 14., t.on_accent_box))
-                                .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("Signed in as {u}"))),
+                                .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(trf("Signed in as {0}", &[&u]))),
                         )
                     })
                     .child(div().text_size(px(font::BODY_SMALL)).child(what))
@@ -175,13 +179,13 @@ impl CmWindow {
                         };
                         let mut row = div().mt_1().flex().flex_wrap().gap_1();
                         if it.privacy {
-                            row = row.child(chip("eye-off", "Privacy mode: your screen is black"));
+                            row = row.child(chip("eye-off", tr("Privacy mode: your screen is black")));
                         }
                         if it.recording.0 {
-                            row = row.child(chip("record", "They are recording"));
+                            row = row.child(chip("record", tr("They are recording")));
                         }
                         if it.recording.1 {
-                            row = row.child(chip("record", "Recorded here"));
+                            row = row.child(chip("record", tr("Recorded here")));
                         }
                         d.child(row)
                     }),
@@ -191,14 +195,14 @@ impl CmWindow {
     fn perm_grid(&self, it: &Item, t: Theme, cx: &mut Context<Self>) -> Div {
         type Get = fn(&mut Permissions) -> &mut bool;
         let rows: [(&str, &str, Get); 8] = [
-            ("keyboard", "Keyboard & mouse", |p| &mut p.input),
-            ("clipboard", "Clipboard", |p| &mut p.clipboard),
-            ("volume-2", "Sound", |p| &mut p.audio),
-            ("folder", "File transfer", |p| &mut p.file_transfer),
-            ("cable", "TCP tunnel", |p| &mut p.tunnel),
-            ("record", "Recording", |p| &mut p.recording),
-            ("eye-off", "Privacy mode", |p| &mut p.privacy),
-            ("power", "Remote restart", |p| &mut p.actions),
+            ("keyboard", n_("Keyboard & mouse"), |p| &mut p.input),
+            ("clipboard", n_("Clipboard"), |p| &mut p.clipboard),
+            ("volume-2", n_("Sound"), |p| &mut p.audio),
+            ("folder", n_("File transfer"), |p| &mut p.file_transfer),
+            ("cable", n_("TCP tunnel"), |p| &mut p.tunnel),
+            ("record", n_("Recording"), |p| &mut p.recording),
+            ("eye-off", n_("Privacy mode"), |p| &mut p.privacy),
+            ("power", n_("Remote restart"), |p| &mut p.actions),
         ];
         let mut tiles = Vec::new();
         for (i, (ic, label, get)) in rows.into_iter().enumerate() {
@@ -235,7 +239,7 @@ impl CmWindow {
                             .whitespace_nowrap()
                             .text_size(px(font::LABEL_MEDIUM))
                             .text_color(c(if on { t.on_tonal } else { t.muted }))
-                            .child(label),
+                            .child(tr(label)),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let mut p = cur;
@@ -261,7 +265,7 @@ impl CmWindow {
     fn chat_view(&self, it: &Item, t: Theme) -> Div {
         let mut log = div().id("cm-chat").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2().p_3();
         if it.chat.is_empty() {
-            log = log.child(div().text_size(px(12.)).text_color(c(t.hint)).child("Messages from the other side show here."));
+            log = log.child(div().text_size(px(12.)).text_color(c(t.hint)).child(tr("Messages from the other side show here.")));
         }
         for l in &it.chat {
             log = log.child(
@@ -308,7 +312,7 @@ impl Render for CmWindow {
         }
         let root = div().size_full().flex().flex_col().bg(c(t.bg)).text_color(c(t.text)).text_size(px(14.));
         let Some(it) = items.iter().find(|i| Some(&i.session) == self.selected.as_ref()) else {
-            return root.child(div().m_auto().text_color(c(t.hint)).child("No one is connected."));
+            return root.child(div().m_auto().text_color(c(t.hint)).child(tr("No one is connected.")));
         };
 
         // Tabs, when more than one person.
@@ -356,19 +360,19 @@ impl Render for CmWindow {
                     .px_4()
                     .text_size(px(13.))
                     .text_color(c(t.muted))
-                    .child("Only accept if you know who this is. They will see your screen."),
+                    .child(tr("Only accept if you know who this is. They will see your screen.")),
             );
             let (s1, s2) = (session.clone(), session.clone());
             actions = div()
                 .flex()
                 .gap_2()
-                .child(div().flex_1().child(button(t, "cm-accept", "Accept", Btn::Primary).w_full().on_click(cx.listener(
+                .child(div().flex_1().child(button(t, "cm-accept", tr("Accept"), Btn::Primary).w_full().on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         this.core.answer(&s1, true);
                         cx.notify();
                     },
                 ))))
-                .child(div().flex_1().child(button(t, "cm-dismiss", "Dismiss", Btn::Danger).w_full().on_click(cx.listener(
+                .child(div().flex_1().child(button(t, "cm-dismiss", tr("Dismiss"), Btn::Danger).w_full().on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         this.core.answer(&s2, false);
                         cx.notify();
@@ -376,7 +380,7 @@ impl Render for CmWindow {
                 ))));
         } else {
             body = body
-                .child(div().px_4().pb_2().text_size(px(12.)).text_color(c(t.muted)).child("Permissions"))
+                .child(div().px_4().pb_2().text_size(px(12.)).text_color(c(t.muted)).child(tr("Permissions")))
                 .child(self.perm_grid(it, t, cx));
             if it.allowed.chat() {
                 body = body.child(self.chat_view(it, t));
@@ -396,14 +400,14 @@ impl Render for CmWindow {
                     .items_center()
                     .gap_2()
                     .child(icon("phone", 18., t.accent))
-                    .child(div().flex_1().min_w(px(120.)).text_size(px(13.)).child(if ringing { "Wants a voice call" } else { "Voice call" }));
+                    .child(div().flex_1().min_w(px(120.)).text_size(px(13.)).child(if ringing { tr("Wants a voice call") } else { tr("Voice call") }));
                 if ringing {
-                    row = row.child(button(t, "cm-call-answer", "Answer", Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    row = row.child(button(t, "cm-call-answer", tr("Answer"), Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.core.incoming_call(&s1, true);
                         cx.notify();
                     })));
                 }
-                row = row.child(button(t, "cm-call-end", if ringing { "Decline" } else { "Hang up" }, Btn::Danger).on_click(cx.listener(
+                row = row.child(button(t, "cm-call-end", if ringing { tr("Decline") } else { tr("Hang up") }, Btn::Danger).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         this.core.incoming_call(&s2, false);
                         cx.notify();
@@ -412,7 +416,7 @@ impl Render for CmWindow {
                 body = body.child(row);
             }
             actions = div().flex().child(div().flex_1().child(
-                button(t, "cm-disconnect", "Disconnect", Btn::Danger).w_full().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                button(t, "cm-disconnect", tr("Disconnect"), Btn::Danger).w_full().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let st = this.core.state.lock().unwrap();
                     if let Some(i) = st.incoming.iter().find(|i| i.session == session) {
                         i.disconnect();
@@ -426,7 +430,7 @@ impl Render for CmWindow {
             .child(body)
             .child(div().p_3().child(actions))
             .child(div().h(px(18.)).px_3().flex().items_center().gap_1().child(icon("shield-check", 11., t.hint)).child(
-                div().text_size(px(10.)).text_color(c(t.hint)).child("End-to-end encrypted"),
+                div().text_size(px(10.)).text_color(c(t.hint)).child(tr("End-to-end encrypted")),
             ))
     }
 }

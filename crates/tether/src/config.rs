@@ -55,6 +55,12 @@ pub struct Config {
     /// Image quality new sessions start with.
     #[serde(default)]
     pub quality: Quality,
+    /// How the other computer sends its screen to this one.
+    #[serde(default)]
+    pub codec: CodecPref,
+    /// The session toolbar hides itself when the mouse leaves it.
+    #[serde(default)]
+    pub toolbar_unpinned: bool,
     /// Let computers on the local network connect by IP address, without the server.
     #[serde(default)]
     pub direct_access: bool,
@@ -69,9 +75,16 @@ pub struct Config {
     /// Open each remote session in a window of its own instead of a tab.
     #[serde(default)]
     pub new_window: bool,
+    /// Open each of the other computer's displays in a window of its own
+    /// (RustDesk's "Show displays as individual windows").
+    #[serde(default)]
+    pub displays_in_windows: bool,
     /// Answer "who's there?" from other tether apps on the local network.
     #[serde(default = "yes")]
     pub lan_discovery: bool,
+    /// Try a direct path through the routers (hole punching) before the relay.
+    #[serde(default = "yes")]
+    pub punch: bool,
     /// Device-login token for an account on the server (`tether login`).
     #[serde(default)]
     pub account_token: Option<String>,
@@ -90,6 +103,14 @@ pub struct Config {
     /// already copied into (once per account).
     #[serde(default)]
     pub book_merged: Vec<String>,
+    /// The app's language (RustDesk's "Language"), as a code such as `de`
+    /// or `zh-CN`; empty follows the system.
+    #[serde(default)]
+    pub language: String,
+    /// The desktop portal's permission to share this screen again without
+    /// asking (Wayland), when the portal gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wayland_token: Option<String>,
 }
 
 fn default_direct_port() -> u16 {
@@ -113,7 +134,7 @@ pub enum Quality {
 impl Quality {
     pub const ALL: [Quality; 3] = [Quality::Best, Quality::Balanced, Quality::Fast];
     /// JPEG quality and frames per second.
-    pub fn preset(self) -> (u8, u8) {
+    pub fn preset(self) -> (u8, u16) {
         match self {
             Quality::Fast => (35, 20),
             Quality::Balanced => (70, 30),
@@ -125,6 +146,34 @@ impl Quality {
             Quality::Best => "Good image quality",
             Quality::Balanced => "Balanced",
             Quality::Fast => "Optimize reaction time",
+        }
+    }
+}
+
+/// RustDesk's "Codec" choice: Auto picks H.264 (tether has no VP8, VP9 or
+/// AV1 yet); JPEG tiles is what the web client and older apps use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodecPref {
+    #[default]
+    Auto,
+    H264,
+    Jpeg,
+}
+
+impl CodecPref {
+    pub const ALL: [CodecPref; 3] = [CodecPref::Auto, CodecPref::H264, CodecPref::Jpeg];
+    pub fn label(self) -> &'static str {
+        match self {
+            CodecPref::Auto => "Auto",
+            CodecPref::H264 => "H.264",
+            CodecPref::Jpeg => "JPEG tiles",
+        }
+    }
+    pub fn codec(self) -> tether_proto::msg::VideoCodec {
+        match self {
+            CodecPref::Auto | CodecPref::H264 => tether_proto::msg::VideoCodec::H264,
+            CodecPref::Jpeg => tether_proto::msg::VideoCodec::Jpeg,
         }
     }
 }
@@ -179,6 +228,31 @@ pub enum ViewStyle {
     /// Fit the window, growing small screens too.
     #[default]
     Stretch,
+    /// A size picked by percent (`ViewOpts::scale`); the view follows the mouse.
+    Custom,
+}
+
+/// How a remote screen larger than the window is moved around.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollStyle {
+    /// The view follows the mouse.
+    #[default]
+    Auto,
+    /// Scroll bars move the view.
+    Bars,
+}
+
+/// How keys pressed here reach the other computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyboardMode {
+    /// Each key is pressed and released over there as here, with its
+    /// modifiers (for shortcuts and games).
+    Map,
+    /// What is typed here is typed over there, as characters.
+    #[default]
+    Translate,
 }
 
 /// Display and input options of a session, remembered per computer.
@@ -201,6 +275,29 @@ pub struct ViewOpts {
     pub no_clipboard: bool,
     #[serde(default)]
     pub lock_after: bool,
+    /// Custom scale in percent (10 to 1000; 0 means 100).
+    #[serde(default)]
+    pub scale: u16,
+    #[serde(default)]
+    pub scroll: ScrollStyle,
+    /// Move the view, and switch displays, with the other computer's pointer.
+    #[serde(default)]
+    pub follow_cursor: bool,
+    /// Switch to the display the window in front is on.
+    #[serde(default)]
+    pub follow_window: bool,
+    /// Draw the other computer's pointer at the view's scale.
+    #[serde(default)]
+    pub zoom_cursor: bool,
+    #[serde(default)]
+    pub keyboard: KeyboardMode,
+}
+
+impl ViewOpts {
+    /// Custom scale as a factor (1.0 is 100%).
+    pub fn scale_factor(&self) -> f32 {
+        if self.scale == 0 { 1.0 } else { self.scale.clamp(10, 1000) as f32 / 100.0 }
+    }
 }
 
 /// How an incoming session is let in.
@@ -348,6 +445,8 @@ impl Config {
                 book: Vec::new(),
                 tags: Vec::new(),
                 quality: Quality::default(),
+                codec: CodecPref::default(),
+                toolbar_unpinned: false,
                 last_id: None,
                 provision: ProvisionConfig::default(),
                 provision_key: None,
@@ -357,12 +456,16 @@ impl Config {
                 ip_whitelist: Vec::new(),
                 ask_for_note: false,
                 new_window: false,
+                displays_in_windows: false,
                 lan_discovery: true,
+                punch: true,
                 account_token: None,
                 account: None,
                 managed: Strategy::default(),
                 permanent_managed: false,
                 book_merged: Vec::new(),
+                language: String::new(),
+                wayland_token: None,
             },
         };
         if let Err(e) = apply_provision(&mut cfg, prov) {
@@ -544,6 +647,12 @@ impl Config {
     }
 
     /// The LAN listener is on.
+    /// Hole punching, unless turned off here or by the admin's strategy
+    /// (relay only).
+    pub fn punch_on(&self) -> bool {
+        self.punch && self.managed.allow_direct != Some(false)
+    }
+
     pub fn direct_on(&self) -> bool {
         self.incoming_allowed() && self.direct_access && self.managed.allow_direct != Some(false)
     }
@@ -575,9 +684,10 @@ impl Config {
         self.managed.otp_length.map(usize::from).unwrap_or(6)
     }
 
-    /// Highest image quality and frame rate a session may ask for.
-    pub fn quality_cap(&self) -> (u8, u8) {
-        (self.managed.max_quality.unwrap_or(100), self.managed.max_fps.unwrap_or(60))
+    /// Highest image quality and frame rate a session may ask for. A
+    /// strategy's max_fps replaces the default ceiling, higher or lower.
+    pub fn quality_cap(&self) -> (u8, u16) {
+        (self.managed.max_quality.unwrap_or(100), self.managed.max_fps.unwrap_or(DEFAULT_MAX_FPS))
     }
 
     // --- the address book as a `Book` ----------------------------------------------
@@ -780,3 +890,6 @@ mod provision_tests {
         assert!(!f.locked() && f.provision_key.is_none());
     }
 }
+
+/// The frame rate a session may ask for when no strategy sets one.
+pub const DEFAULT_MAX_FPS: u16 = 240;

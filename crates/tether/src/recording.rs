@@ -55,7 +55,7 @@ pub fn dir() -> PathBuf {
 }
 
 /// 2026-12-17 17-05-03 (UTC), for file names.
-fn stamp(unix: u64) -> String {
+pub fn stamp(unix: u64) -> String {
     let days = (unix / 86_400) as i64;
     let secs = unix % 86_400;
     // Howard Hinnant's civil-from-days.
@@ -71,11 +71,11 @@ fn stamp(unix: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}-{:02}-{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
-fn now_unix() -> u64 {
+pub fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn safe_name(s: &str) -> String {
+pub fn safe_name(s: &str) -> String {
     s.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).take(40).collect()
 }
 

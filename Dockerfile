@@ -25,6 +25,6 @@ COPY --from=web /web /usr/share/tether/web
 USER tether
 ENV TETHER_DATA=/data TETHER_BIND=0.0.0.0:21800
 VOLUME /data
-EXPOSE 21800
+EXPOSE 21800 21800/udp
 HEALTHCHECK --interval=30s --timeout=3s CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/21800"]
 ENTRYPOINT ["/usr/local/bin/tetherd"]

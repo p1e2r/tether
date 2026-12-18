@@ -210,7 +210,8 @@ impl Render for TextField {
                 .when(!focused, |d| d.border_1().border_color(c(t.hint)).hover(move |s| s.border_color(c(t.text))))
         };
         base.when(empty && focused, |d| d.child(caret()))
-            .when(empty, |d| d.child(div().text_color(c(t.muted)).child(self.placeholder.clone())))
+            // The placeholder is English (marked with `n_`), translated as drawn.
+            .when(empty, |d| d.child(div().text_color(c(t.muted)).child(crate::i18n::tr(&self.placeholder).to_string())))
             .when(!empty, |d| d.child(div().text_color(c(t.text)).when(self.all && focused, |d| d.bg(ca(t.accent, 0x40))).child(shown)))
             .when(!empty && focused, |d| d.child(caret()))
     }
@@ -324,8 +325,10 @@ pub trait HasMenu: Sized + 'static {
 
 /// Draws the open menu (if any) over the whole window: a Material menu
 /// (surface container, extra-small corners, level 2 elevation).
-pub fn menu_layer<V: HasMenu + Render>(view: &mut V, cx: &mut Context<V>) -> Option<AnyElement> {
+/// A menu taller than the window scrolls.
+pub fn menu_layer<V: HasMenu + Render>(view: &mut V, window: &Window, cx: &mut Context<V>) -> Option<AnyElement> {
     let t = theme(cx);
+    let room = window.viewport_size().height - px(16.);
     let menu = view.menu_slot().as_ref()?;
     let any_check = menu.items.iter().any(|i| i.checked.is_some());
     let mut list = div()
@@ -333,6 +336,8 @@ pub fn menu_layer<V: HasMenu + Render>(view: &mut V, cx: &mut Context<V>) -> Opt
         .occlude()
         .min_w(px(180.))
         .max_w(px(400.))
+        .max_h(room)
+        .overflow_y_scroll()
         .py(px(8.))
         .rounded(px(shape::XS))
         .bg(c(t.pane))
@@ -341,13 +346,14 @@ pub fn menu_layer<V: HasMenu + Render>(view: &mut V, cx: &mut Context<V>) -> Opt
         .flex_col();
     for (n, item) in menu.items.iter().enumerate() {
         if item.divider {
-            list = list.child(div().my(px(8.)).h(px(1.)).bg(c(t.border)));
+            list = list.child(div().flex_none().my(px(8.)).h(px(1.)).bg(c(t.border)));
         }
         let on = item.on.clone();
         let color = if item.danger { t.err } else { t.text };
         list = list.child(
             div()
                 .id(("menu-item", n))
+                .flex_none()
                 .h(px(40.))
                 .px(px(12.))
                 .flex()

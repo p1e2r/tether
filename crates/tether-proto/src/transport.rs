@@ -21,9 +21,7 @@ pub async fn ws_connect(url: &str) -> Result<(FrameSink, FrameStream)> {
         .context("websocket connect timed out")?
         .with_context(|| format!("websocket connect to {url}"))?;
     let (sink, stream) = ws.split();
-    let sink = sink
-        .sink_map_err(anyhow::Error::from)
-        .with(|b: Vec<u8>| async move { Ok::<_, anyhow::Error>(WsMsg::Binary(b.into())) });
+    let sink = AnyErr(sink).with(|b: Vec<u8>| async move { Ok::<_, anyhow::Error>(WsMsg::Binary(b.into())) });
     let stream = stream.filter_map(|m| async move {
         match m {
             Ok(WsMsg::Binary(b)) => Some(Ok(b.to_vec())),
@@ -38,13 +36,41 @@ pub async fn ws_connect(url: &str) -> Result<(FrameSink, FrameStream)> {
 /// Length-delimited frames over a raw TCP stream (direct connections).
 pub fn tcp_frames(tcp: TcpStream) -> (FrameSink, FrameStream) {
     let _ = tcp.set_nodelay(true);
+    io_frames(tcp)
+}
+
+/// Length-delimited frames over any byte stream (TCP, a QUIC stream).
+pub fn io_frames<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static>(io: T) -> (FrameSink, FrameStream) {
     let codec = LengthDelimitedCodec::builder().max_frame_length(1 << 20).new_codec();
-    let (sink, stream) = Framed::new(tcp, codec).split();
-    let sink = sink
-        .sink_map_err(anyhow::Error::from)
-        .with(|b: Vec<u8>| async move { Ok::<_, anyhow::Error>(bytes::Bytes::from(b)) });
+    let (sink, stream) = Framed::new(io, codec).split();
+    let sink = AnyErr(sink).with(|b: Vec<u8>| async move { Ok::<_, anyhow::Error>(bytes::Bytes::from(b)) });
     let stream = stream.map(|r| r.map(|b| b.to_vec()).map_err(anyhow::Error::from));
     (Box::pin(sink), Box::pin(stream))
+}
+
+/// Turns a sink's errors into `anyhow::Error`, every time. `sink_map_err`
+/// panics if the sink is used again after its first error, which happens
+/// when several senders share a session that just closed.
+struct AnyErr<S>(S);
+
+impl<S, I, E> Sink<I> for AnyErr<S>
+where
+    S: Sink<I, Error = E> + Unpin,
+    E: Into<anyhow::Error>,
+{
+    type Error = anyhow::Error;
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<()>> {
+        Pin::new(&mut self.0).poll_ready(cx).map_err(Into::into)
+    }
+    fn start_send(mut self: Pin<&mut Self>, item: I) -> Result<()> {
+        Pin::new(&mut self.0).start_send(item).map_err(Into::into)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx).map_err(Into::into)
+    }
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<()>> {
+        Pin::new(&mut self.0).poll_close(cx).map_err(Into::into)
+    }
 }
 
 /// Sending half of an encrypted session.

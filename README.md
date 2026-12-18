@@ -137,6 +137,15 @@ download have them, see [Web client](#web-client)). A relay node takes
 `TETHER_MODE=relay` (or the `relay` argument), `TETHER_SERVER` and
 `TETHER_RELAY_KEY`, see [Relay servers](#relay-servers).
 
+Direct connections: the server also answers on UDP port 21800 so two devices
+behind home routers can find a direct path to each other (NAT hole punching).
+When that works, the picture and input skip the relay; when it doesn't, the
+session goes through the relay as before. Publish `21800:21800/udp` (the
+compose file does). `TETHER_STUN_BIND` sets the UDP address (`off` turns it
+off), and `TETHER_STUN_ADDR` is the address handed to apps, either `:port`
+(same host as the server URL) or `host:port` when UDP reaches the server some
+other way, for example through a Cloudflare tunnel, which carries no UDP.
+
 ## Web console
 
 Open the server's address in a browser, for example `http://localhost:21800/`

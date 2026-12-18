@@ -20,15 +20,23 @@ uuid.workspace = true
 rand.workspace = true
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["x11", "wayland"] }
-futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await", "executor"] }
 xcap = "0.10"
+nokhwa = { version = "0.10", default-features = false, features = ["input-native", "decoding"] }
 enigo = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+sys-locale = "0.3"
 jpeg-encoder = "0.7"
+# H.264 for the screen, built from OpenH264's source (BSD-2-Clause).
+openh264 = "0.9"
 dirs = "6"
 whoami = "1"
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
 socket2 = "0.6"
+# Terminal sessions: a shell on a pseudo terminal (MIT), and the screen it
+# draws, parsed for the window (MIT).
+portable-pty = "0.9"
+vt100 = "0.16"
 if-addrs = "0.16.0"
 gpui-kit = "1.0.0"
 gpui-kit-material = "0.7"
@@ -36,10 +44,19 @@ rpassword = "7"
 cpal = "0.18"
 opus = "0.4"
 raw-window-handle = "0.6"
+# Hole punching: QUIC over the punched UDP path (the session inside is still Noise).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18", features = ["pulseaudio"] }
-x11rb = { version = "0.13", features = ["composite", "shape", "xfixes"] }
+x11rb = { version = "0.13", features = ["composite", "randr", "shape", "xfixes"] }
+# Wayland: the screen and the mouse and keyboard through the desktop portal,
+# the picture through PipeWire, and wlroots' own virtual input (all MIT).
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
+pipewire = "0.10"
+enigo = { version = "0.6", features = ["wayland"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"

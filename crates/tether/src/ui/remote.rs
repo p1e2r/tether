@@ -4,6 +4,7 @@
 
 use super::{
     files::FilesView,
+    terminal::TermView,
     tunnels::TunnelView,
     theme::{Theme, c, font, shape, theme},
     open_remote_window,
@@ -17,10 +18,11 @@ use gpui_kit_material::{
     tokens::elevation,
 };
 use crate::{
-    config::{Quality, ViewOpts, ViewStyle},
+    config::{CodecPref, KeyboardMode, Quality, ScrollStyle, ViewOpts, ViewStyle},
     controller::{self, Event},
     core::{ChatLine, CoreRef},
 };
+use crate::i18n::{n_, tr, trf};
 use futures::channel::mpsc;
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, Corners, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent, Modifiers,
@@ -38,6 +40,9 @@ use tether_proto::msg::{DisplayInfo, HostInfo, Key, MouseButton as RButton, Msg,
 
 /// How long to keep trying after the other computer restarts.
 const RESTART_WAIT: Duration = Duration::from_secs(600);
+
+/// A click handler for a dialog button.
+type Step = Box<dyn Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static>;
 
 pub struct NeedPassword {
     waiting: bool,
@@ -61,11 +66,18 @@ pub struct Session {
     image: Option<Arc<RenderImage>>,
     displays: Vec<DisplayInfo>,
     display: u8,
+    /// The display this window was opened for, when each display has a
+    /// window of its own.
+    want_display: Option<u8>,
+    /// Open the other displays in windows of their own once connected.
+    split_displays: bool,
+    /// Displays still to open in windows of their own.
+    spawn_displays: Vec<u8>,
     perms: Permissions,
     pub(super) info: Option<HostInfo>,
     key_changed: bool,
     quality: Quality,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     /// Where the screen was last drawn and its scale (window px per remote px).
     view: Rc<Cell<Option<(Bounds<Pixels>, f32)>>>,
     last_mouse: (i32, i32),
@@ -78,6 +90,8 @@ pub struct Session {
     chat_input: Entity<TextField>,
     pub(super) files: Option<FilesView>,
     pub(super) tunnel: Option<TunnelView>,
+    /// Terminal sessions: the shell's screen.
+    pub(super) term: Option<TermView>,
     /// This side records the session: the file and when it started.
     recording: Option<(std::path::PathBuf, Instant)>,
     /// The other computer records the session itself.
@@ -87,6 +101,17 @@ pub struct Session {
     privacy: bool,
     /// The restart question is showing.
     confirm_restart: bool,
+    /// The OS password dialog is showing: what is typed goes to the other
+    /// computer as keystrokes, then Enter.
+    os_password: bool,
+    /// Custom image quality and frames per second, when picked over the presets.
+    custom_quality: Option<(u8, u16)>,
+    /// The custom quality dialog is open with these values.
+    quality_dialog: Option<(u8, u16)>,
+    /// The codec picked for this session.
+    codec: CodecPref,
+    /// Sizes each display over there can switch to, and its size now.
+    resolutions: std::collections::HashMap<u8, ((u32, u32), Vec<(u32, u32)>)>,
     /// Restart was asked for at this time (the session ending soon after is expected).
     restart_asked: Option<Instant>,
     /// The other computer is restarting: reconnecting since then.
@@ -108,6 +133,16 @@ pub struct Session {
     cursor: Option<(i32, i32)>,
     /// Where the local mouse is over the screen (Original size follows it).
     pointer: Rc<Cell<Option<Point<Pixels>>>>,
+    /// With scroll bars: the part of a large screen shown, as fractions
+    /// across and down (0 is the left or top edge).
+    pan: Rc<Cell<(f32, f32)>>,
+    /// The area the screen is drawn in, as last painted.
+    area: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// A scroll bar is being dragged: down the screen (or across), where the
+    /// mouse went down and the fraction then.
+    bar_drag: Option<(bool, f32, f32)>,
+    /// The custom scale dialog is open with this percent.
+    scale_dialog: Option<u16>,
     /// Quality monitor: frames and bytes this second, and the last results.
     meter: (Instant, u32, usize),
     fps: u32,
@@ -140,8 +175,23 @@ impl Session {
     fn set_opts(&mut self, core: &CoreRef, f: impl FnOnce(&mut ViewOpts)) {
         f(&mut self.opts);
         self.handle.clipboard.store(!self.opts.no_clipboard, std::sync::atomic::Ordering::Relaxed);
+        self.send_follow();
         let (target, opts) = (self.target.clone(), self.opts);
         core.update_cfg(|c| c.peers.entry(target).or_default().view = opts);
+    }
+
+    /// Ask the other computer to say when its pointer or front window moves
+    /// to another display, as the options say.
+    fn send_follow(&self) {
+        if self.connected && self.kind == SessionKind::Control {
+            self.send(Msg::SetFollow { cursor: self.opts.follow_cursor, window: self.opts.follow_window });
+        }
+    }
+
+    /// The view is larger than the window can move around: original size or
+    /// a custom scale.
+    fn movable(&self) -> bool {
+        matches!(self.opts.style, ViewStyle::Original | ViewStyle::Custom)
     }
 
     /// Mouse and keyboard go to the other computer.
@@ -180,7 +230,22 @@ impl Session {
         match ev {
             Event::Status(s) => {
                 if self.restarting.is_none() {
-                    self.status = s
+                    // The controller's status lines are English; known ones are translated.
+                    self.status = tr(&s).to_string()
+                }
+            }
+            Event::Term(d) => {
+                if let Some(t) = self.term.as_mut() {
+                    t.feed(&d)
+                }
+            }
+            Event::TermExit { code, error } => {
+                if let Some(t) = self.term.as_mut() {
+                    t.ended = Some(match (error, code) {
+                        (Some(e), _) => trf("The terminal closed: {0}.", &[&e]),
+                        (None, Some(c)) => trf("The shell ended (exit code {0}).", &[&c]),
+                        (None, None) => tr("The shell ended.").into(),
+                    });
                 }
             }
             Event::NeedPassword { waiting, error } => self.need_pw = Some(NeedPassword { waiting, error }),
@@ -194,6 +259,17 @@ impl Session {
                 self.closed = None;
                 self.need_pw = None;
                 self.display = displays.iter().find(|d| d.primary).map(|d| d.index).unwrap_or(0);
+                if let Some(d) = self.want_display.filter(|d| displays.iter().any(|x| x.index == *d)) {
+                    if d != self.display {
+                        self.display = d;
+                        self.send(Msg::SelectDisplay(d));
+                    }
+                } else if self.want_display.is_none() && !back && matches!(self.kind, SessionKind::Control | SessionKind::View) && self.split_displays {
+                    // The first window keeps the main display; each other
+                    // display opens in a window of its own.
+                    let main = self.display;
+                    self.spawn_displays = displays.iter().map(|d| d.index).filter(|i| *i != main).collect();
+                }
                 self.displays = displays;
                 self.perms = perms;
                 self.info = info;
@@ -203,13 +279,16 @@ impl Session {
                     let (quality, fps) = self.quality.preset();
                     self.send(Msg::SetQuality { quality, fps });
                 }
+                if self.opts.follow_cursor || self.opts.follow_window {
+                    self.send_follow();
+                }
                 if let Some(f) = self.files.as_mut() {
                     f.sep = if self.info.as_ref().is_some_and(|i| i.os == "windows") { "\\" } else { "/" };
                     let req = f.req();
                     let _ = self.handle.to_host.send(Msg::Roots { req });
                 }
                 if back {
-                    return Some("The computer is back".into());
+                    return Some(tr("The computer is back").into());
                 }
             }
             Event::Frame { size, patches, bytes, .. } => {
@@ -248,6 +327,13 @@ impl Session {
                 self.dirty = true;
             }
             Event::Cursor { x, y } => self.cursor = Some((x, y)),
+            Event::FollowDisplay(d) => {
+                if d != self.display && self.displays.iter().any(|x| x.index == d) {
+                    self.display = d;
+                    self.cursor = None;
+                    self.send(Msg::SelectDisplay(d));
+                }
+            }
             Event::Delay(ms) => self.delay = Some(ms),
             Event::Clipboard(_) => {}
             Event::Fs(m) => {
@@ -291,7 +377,7 @@ impl Session {
                 } else {
                     self.recording = None;
                     if let Some(f) = file.filter(|f| f.exists()) {
-                        return Some(format!("Recording saved: {}", f.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+                        return Some(trf("Recording saved: {0}", &[&f.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()]));
                     }
                 }
             }
@@ -299,7 +385,7 @@ impl Session {
             Event::Sound { on, error } => {
                 self.sound = on;
                 if let Some(e) = error {
-                    return Some(format!("No sound: {e}"));
+                    return Some(trf("No sound: {0}", &[&e]));
                 }
             }
             Event::Voice { on, error } => {
@@ -310,16 +396,22 @@ impl Session {
                 }
                 return match (was, on) {
                     (CallUi::On, true) | (CallUi::None, false) => None,
-                    (_, true) => Some("Voice call started".into()),
-                    (_, false) => Some("Voice call ended".into()),
+                    (_, true) => Some(tr("Voice call started").into()),
+                    (_, false) => Some(tr("Voice call ended").into()),
                 };
+            }
+            Event::Resolutions { display, current, list } => {
+                if let Some(d) = self.displays.iter_mut().find(|d| d.index == display) {
+                    (d.width, d.height) = current;
+                }
+                self.resolutions.insert(display, (current, list));
             }
             Event::Privacy { on, error } => {
                 self.privacy = on;
                 if let Some(e) = error {
                     return Some(capitalize(&e));
                 }
-                return Some(if on { "Privacy mode on: the other screen is black" } else { "Privacy mode off" }.into());
+                return Some(if on { tr("Privacy mode on: the other screen is black") } else { tr("Privacy mode off") }.into());
             }
             Event::ActionDone { action, error } => match (action, error) {
                 (_, Some(e)) => {
@@ -333,9 +425,9 @@ impl Session {
                 }
                 (RemoteAction::Restart, None) => {
                     self.restart_asked = Some(Instant::now());
-                    return Some("The other computer is restarting".into());
+                    return Some(tr("The other computer is restarting").into());
                 }
-                (RemoteAction::LockScreen, None) => return Some("Locked the other computer".into()),
+                (RemoteAction::LockScreen, None) => return Some(tr("Locked the other computer").into()),
                 (RemoteAction::SwitchSides, _) => {}
                 _ => {}
             },
@@ -354,11 +446,11 @@ impl Session {
                 if let Some(since) = self.restarting {
                     if since.elapsed() < RESTART_WAIT {
                         self.retry_at = Some(Instant::now() + Duration::from_secs(if was { 15 } else { 5 }));
-                        self.status = "Waiting for the computer to come back…".into();
+                        self.status = tr("Waiting for the computer to come back…").into();
                         return None;
                     }
                     self.restarting = None;
-                    self.closed = Some("the computer didn't come back after restarting".into());
+                    self.closed = Some(tr("the computer didn't come back after restarting").into());
                     return None;
                 }
                 self.closed = Some(r);
@@ -385,6 +477,9 @@ impl Session {
     // --- input --------------------------------------------------------------
 
     fn mouse_move(&mut self, p: Point<Pixels>) {
+        if self.drag_bar(p) {
+            return;
+        }
         if let Some(r) = self.remote_pos(p) {
             if r != self.last_mouse {
                 self.last_mouse = r;
@@ -394,6 +489,9 @@ impl Session {
     }
 
     fn mouse_button(&mut self, p: Point<Pixels>, b: MouseButton, down: bool) {
+        if !down && self.bar_drag.take().is_some() {
+            return;
+        }
         let swap = self.opts.swap_buttons;
         let button = match b {
             MouseButton::Left if swap => RButton::Right,
@@ -425,6 +523,19 @@ impl Session {
         }
     }
 
+    /// Move a dragged scroll bar. Returns whether one is dragged.
+    fn drag_bar(&mut self, p: Point<Pixels>) -> bool {
+        let Some((down, start, frac)) = self.bar_drag else { return false };
+        let (Some(area), Some((draw, _))) = (self.area.get(), self.view.get()) else { return true };
+        let (len, room) = if down { (f32::from(draw.size.height), f32::from(area.size.height)) } else { (f32::from(draw.size.width), f32::from(area.size.width)) };
+        let (_, travel) = bar_thumb(room, len);
+        let at = f32::from(if down { p.y } else { p.x });
+        let f = if travel > 0.0 { (frac + (at - start) / travel).clamp(0.0, 1.0) } else { 0.0 };
+        let (x, y) = self.pan.get();
+        self.pan.set(if down { (x, f) } else { (f, y) });
+        true
+    }
+
     /// Local "command" key becomes Control when a Mac controls a PC.
     fn platform_key(&self) -> Key {
         let host_mac = self.info.as_ref().is_some_and(|i| i.os == "macos");
@@ -433,7 +544,10 @@ impl Session {
 
     fn sync_mods(&mut self, m: Modifiers) {
         let plat = self.platform_key();
-        let pairs = [(self.mods.control, m.control, Key::Control), (self.mods.alt, m.alt, Key::Alt), (self.mods.platform, m.platform, plat)];
+        let mut pairs = vec![(self.mods.control, m.control, Key::Control), (self.mods.alt, m.alt, Key::Alt), (self.mods.platform, m.platform, plat)];
+        if self.opts.keyboard == KeyboardMode::Map {
+            pairs.push((self.mods.shift, m.shift, Key::Shift));
+        }
         for (was, now, k) in pairs {
             if was != now {
                 self.send(Msg::Key { key: k, down: now });
@@ -446,6 +560,15 @@ impl Session {
         let k = &ev.keystroke;
         let m = k.modifiers;
         self.sync_mods(m);
+        if self.opts.keyboard == KeyboardMode::Map {
+            // Each key down and up over there as here; modifiers are already sent.
+            if let Some(key) = map_key(&k.key).or_else(|| char_key(&k.key)) {
+                if self.down.insert(k.key.clone()) || ev.is_held {
+                    self.send(Msg::Key { key, down: true });
+                }
+            }
+            return;
+        }
         let chord = m.control || m.platform || (m.alt && !MAC);
         if !chord {
             if let Some(t) = &k.key_char {
@@ -469,10 +592,19 @@ impl Session {
 
     fn key_up(&mut self, ev: &KeyUpEvent) {
         if self.down.remove(&ev.keystroke.key) {
-            if let Some(key) = map_key(&ev.keystroke.key) {
+            if let Some(key) = map_key(&ev.keystroke.key).or_else(|| char_key(&ev.keystroke.key)) {
                 self.send(Msg::Key { key, down: false });
             }
         }
+    }
+}
+
+/// A key that types one character, as itself (lower case).
+fn char_key(name: &str) -> Option<Key> {
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_control() => Some(Key::Char(c.to_lowercase().next().unwrap_or(c))),
+        _ => None,
     }
 }
 
@@ -521,6 +653,8 @@ pub struct RemoteWindow {
     active: usize,
     next_sid: u64,
     toolbar_open: bool,
+    /// The toolbar hides when the mouse goes down the screen.
+    toolbar_unpinned: bool,
     menu: Option<Menu<Self>>,
     toast: Option<(SharedString, Instant)>,
     /// "Keep this window on top" is on.
@@ -560,17 +694,25 @@ impl RemoteWindow {
             }
         })
         .detach();
-        RemoteWindow { core, files_mode, wake, tabs: vec![], active: 0, next_sid: 0, toolbar_open: true, menu: None, toast: None, on_top: false }
+        let toolbar_unpinned = core.cfg().toolbar_unpinned;
+        RemoteWindow { core, files_mode, wake, tabs: vec![], active: 0, next_sid: 0, toolbar_open: true, toolbar_unpinned, menu: None, toast: None, on_top: false }
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
         let mut notes = Vec::new();
+        let mut split = Vec::new();
         for t in &mut self.tabs {
             while let Ok(ev) = t.handle.events.try_recv() {
                 if let Some(n) = t.apply(ev) {
                     notes.push(n);
                 }
             }
+            for d in t.spawn_displays.drain(..) {
+                split.push((t.target.clone(), t.password.clone(), t.kind, d));
+            }
+        }
+        for (target, password, kind, d) in split {
+            super::open_display_window(cx, target, password, kind, d);
         }
         if let Some(n) = notes.pop() {
             self.toast(n, cx);
@@ -618,6 +760,32 @@ impl RemoteWindow {
         t.need_pw = None;
     }
 
+    /// Save what the other computer's screen shows now as a PNG in
+    /// Pictures/Tether, and say where.
+    fn screenshot(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get(idx) else { return };
+        let (w, h) = t.size;
+        if w == 0 || h == 0 || t.pixels.len() < w * h * 4 {
+            return;
+        }
+        // The buffer is BGRA (what GPUI draws); PNG wants RGBA.
+        let mut rgba = t.pixels[..w * h * 4].to_vec();
+        for p in rgba.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            p[3] = 255;
+        }
+        let dir = dirs::picture_dir().or_else(dirs::home_dir).unwrap_or_else(|| std::path::PathBuf::from(".")).join("Tether");
+        let name = format!("{} {}.png", crate::recording::stamp(crate::recording::now_unix()), crate::recording::safe_name(&t.target));
+        let path = dir.join(name);
+        let res = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| {
+            image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or_else(|| "bad size".to_string())?.save(&path).map_err(|e| e.to_string())
+        });
+        match res {
+            Ok(()) => self.toast(trf("Screenshot saved to {0}", &[&path.display()]), cx),
+            Err(e) => self.toast(trf("Couldn't save the screenshot: {0}", &[&e]), cx),
+        }
+    }
+
     fn toast(&mut self, s: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.toast = Some((s.into(), Instant::now()));
         cx.spawn(async move |this, cx| {
@@ -635,10 +803,16 @@ impl RemoteWindow {
 
     /// Start a session in a new tab (or in place of tab `at`).
     pub fn add(&mut self, target: String, password: String, kind: SessionKind, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_at(target, password, kind, None, window, cx)
+        self.add_at(target, password, kind, None, None, window, cx)
     }
 
-    fn add_at(&mut self, target: String, password: String, kind: SessionKind, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Start a session in a new tab that shows display `display`.
+    pub fn add_display(&mut self, target: String, password: String, kind: SessionKind, display: u8, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_at(target, password, kind, None, Some(display), window, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_at(&mut self, target: String, password: String, kind: SessionKind, at: Option<usize>, want_display: Option<u8>, window: &mut Window, cx: &mut Context<Self>) {
         let wake = Arc::new(Mutex::new(self.wake.clone()));
         let w = wake.clone();
         let handle = controller::start(self.core.clone(), target.clone(), password.clone(), kind, true, move || {
@@ -648,7 +822,7 @@ impl RemoteWindow {
         let sid = self.next_sid;
         let (chat_input, note_field, pw_field) = self.session_fields(sid, window, cx);
         let files = (kind == SessionKind::FileTransfer).then(|| {
-            let input = cx.new(|cx| TextField::new("Folder name", false, cx));
+            let input = cx.new(|cx| TextField::new(n_("Folder name"), false, cx));
             cx.subscribe_in(&input, window, move |this, field, _: &Submit, _, cx| {
                 let name = field.update(cx, |f, cx| f.take(cx));
                 if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
@@ -664,12 +838,13 @@ impl RemoteWindow {
             FilesView::new(None, input)
         });
         let tunnel = (kind == SessionKind::Tunnel).then(|| TunnelView::new(cx));
+        let term = (kind == SessionKind::Terminal).then(TermView::new);
         let s = Session {
             target,
             kind,
             password,
             handle,
-            status: "Connecting…".into(),
+            status: tr("Connecting…").into(),
             connected: false,
             closed: None,
             need_pw: None,
@@ -680,6 +855,9 @@ impl RemoteWindow {
             image: None,
             displays: vec![],
             display: 0,
+            want_display,
+            split_displays: self.core.cfg().displays_in_windows,
+            spawn_displays: Vec::new(),
             perms: Permissions::NONE,
             info: None,
             key_changed: false,
@@ -696,11 +874,17 @@ impl RemoteWindow {
             chat_input,
             files,
             tunnel,
+            term,
             recording: None,
             host_recording: false,
             sound: false,
             privacy: false,
             confirm_restart: false,
+            os_password: false,
+            custom_quality: None,
+            quality_dialog: None,
+            codec: self.core.cfg().codec,
+            resolutions: Default::default(),
             restart_asked: None,
             restarting: None,
             retry_at: None,
@@ -712,6 +896,10 @@ impl RemoteWindow {
             opts: Default::default(),
             cursor: None,
             pointer: Rc::new(Cell::new(None)),
+            pan: Rc::new(Cell::new((0.0, 0.0))),
+            area: Rc::new(Cell::new(None)),
+            bar_drag: None,
+            scale_dialog: None,
             meter: (Instant::now(), 0, 0),
             fps: 0,
             bytes_per_sec: 0,
@@ -741,7 +929,7 @@ impl RemoteWindow {
 
     /// A session's text fields, answering in this window.
     fn session_fields(&mut self, sid: u64, window: &mut Window, cx: &mut Context<Self>) -> (Entity<TextField>, Entity<TextField>, Entity<TextField>) {
-        let chat_input = cx.new(|cx| TextField::new("Type a message", false, cx));
+        let chat_input = cx.new(|cx| TextField::new(n_("Type a message"), false, cx));
         cx.subscribe_in(&chat_input, window, move |this, field, _: &Submit, _, cx| {
             let text = field.update(cx, |f, cx| f.take(cx)).trim().to_string();
             if text.is_empty() {
@@ -754,9 +942,9 @@ impl RemoteWindow {
             }
         })
         .detach();
-        let note_field = cx.new(|cx| TextField::new("What was done in this session", false, cx));
+        let note_field = cx.new(|cx| TextField::new(n_("What was done in this session"), false, cx));
         cx.subscribe_in(&note_field, window, move |this, _, _: &Submit, window, cx| this.save_note(sid, true, window, cx)).detach();
-        let pw_field = cx.new(|cx| TextField::new("Password", true, cx));
+        let pw_field = cx.new(|cx| TextField::new(n_("Password"), true, cx));
         cx.subscribe_in(&pw_field, window, move |this, _, _: &Submit, _, cx| this.submit_password(sid, cx)).detach();
         (chat_input, note_field, pw_field)
     }
@@ -795,7 +983,7 @@ impl RemoteWindow {
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
-        open_remote_window(cx, self.core.clone(), self.files_mode, "Remote Desktop", move |v, window, cx| v.adopt(s, window, cx)).detach();
+        open_remote_window(cx, self.core.clone(), self.files_mode, n_("Remote Desktop"), move |v, window, cx| v.adopt(s, window, cx)).detach();
         cx.notify();
     }
 
@@ -818,7 +1006,7 @@ impl RemoteWindow {
         } else {
             window.focus(&self.tabs[i].focus, cx);
             if saved {
-                self.toast("Note saved", cx);
+                self.toast(tr("Note saved"), cx);
             }
             cx.notify();
         }
@@ -827,6 +1015,17 @@ impl RemoteWindow {
     fn submit_password(&mut self, sid: u64, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.iter_mut().find(|t| t.sid == sid) else { return };
         let pw = t.pw_field.update(cx, |f, cx| f.take(cx));
+        if t.os_password {
+            // Type the other computer's own sign-in password, then Enter.
+            t.os_password = false;
+            if !pw.is_empty() && t.connected {
+                t.send(Msg::Text(pw));
+                t.send(Msg::Key { key: Key::Enter, down: true });
+                t.send(Msg::Key { key: Key::Enter, down: false });
+            }
+            cx.notify();
+            return;
+        }
         if pw.is_empty() {
             return;
         }
@@ -839,7 +1038,7 @@ impl RemoteWindow {
         if !t.need_pw.as_ref().is_some_and(|n| n.waiting) {
             t.need_pw = None;
         }
-        t.status = "Logging in…".into();
+        t.status = tr("Logging in…").into();
         cx.notify();
     }
 
@@ -877,7 +1076,7 @@ impl RemoteWindow {
         t.send(Msg::SwitchSides(token.clone()));
         t.switching = Some((token, Instant::now()));
         let sid = t.sid;
-        self.toast("Waiting for the other computer to connect back…", cx);
+        self.toast(tr("Waiting for the other computer to connect back…"), cx);
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
@@ -888,7 +1087,7 @@ impl RemoteWindow {
                     if at.elapsed() >= Duration::from_secs(crate::core::SWITCH_SECONDS) {
                         this.core.state.lock().unwrap().switch_tokens.retain(|t| t.token != token);
                         this.tabs[i].switching = None;
-                        this.toast("The other computer didn't connect back", cx);
+                        this.toast(tr("The other computer didn't connect back"), cx);
                         return true;
                     }
                     if waiting {
@@ -915,8 +1114,10 @@ impl RemoteWindow {
             cx.drop_image(img, Some(window));
         }
         let (target, password, kind) = (old.target.clone(), old.password.clone(), old.kind);
+        // Come back on the same display, and don't open the others again.
+        let display = old.connected.then_some(old.display).or(old.want_display);
         drop(old);
-        self.add_at(target, password, kind, Some(i), window, cx);
+        self.add_at(target, password, kind, Some(i), display, window, cx);
     }
 
     // --- views --------------------------------------------------------------
@@ -928,6 +1129,8 @@ impl RemoteWindow {
             let ic = match s.kind {
                 SessionKind::FileTransfer => "folder",
                 SessionKind::Tunnel => "cable",
+                SessionKind::Terminal => "terminal",
+                SessionKind::Camera => "videocam",
                 _ => "monitor",
             };
             let dot = if s.connected { t.ok } else if s.closed.is_some() { t.err } else { t.warn };
@@ -1020,7 +1223,7 @@ impl RemoteWindow {
                     .iter()
                     .map(|d| {
                         let n = d.index;
-                        MenuItem::new(format!("Display {}  ({}×{})", n + 1, d.width, d.height), move |this: &mut Self, _, _| {
+                        MenuItem::new(trf("Display {0}  ({1}×{2})", &[&(n + 1), &d.width, &d.height]), move |this: &mut Self, _, _| {
                             if let Some(t) = this.tabs.get_mut(idx) {
                                 t.display = n;
                                 t.send(Msg::SelectDisplay(n));
@@ -1028,21 +1231,44 @@ impl RemoteWindow {
                         })
                         .checked(cur == n)
                     })
-                    .collect();
+                    .collect::<Vec<_>>();
+                let mut items = items;
+                // Resolution of the display shown, as RustDesk's display menu.
+                if let Some((now, list)) = s.resolutions.get(&cur).filter(|_| s.perms.input && !s.opts.view_only) {
+                    let now = *now;
+                    let mut list = list.clone();
+                    if list.len() > 12 {
+                        // Many modes: keep the ones shaped like the screen now.
+                        let ratio = now.0 as f32 / now.1.max(1) as f32;
+                        list.retain(|&(w, h)| (w, h) == now || ((w as f32 / h.max(1) as f32) - ratio).abs() < 0.02);
+                        list.truncate(12);
+                    }
+                    for (n, (w, h)) in list.into_iter().enumerate() {
+                        let item = MenuItem::new(trf("Resolution {0}×{1}", &[&w, &h]), move |this: &mut Self, _, _| {
+                            if let Some(t) = this.tabs.get(idx) {
+                                t.send(Msg::SetResolution { display: cur, width: w, height: h });
+                            }
+                        })
+                        .checked((w, h) == now);
+                        items.push(if n == 0 { item.divider() } else { item });
+                    }
+                }
                 this.menu = Some(Menu { at: ev.position(), items });
                 cx.notify();
             })),
             display_no,
         ));
         // Display settings.
-        bar = bar.child(Self::tool("tb-quality", "tv-minimal", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        bar = bar.child(Self::tool("tb-quality", "tv-minimal", false).on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            let window_full = window.is_fullscreen();
             let Some(s) = this.tabs.get(idx) else { return };
             let cur = s.quality;
             let opts = s.opts;
+            let (custom, codec) = (s.custom_quality, s.codec);
             let mut items: Vec<MenuItem<Self>> = [
-                (ViewStyle::Original, "Original size"),
-                (ViewStyle::Shrink, "Shrink to fit"),
-                (ViewStyle::Stretch, "Stretch to fit"),
+                (ViewStyle::Original, tr("Original size")),
+                (ViewStyle::Shrink, tr("Shrink to fit")),
+                (ViewStyle::Stretch, tr("Stretch to fit")),
             ]
             .into_iter()
             .map(|(v, label)| {
@@ -1055,16 +1281,57 @@ impl RemoteWindow {
                 .checked(opts.style == v)
             })
             .collect();
+            items.push(
+                MenuItem::new(trf("Scale {0}%…", &[&(opts.scale_factor() * 100.).round()]), move |this: &mut Self, _, _| {
+                    if let Some(t) = this.tabs.get_mut(idx) {
+                        t.scale_dialog = Some((t.opts.scale_factor() * 100.).round() as u16);
+                    }
+                })
+                .checked(opts.style == ViewStyle::Custom),
+            );
+            if matches!(opts.style, ViewStyle::Original | ViewStyle::Custom) {
+                for (n, (v, label)) in [(ScrollStyle::Auto, tr("Scroll with the mouse")), (ScrollStyle::Bars, tr("Scroll bars"))].into_iter().enumerate() {
+                    let item = MenuItem::new(label, move |this: &mut Self, _, _| {
+                        let core = this.core.clone();
+                        if let Some(t) = this.tabs.get_mut(idx) {
+                            t.set_opts(&core, |o| o.scroll = v);
+                        }
+                    })
+                    .checked(opts.scroll == v);
+                    items.push(if n == 0 { item.divider() } else { item });
+                }
+            }
             for (n, q) in Quality::ALL.into_iter().enumerate() {
-                let item = MenuItem::new(q.label(), move |this: &mut Self, _, _| {
+                let item = MenuItem::new(tr(q.label()), move |this: &mut Self, _, _| {
                     if let Some(t) = this.tabs.get_mut(idx) {
                         t.quality = q;
+                        t.custom_quality = None;
                         let (quality, fps) = q.preset();
                         t.send(Msg::SetQuality { quality, fps });
                     }
                 })
-                .checked(cur == q);
+                .checked(cur == q && custom.is_none());
                 items.push(if n == 0 { item.divider() } else { item });
+            }
+            items.push(
+                MenuItem::new(tr("Custom…"), move |this: &mut Self, _, _| {
+                    if let Some(t) = this.tabs.get_mut(idx) {
+                        t.quality_dialog = Some(t.custom_quality.unwrap_or_else(|| t.quality.preset()));
+                    }
+                })
+                .checked(custom.is_some()),
+            );
+            if s.kind == SessionKind::Control {
+                for (n, c) in CodecPref::ALL.into_iter().enumerate() {
+                    let item = MenuItem::new(trf("Codec: {0}", &[&tr(c.label())]), move |this: &mut Self, _, _| {
+                        if let Some(t) = this.tabs.get_mut(idx) {
+                            t.codec = c;
+                            t.send(Msg::SetCodec(c.codec()));
+                        }
+                    })
+                    .checked(codec == c);
+                    items.push(if n == 0 { item.divider() } else { item });
+                }
             }
             let toggle = |label: &'static str, on: bool, f: fn(&mut ViewOpts)| {
                 MenuItem::new(label, move |this: &mut Self, _, _| {
@@ -1075,10 +1342,19 @@ impl RemoteWindow {
                 })
                 .checked(on)
             };
-            items.push(toggle("Show remote cursor", opts.show_remote_cursor, |o| o.show_remote_cursor ^= true).divider());
-            items.push(toggle("Show quality monitor", opts.quality_monitor, |o| o.quality_monitor ^= true));
+            items.push(toggle(tr("Show remote cursor"), opts.show_remote_cursor, |o| o.show_remote_cursor ^= true).divider());
+            if opts.show_remote_cursor {
+                items.push(toggle(tr("Zoom cursor"), opts.zoom_cursor, |o| o.zoom_cursor ^= true));
+            }
+            if s.kind == SessionKind::Control {
+                items.push(toggle(tr("Follow remote cursor"), opts.follow_cursor, |o| o.follow_cursor ^= true));
+                if s.displays.len() > 1 {
+                    items.push(toggle(tr("Follow remote window focus"), opts.follow_window, |o| o.follow_window ^= true));
+                }
+            }
+            items.push(toggle(tr("Show quality monitor"), opts.quality_monitor, |o| o.quality_monitor ^= true));
             items.push(
-                MenuItem::new("Refresh", move |this: &mut Self, _, _| {
+                MenuItem::new(tr("Refresh"), move |this: &mut Self, _, _| {
                     if let Some(t) = this.tabs.get(idx) {
                         t.send(Msg::Refresh);
                     }
@@ -1086,18 +1362,19 @@ impl RemoteWindow {
                 .divider(),
             );
             items.push(
-                MenuItem::new("Keep this window on top", move |this: &mut Self, window, cx| {
+                MenuItem::new(tr("Keep this window on top"), move |this: &mut Self, window, cx| {
                     let on = !this.on_top;
                     match super::ontop::set(window, on) {
                         Ok(()) => this.on_top = on,
-                        Err(e) => this.toast(format!("Can't keep the window on top: {e}"), cx),
+                        Err(e) => this.toast(trf("Can't keep the window on top: {0}", &[&e]), cx),
                     }
                 })
                 .checked(this.on_top)
                 .divider(),
             );
+            items.push(MenuItem::new(tr("Full screen"), move |_: &mut Self, window, _| window.toggle_fullscreen()).checked(window_full));
             if this.tabs.len() > 1 {
-                items.push(MenuItem::new("Move to a new window", move |this: &mut Self, window, cx| this.move_to_window(idx, window, cx)));
+                items.push(MenuItem::new(tr("Move to a new window"), move |this: &mut Self, window, cx| this.move_to_window(idx, window, cx)));
             }
             this.menu = Some(Menu { at: ev.position(), items });
             cx.notify();
@@ -1118,13 +1395,24 @@ impl RemoteWindow {
                 };
                 let mut items = Vec::new();
                 if perms.input {
-                    items.push(toggle("View only", opts.view_only, |o| o.view_only ^= true));
-                    items.push(toggle("Swap left and right mouse buttons", opts.swap_buttons, |o| o.swap_buttons ^= true));
-                    items.push(toggle("Reverse mouse wheel", opts.reverse_wheel, |o| o.reverse_wheel ^= true));
-                    items.push(toggle("Lock the computer when the session ends", opts.lock_after, |o| o.lock_after ^= true));
+                    for (v, label) in [(KeyboardMode::Map, tr("Map mode")), (KeyboardMode::Translate, tr("Translate mode"))] {
+                        items.push(
+                            MenuItem::new(label, move |this: &mut Self, _, _| {
+                                let core = this.core.clone();
+                                if let Some(t) = this.tabs.get_mut(idx) {
+                                    t.set_opts(&core, |o| o.keyboard = v);
+                                }
+                            })
+                            .checked(opts.keyboard == v),
+                        );
+                    }
+                    items.push(toggle(tr("View only"), opts.view_only, |o| o.view_only ^= true).divider());
+                    items.push(toggle(tr("Swap left and right mouse buttons"), opts.swap_buttons, |o| o.swap_buttons ^= true));
+                    items.push(toggle(tr("Reverse mouse wheel"), opts.reverse_wheel, |o| o.reverse_wheel ^= true));
+                    items.push(toggle(tr("Lock the computer when the session ends"), opts.lock_after, |o| o.lock_after ^= true));
                 }
                 if perms.clipboard {
-                    items.push(toggle("Turn off clipboard sharing", opts.no_clipboard, |o| o.no_clipboard ^= true));
+                    items.push(toggle(tr("Turn off clipboard sharing"), opts.no_clipboard, |o| o.no_clipboard ^= true));
                 }
                 this.menu = Some(Menu { at: ev.position(), items });
                 cx.notify();
@@ -1180,9 +1468,10 @@ impl RemoteWindow {
                 cx.notify();
             })));
         }
-        // Ctrl+Alt+Del, lock, log out, restart.
-        if s.kind == SessionKind::Control && (s.perms.input || s.perms.actions) {
-            bar = bar.child(Self::tool("tb-actions", "power", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        // The actions menu (RustDesk's lightning bolt): other session kinds,
+        // keys, passwords, restart and switching sides.
+        if s.kind == SessionKind::Control {
+            bar = bar.child(Self::tool("tb-actions", "zap", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 let Some(s) = this.tabs.get(idx) else { return };
                 let act = |label: &'static str, a: RemoteAction| {
                     MenuItem::new(label, move |this: &mut Self, _, _| {
@@ -1191,17 +1480,61 @@ impl RemoteWindow {
                         }
                     })
                 };
+                // Groups, with a line between them.
+                let mut groups: Vec<Vec<MenuItem<Self>>> = vec![Vec::new()];
                 let mut items = Vec::new();
-                if s.perms.input {
-                    items.push(act("Insert Ctrl + Alt + Del", RemoteAction::CtrlAltDel));
+                if s.perms.file_transfer {
+                    items.push(MenuItem::new(tr("Transfer file"), move |this: &mut Self, _, cx| {
+                        if let Some(t) = this.tabs.get(idx) {
+                            super::open_session(cx, t.target.clone(), t.password.clone(), SessionKind::FileTransfer);
+                        }
+                    }));
                 }
-                items.push(act("Lock the screen", RemoteAction::LockScreen));
+                if s.perms.tunnel {
+                    items.push(MenuItem::new(tr("TCP tunneling"), move |this: &mut Self, _, cx| {
+                        if let Some(t) = this.tabs.get(idx) {
+                            super::open_session(cx, t.target.clone(), t.password.clone(), SessionKind::Tunnel);
+                        }
+                    }));
+                }
+                if s.server_session.is_some() && s.connected {
+                    items.push(MenuItem::new(tr("Note"), move |this: &mut Self, window, cx| {
+                        if let Some(t) = this.tabs.get_mut(idx) {
+                            t.note = Some(false);
+                            let f = t.note_field.read(cx).focus.clone();
+                            window.focus(&f, cx);
+                        }
+                    }));
+                }
+                groups.push(std::mem::take(&mut items));
+                if s.perms.input {
+                    items.push(act(tr("Insert Ctrl + Alt + Del"), RemoteAction::CtrlAltDel));
+                    items.push(act(tr("Insert Lock"), RemoteAction::LockScreen));
+                    items.push(MenuItem::new(tr("OS password…"), move |this: &mut Self, window, cx| {
+                        if let Some(t) = this.tabs.get_mut(idx) {
+                            t.os_password = true;
+                            let f = t.pw_field.read(cx).focus.clone();
+                            window.focus(&f, cx);
+                        }
+                    }));
+                    items.push(MenuItem::new(tr("Send clipboard keystrokes"), move |this: &mut Self, _, cx| {
+                        let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+                        if text.is_empty() {
+                            this.toast(tr("The clipboard has no text"), cx);
+                        } else if let Some(t) = this.tabs.get(idx) {
+                            t.send(Msg::Text(text));
+                        }
+                    }));
+                } else {
+                    items.push(act(tr("Insert Lock"), RemoteAction::LockScreen));
+                }
+                if s.image.is_some() {
+                    items.push(MenuItem::new(tr("Take screenshot"), move |this: &mut Self, _, cx| this.screenshot(idx, cx)));
+                }
+                groups.push(std::mem::take(&mut items));
                 if s.perms.actions {
-                    if let Some(last) = items.pop() {
-                        items.push(last.divider());
-                    }
                     items.push(
-                        MenuItem::new("Restart the computer…", move |this: &mut Self, _, _| {
+                        MenuItem::new(tr("Restart remote device…"), move |this: &mut Self, _, _| {
                             if let Some(t) = this.tabs.get_mut(idx) {
                                 t.confirm_restart = true;
                             }
@@ -1212,7 +1545,16 @@ impl RemoteWindow {
                 // Only when this app shares this screen and knows the
                 // other computer's ID to let in.
                 if s.perms.input && this.core.host_mode && s.info.is_some() && s.switching.is_none() {
-                    items.push(MenuItem::new("Switch sides", move |this: &mut Self, window, cx| this.switch_sides(idx, window, cx)).divider());
+                    groups.push(std::mem::take(&mut items));
+                    items.push(MenuItem::new(tr("Switch sides"), move |this: &mut Self, window, cx| this.switch_sides(idx, window, cx)));
+                }
+                groups.push(items);
+                let mut items = Vec::new();
+                for g in groups.into_iter().filter(|g| !g.is_empty()) {
+                    let first = items.is_empty();
+                    for (n, item) in g.into_iter().enumerate() {
+                        items.push(if n == 0 && !first { item.divider() } else { item });
+                    }
                 }
                 this.menu = Some(Menu { at: ev.position(), items });
                 cx.notify();
@@ -1242,16 +1584,13 @@ impl RemoteWindow {
                 }
             })));
         }
-        if s.server_session.is_some() && s.connected {
-            bar = bar.child(Self::tool("tb-note", "pencil", false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                if let Some(t) = this.tabs.get_mut(idx) {
-                    t.note = Some(false);
-                    let f = t.note_field.read(cx).focus.clone();
-                    window.focus(&f, cx);
-                }
-                cx.notify();
-            })));
-        }
+        // Pinned: the toolbar stays; otherwise it hides when the mouse leaves it.
+        let pinned = !self.toolbar_unpinned;
+        bar = bar.child(Self::tool_on("tb-pin", if pinned { "pin" } else { "pin-off" }, pinned, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.toolbar_unpinned = pinned;
+            this.core.update_cfg(|c| c.toolbar_unpinned = pinned);
+            cx.notify();
+        })));
         bar = bar.child(Self::tool("tb-close", "x", true).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.close_tab(idx, window, cx))));
 
         div().absolute().top_0().left_0().right_0().flex().flex_col().items_center().child(
@@ -1303,23 +1642,23 @@ impl RemoteWindow {
         let mut any = false;
         if let Some((_, at)) = &s.recording {
             let secs = at.elapsed().as_secs();
-            col = col.child(pill("record", format!("Recording  {}", crate::recording::clock(secs as u32 * 1000)), t.err));
+            col = col.child(pill("record", trf("Recording  {0}", &[&crate::recording::clock(secs as u32 * 1000)]), t.err));
             any = true;
         }
         if s.host_recording {
-            col = col.child(pill("record", "Recorded by the other computer".into(), t.err));
+            col = col.child(pill("record", tr("Recorded by the other computer").into(), t.err));
             any = true;
         }
         if s.privacy {
-            col = col.child(pill("eye-off", "Privacy mode on".into(), t.accent));
+            col = col.child(pill("eye-off", tr("Privacy mode on").into(), t.accent));
             any = true;
         }
         if s.opts.view_only && s.kind == SessionKind::Control {
-            col = col.child(pill("eye", "View only".into(), t.accent));
+            col = col.child(pill("eye", tr("View only").into(), t.accent));
             any = true;
         }
         if s.call != CallUi::None {
-            col = col.child(pill("phone", if s.call == CallUi::Calling { "Calling…" } else { "Voice call" }.into(), t.accent));
+            col = col.child(pill("phone", if s.call == CallUi::Calling { tr("Calling…") } else { tr("Voice call") }.into(), t.accent));
             any = true;
         }
         if s.opts.quality_monitor {
@@ -1333,7 +1672,7 @@ impl RemoteWindow {
             let idle = s.meter.0.elapsed() > Duration::from_secs(2);
             let fps = if idle { 0 } else { s.fps };
             let speed = if idle { "0 KB/s".to_string() } else { speed };
-            col = col.child(pill("activity", format!("{fps} fps  ·  {speed}  ·  delay {delay}  ·  {}", s.quality.label()), t.accent));
+            col = col.child(pill("activity", trf("{0} fps  ·  {1}  ·  delay {2}  ·  {3}", &[&fps, &speed, &delay, &tr(s.quality.label())]), t.accent));
             any = true;
         }
         any.then_some(col)
@@ -1343,7 +1682,7 @@ impl RemoteWindow {
         let s = &self.tabs[idx];
         let mut log = div().id(("chat-log", idx)).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2().p_3();
         if s.chat.is_empty() {
-            log = log.child(div().text_size(px(12.)).text_color(c(t.hint)).child("Messages go to the person at the other computer."));
+            log = log.child(div().text_size(px(12.)).text_color(c(t.hint)).child(tr("Messages go to the person at the other computer.")));
         }
         for l in &s.chat {
             log = log.child(
@@ -1381,7 +1720,7 @@ impl RemoteWindow {
                     .flex()
                     .items_center()
                     .child(icon("message-square", 20., t.accent))
-                    .child(div().ml_3().flex_1().text_size(px(font::TITLE_MEDIUM)).font_weight(FontWeight::MEDIUM).child("Chat"))
+                    .child(div().ml_3().flex_1().text_size(px(font::TITLE_MEDIUM)).font_weight(FontWeight::MEDIUM).child(tr("Chat")))
                     .child(close_button(t, "chat-close").on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if let Some(t) = this.tabs.get_mut(idx) {
                             t.chat_open = false;
@@ -1395,6 +1734,32 @@ impl RemoteWindow {
     }
 
     /// Dialog for a tab that isn't connected: connecting, password, or error.
+    /// A − or + button in the custom quality dialog.
+    fn quality_step(cx: &mut Context<Self>, sid: u64, dq: i16, df: i16) -> Step {
+        Box::new(cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+            if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                if let Some((q, f)) = t.quality_dialog.as_mut() {
+                    *q = (*q as i16 + dq).clamp(10, 95) as u8;
+                    *f = fps_stepped(*f, df);
+                }
+            }
+            cx.notify();
+        }))
+    }
+
+    /// A − or + button in the custom scale dialog: steps of 10 up to 200%,
+    /// then 50.
+    fn scale_step(cx: &mut Context<Self>, sid: u64, d: i32) -> Step {
+        Box::new(cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+            if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                if let Some(p) = t.scale_dialog.as_mut() {
+                    *p = scale_stepped(*p, d);
+                }
+            }
+            cx.notify();
+        }))
+    }
+
     fn tab_dialog(&mut self, idx: usize, t: Theme, cx: &mut Context<Self>) -> Option<Div> {
         let s = &self.tabs[idx];
         let sid = s.sid;
@@ -1402,41 +1767,150 @@ impl RemoteWindow {
             let name = s.info.as_ref().map(|i| i.hostname.clone()).filter(|h| !h.is_empty()).unwrap_or_else(|| s.label(&self.core));
             return Some(dialog(
                 t,
-                "Note for this session",
+                tr("Note for this session"),
                 Some("pencil"),
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(format!("Your session with {name}. The note goes in the server's audit log."))
+                    .child(trf("Your session with {0}. The note goes in the server's audit log.", &[&name]))
                     .child(s.note_field.clone()),
                 div()
                     .flex()
-                    .child(button(t, "note-skip", "Skip", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.save_note(sid, false, window, cx))))
-                    .child(button(t, "note-save", "Save", Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.save_note(sid, true, window, cx)))),
+                    .child(button(t, "note-skip", tr("Skip"), Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.save_note(sid, false, window, cx))))
+                    .child(button(t, "note-save", tr("Save"), Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.save_note(sid, true, window, cx)))),
+            ));
+        }
+        if let Some((q, f)) = s.quality_dialog.filter(|_| s.connected) {
+            let row = |id: &'static str, label: &'static str, value: String, minus: Step, plus: Step| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(label))
+                    .child(icon_button(t, (id, 0usize), "minus", 18.).on_click(minus))
+                    .child(div().w(px(56.)).flex().justify_center().child(value))
+                    .child(icon_button(t, (id, 1usize), "plus", 18.).on_click(plus))
+            };
+            return Some(dialog(
+                t,
+                tr("Custom quality"),
+                Some("tv-minimal"),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(row("cq-q", tr("Image quality"), format!("{q}%"), Self::quality_step(cx, sid, -5, 0), Self::quality_step(cx, sid, 5, 0)))
+                    .child(row("cq-f", tr("Frames per second"), format!("{f}"), Self::quality_step(cx, sid, 0, -5), Self::quality_step(cx, sid, 0, 5)))
+                    .child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child(tr("The other computer may cap these with its own limits. Above 60, the real rate depends on how fast it captures its screen and on the network."))),
+                div()
+                    .flex()
+                    .child(button(t, "cq-cancel", tr("Cancel"), Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                            t.quality_dialog = None;
+                        }
+                        cx.notify();
+                    })))
+                    .child(button(t, "cq-ok", tr("OK"), Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                            if let Some((quality, fps)) = t.quality_dialog.take() {
+                                t.custom_quality = Some((quality, fps));
+                                t.send(Msg::SetQuality { quality, fps });
+                            }
+                        }
+                        cx.notify();
+                    }))),
+            ));
+        }
+        if let Some(pct) = s.scale_dialog.filter(|_| s.connected) {
+            return Some(dialog(
+                t,
+                tr("Custom scale"),
+                Some("tv-minimal"),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(tr("Scale")))
+                            .child(icon_button(t, ("sc", 0usize), "minus", 18.).on_click(Self::scale_step(cx, sid, -10)))
+                            .child(div().w(px(64.)).flex().justify_center().child(format!("{pct}%")))
+                            .child(icon_button(t, ("sc", 1usize), "plus", 18.).on_click(Self::scale_step(cx, sid, 10))),
+                    )
+                    .child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child(tr("100% shows one pixel over there as one pixel here. A larger screen moves with the mouse or scroll bars."))),
+                div()
+                    .flex()
+                    .child(button(t, "sc-cancel", tr("Cancel"), Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                            t.scale_dialog = None;
+                        }
+                        cx.notify();
+                    })))
+                    .child(button(t, "sc-ok", tr("OK"), Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let core = this.core.clone();
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                            if let Some(p) = t.scale_dialog.take() {
+                                t.set_opts(&core, |o| {
+                                    o.style = ViewStyle::Custom;
+                                    o.scale = p;
+                                });
+                            }
+                        }
+                        cx.notify();
+                    }))),
+            ));
+        }
+        if s.os_password && s.connected {
+            return Some(dialog(
+                t,
+                tr("OS password"),
+                Some("lock"),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(tr("The password you use to sign in on the remote computer. It is typed there, followed by Enter, and not saved."))
+                    .child(s.pw_field.clone()),
+                div()
+                    .flex()
+                    .child(button(t, "ospw-cancel", tr("Cancel"), Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                            t.os_password = false;
+                            t.pw_field.update(cx, |f, cx| {
+                                f.take(cx);
+                            });
+                            window.focus(&t.focus, cx);
+                        }
+                        cx.notify();
+                    })))
+                    .child(button(t, "ospw-ok", tr("OK"), Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.submit_password(sid, cx)))),
             ));
         }
         if s.confirm_restart && s.connected {
             let name = s.info.as_ref().map(|i| i.hostname.clone()).filter(|h| !h.is_empty()).unwrap_or_else(|| s.label(&self.core));
             return Some(dialog(
                 t,
-                "Restart the remote computer?",
+                tr("Restart the remote computer?"),
                 Some("rotate-ccw"),
-                div().flex().flex_col().gap_2().child(format!("{name} restarts now. Anything unsaved there is lost.")).child(
+                div().flex().flex_col().gap_2().child(trf("{0} restarts now. Anything unsaved there is lost.", &[&name])).child(
                     div()
                         .text_size(px(font::BODY_SMALL))
                         .text_color(c(t.muted))
-                        .child("This session waits and connects again when the computer is back. That works when Tether runs there as a service."),
+                        .child(tr("This session waits and connects again when the computer is back. That works when Tether runs there as a service.")),
                 ),
                 div()
                     .flex()
-                    .child(button(t, "restart-cancel", "Cancel", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(button(t, "restart-cancel", tr("Cancel"), Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
                             t.confirm_restart = false;
                         }
                         cx.notify();
                     })))
-                    .child(button(t, "restart-ok", "Restart", Btn::Danger).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(button(t, "restart-ok", tr("Restart"), Btn::Danger).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
                             t.confirm_restart = false;
                             t.restart_asked = Some(Instant::now());
@@ -1447,7 +1921,7 @@ impl RemoteWindow {
             ));
         }
         if let Some(r) = &s.closed {
-            let title = if s.connected { "Disconnected" } else { "Connection Error" };
+            let title = if s.connected { tr("Disconnected") } else { tr("Connection Error") };
             return Some(dialog(
                 t,
                 title,
@@ -1455,12 +1929,12 @@ impl RemoteWindow {
                 div().child(capitalize(r)),
                 div()
                     .flex()
-                    .child(button(t, "err-close", "Close", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    .child(button(t, "err-close", tr("Close"), Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if let Some(i) = this.tabs.iter().position(|t| t.sid == sid) {
                             this.close_tab(i, window, cx);
                         }
                     })))
-                    .child(button(t, "err-retry", "Reconnect", Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    .child(button(t, "err-retry", tr("Reconnect"), Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if let Some(i) = this.tabs.iter().position(|t| t.sid == sid) {
                             this.reconnect(i, window, cx);
                         }
@@ -1484,7 +1958,7 @@ impl RemoteWindow {
                             .text_size(px(13.))
                             .text_color(c(t.muted))
                             .child(icon("clock", 14., t.muted).mt(px(2.)))
-                            .child(div().flex_1().min_w_0().child("Waiting for the other person to accept. You can also type the password.")),
+                            .child(div().flex_1().min_w_0().child(tr("Waiting for the other person to accept. You can also type the password."))),
                     )
                 })
                 .child(div().flex().items_center().gap_2().child(div().flex_1().child(s.pw_field.clone())).child(
@@ -1500,33 +1974,33 @@ impl RemoteWindow {
                 .when_some(n.error.clone(), |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e)));
             return Some(dialog(
                 t,
-                "Password Required",
+                tr("Password Required"),
                 Some("lock"),
                 body,
                 div()
                     .flex()
-                    .child(button(t, "pw-cancel", "Cancel", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    .child(button(t, "pw-cancel", tr("Cancel"), Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if let Some(i) = this.tabs.iter().position(|t| t.sid == sid) {
                             this.close_tab(i, window, cx);
                         }
                     })))
-                    .child(button(t, "pw-ok", "OK", Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.submit_password(sid, cx)))),
+                    .child(button(t, "pw-ok", tr("OK"), Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.submit_password(sid, cx)))),
             ));
         }
         if let Some(since) = s.restarting {
             let secs = since.elapsed().as_secs();
             return Some(dialog(
                 t,
-                "Restarting…",
+                tr("Restarting…"),
                 None,
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .text_color(c(t.muted))
-                    .child("Waiting for the computer to come back. This session connects again on its own.")
-                    .child(div().text_size(px(font::BODY_SMALL)).child(format!("Waiting {:02}:{:02}", secs / 60, secs % 60))),
-                div().flex().child(button(t, "restart-wait-cancel", "Stop waiting", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    .child(tr("Waiting for the computer to come back. This session connects again on its own."))
+                    .child(div().text_size(px(font::BODY_SMALL)).child(trf("Waiting {0}", &[&format!("{:02}:{:02}", secs / 60, secs % 60)]))),
+                div().flex().child(button(t, "restart-wait-cancel", tr("Stop waiting"), Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     if let Some(i) = this.tabs.iter().position(|t| t.sid == sid) {
                         this.close_tab(i, window, cx);
                     }
@@ -1535,10 +2009,10 @@ impl RemoteWindow {
         }
         Some(dialog(
             t,
-            "Connecting…",
+            tr("Connecting…"),
             None,
             div().text_color(c(t.muted)).child(s.status.clone()),
-            div().flex().child(button(t, "conn-cancel", "Cancel", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            div().flex().child(button(t, "conn-cancel", tr("Cancel"), Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 if let Some(i) = this.tabs.iter().position(|t| t.sid == sid) {
                     this.close_tab(i, window, cx);
                 }
@@ -1555,20 +2029,41 @@ impl RemoteWindow {
         let (w, h) = t.size;
         let view = t.view.clone();
         let style = t.opts.style;
+        let scale = t.opts.scale_factor();
         let pointer = t.pointer.clone();
+        let (pan, area_cell) = (t.pan.clone(), t.area.clone());
+        let bars = t.movable() && t.opts.scroll == ScrollStyle::Bars;
+        // Following the pointer over there: the view keeps it in sight.
+        let follow_remote = t.opts.follow_cursor && t.movable();
+        let remote_at = t.cursor;
         let cursor = t.opts.show_remote_cursor.then_some(t.cursor).flatten();
+        let zoom_cursor = t.opts.zoom_cursor;
         let screen = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
+                area_cell.set(Some(bounds));
                 let Some(image) = image else {
                     view.set(None);
                     return;
                 };
-                let (draw, s) = fit(bounds, (w, h), style, window.scale_factor(), pointer.get());
+                let focus = match remote_at.filter(|_| follow_remote) {
+                    Some((x, y)) => {
+                        let f = ((x as f32 / w.max(1) as f32).clamp(0.0, 1.0), (y as f32 / h.max(1) as f32).clamp(0.0, 1.0));
+                        if bars {
+                            pan.set(f);
+                        }
+                        Focus::Frac(f)
+                    }
+                    None if bars => Focus::Frac(pan.get()),
+                    None => Focus::Mouse(pointer.get()),
+                };
+                let (draw, s) = fit(bounds, (w, h), style, scale, window.scale_factor(), focus);
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                     let _ = window.paint_image(draw, draw, Corners::default(), image, 0, false);
                     if let Some((cx_, cy_)) = cursor {
-                        paint_cursor(window, point(draw.origin.x + px(cx_ as f32 * s), draw.origin.y + px(cy_ as f32 * s)));
+                        // Zoomed: as big as the pointer is over there.
+                        let size = if zoom_cursor { (s * window.scale_factor()).clamp(0.25, 8.0) } else { 1.0 };
+                        paint_cursor(window, point(draw.origin.x + px(cx_ as f32 * s), draw.origin.y + px(cy_ as f32 * s)), size);
                     }
                 });
                 view.set(Some((draw, s)));
@@ -1576,16 +2071,81 @@ impl RemoteWindow {
         )
         .size_full();
         let input = t.input_on();
-        let follow = style == ViewStyle::Original;
-        let mut area = div().id(("screen", idx)).size_full().bg(gpui::black()).track_focus(&t.focus).child(screen);
+        let follow = t.movable() && t.opts.scroll == ScrollStyle::Auto;
+        let mut area = div().id(("screen", idx)).relative().size_full().bg(gpui::black()).track_focus(&t.focus).child(screen);
         if follow {
-            // In original size the view follows the mouse, input or not.
+            // The view follows the mouse, input or not.
             area = area.on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 if let Some(t) = this.tabs.get_mut(idx) {
                     t.pointer.set(Some(ev.position));
                     cx.notify();
                 }
             }));
+        }
+        // Not pinned: the toolbar hides once the mouse goes down the screen.
+        area = area.on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+            if this.toolbar_open && this.toolbar_unpinned && this.menu.is_none() {
+                let top = this.tabs.get(idx).and_then(|t| t.area.get()).map(|a| a.origin.y).unwrap_or_default();
+                if ev.position.y > top + px(TOOLBAR_ROOM) {
+                    this.toolbar_open = false;
+                    cx.notify();
+                }
+            }
+        }));
+        if bars {
+            // Dragging works with input off too.
+            area = area
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                    if let Some(t) = this.tabs.get_mut(idx) {
+                        if t.bar_drag.is_some() && !t.input_on() {
+                            t.drag_bar(ev.position);
+                        }
+                        if t.bar_drag.is_some() {
+                            cx.notify();
+                        }
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseUpEvent, _, _| {
+                        if let Some(t) = this.tabs.get_mut(idx) {
+                            if !t.input_on() {
+                                t.bar_drag = None;
+                            }
+                        }
+                    }),
+                );
+            if let (Some(a), Some((draw, _))) = (t.area.get(), t.view.get()) {
+                let (x, y) = t.pan.get();
+                for down in [false, true] {
+                    let (room, len, f) = if down { (f32::from(a.size.height), f32::from(draw.size.height), y) } else { (f32::from(a.size.width), f32::from(draw.size.width), x) };
+                    if len <= room + 0.5 {
+                        continue;
+                    }
+                    let (thumb, travel) = bar_thumb(room, len);
+                    let track = div().id(("bar", down as usize)).absolute().bg(gpui::hsla(0., 0., 0., 0.35)).cursor_pointer();
+                    let track = if down { track.top_0().right_0().bottom(px(BAR)).w(px(BAR)) } else { track.left_0().bottom_0().right(px(BAR)).h(px(BAR)) };
+                    let knob = div().absolute().rounded_full().bg(gpui::hsla(0., 0., 1., 0.55));
+                    let knob = if down { knob.left(px(2.)).w(px(BAR - 4.)).top(px(f * travel)).h(px(thumb)) } else { knob.top(px(2.)).h(px(BAR - 4.)).left(px(f * travel)).w(px(thumb)) };
+                    let origin = if down { f32::from(a.origin.y) } else { f32::from(a.origin.x) };
+                    area = area.child(track.child(knob).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let Some(t) = this.tabs.get_mut(idx) else { return };
+                            let at = f32::from(if down { ev.position.y } else { ev.position.x });
+                            let (px_, py_) = t.pan.get();
+                            let cur = if down { py_ } else { px_ };
+                            // On the track outside the knob: jump there.
+                            let start = origin + cur * travel;
+                            let f = if at < start || at > start + thumb { ((at - origin - thumb / 2.) / travel.max(1.)).clamp(0.0, 1.0) } else { cur };
+                            t.pan.set(if down { (px_, f) } else { (f, py_) });
+                            t.bar_drag = Some((down, at, f));
+                            cx.notify();
+                        }),
+                    ));
+                }
+            }
         }
         if input {
             area = area
@@ -1646,40 +2206,76 @@ impl RemoteWindow {
     }
 }
 
+fn scale_stepped(p: u16, d: i32) -> u16 {
+    let p = p as i32;
+    let by = if p + d > 200 || (p > 200 && d < 0) { d * 5 } else { d };
+    (p + by).clamp(10, 1000) as u16
+}
+
+/// How far down the screen the toolbar reaches, with its hide button.
+const TOOLBAR_ROOM: f32 = 140.;
+
+/// Scroll bar thickness.
+const BAR: f32 = 10.;
+
+/// A scroll bar's knob length and how far it can move, for a view `len`
+/// long in a window `room` long.
+fn bar_thumb(room: f32, len: f32) -> (f32, f32) {
+    let track = (room - BAR).max(1.);
+    let thumb = (track * room / len.max(1.)).clamp(24.0_f32.min(track), track);
+    (thumb, track - thumb)
+}
+
+/// What decides the part of a large screen shown.
+#[derive(Clone, Copy)]
+enum Focus {
+    /// The local mouse's place across the window.
+    Mouse(Option<Point<Pixels>>),
+    /// Fractions across and down.
+    Frac((f32, f32)),
+}
+
 /// Where to draw a remote screen of `img` pixels inside `bounds`, and the
-/// scale (window px per remote px). In original size a screen larger than
-/// the window moves with the mouse so every part can be reached.
-fn fit(bounds: Bounds<Pixels>, img: (usize, usize), style: ViewStyle, scale_factor: f32, mouse: Option<Point<Pixels>>) -> (Bounds<Pixels>, f32) {
+/// scale (window px per remote px). In original size or a custom scale a
+/// screen larger than the window moves with `focus`, so every part can be
+/// reached.
+fn fit(bounds: Bounds<Pixels>, img: (usize, usize), style: ViewStyle, custom: f32, scale_factor: f32, focus: Focus) -> (Bounds<Pixels>, f32) {
     let (w, h) = (img.0.max(1) as f32, img.1.max(1) as f32);
     let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     let fit = (bw / w).min(bh / h);
+    let one = 1.0 / scale_factor.max(0.1);
     let s = match style {
         ViewStyle::Stretch => fit,
-        ViewStyle::Shrink => fit.min(1.0 / scale_factor.max(0.1)),
-        ViewStyle::Original => 1.0 / scale_factor.max(0.1),
+        ViewStyle::Shrink => fit.min(one),
+        ViewStyle::Original => one,
+        ViewStyle::Custom => one * custom,
     };
     let (dw, dh) = (w * s, h * s);
-    let place = |len: f32, area: f32, origin: f32, m: Option<f32>| {
+    let place = |len: f32, area: f32, origin: f32, f: f32| {
         if len <= area {
             return origin + (area - len) / 2.0;
         }
-        // Larger than the window: the mouse's place across the window picks
-        // the part shown.
-        let f = m.map(|m| ((m - origin) / area).clamp(0.0, 1.0)).unwrap_or(0.0);
-        origin - (len - area) * f
+        origin - (len - area) * f.clamp(0.0, 1.0)
     };
-    let x = place(dw, bw, f32::from(bounds.origin.x), mouse.map(|m| f32::from(m.x)));
-    let y = place(dh, bh, f32::from(bounds.origin.y), mouse.map(|m| f32::from(m.y)));
+    let (fx, fy) = match focus {
+        Focus::Frac(f) => f,
+        Focus::Mouse(m) => m
+            .map(|m| (f32::from(m.x - bounds.origin.x) / bw.max(1.), f32::from(m.y - bounds.origin.y) / bh.max(1.)))
+            .unwrap_or((0.0, 0.0)),
+    };
+    let x = place(dw, bw, f32::from(bounds.origin.x), fx);
+    let y = place(dh, bh, f32::from(bounds.origin.y), fy);
     (Bounds::new(point(px(x), px(y)), size(px(dw), px(dh))), s)
 }
 
 /// The other computer's mouse pointer: a small white arrow with a dark edge.
-fn paint_cursor(window: &mut Window, at: Point<Pixels>) {
+/// `size` 1 is its usual size.
+fn paint_cursor(window: &mut Window, at: Point<Pixels>, size: f32) {
     let pts = [(0., 0.), (0., 16.), (4.5, 12.), (7.5, 18.5), (10., 17.5), (7., 11.), (12., 11.)];
     let path = |mut b: gpui::PathBuilder| {
-        b.move_to(point(at.x + px(pts[0].0), at.y + px(pts[0].1)));
+        b.move_to(point(at.x + px(pts[0].0 * size), at.y + px(pts[0].1 * size)));
         for (x, y) in &pts[1..] {
-            b.line_to(point(at.x + px(*x), at.y + px(*y)));
+            b.line_to(point(at.x + px(*x * size), at.y + px(*y * size)));
         }
         b.close();
         b.build().ok()
@@ -1714,6 +2310,8 @@ impl Render for RemoteWindow {
                 body = body.child(self.files_tab(idx, t, cx));
             } else if self.tabs[idx].kind == SessionKind::Tunnel {
                 body = body.child(self.tunnel_tab(idx, t, cx));
+            } else if self.tabs[idx].kind == SessionKind::Terminal {
+                body = body.child(self.terminal_tab(idx, t, window, cx));
             } else {
                 body = body.child(self.screen(idx, window, cx));
                 if self.tabs[idx].connected {
@@ -1731,7 +2329,7 @@ impl Render for RemoteWindow {
                                 .text_color(c(t.on_err_box))
                                 .shadow(elevation::level(3))
                                 .text_size(px(font::BODY_MEDIUM))
-                                .child("This computer's key changed since last time. If it wasn't reinstalled, disconnect."),
+                                .child(tr("This computer's key changed since last time. If it wasn't reinstalled, disconnect.")),
                         );
                     }
                     if self.tabs[idx].chat_open {
@@ -1758,7 +2356,61 @@ impl Render for RemoteWindow {
             .text_size(px(14.))
             .child(self.tab_bar(t, cx))
             .child(body)
-            .when_some(menu_layer(self, cx), |d, m| d.child(m))
+            .when_some(menu_layer(self, window, cx), |d, m| d.child(m))
             .when_some(toast_text, |d, s| d.child(toast(t, s)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_steps() {
+        assert_eq!(scale_stepped(100, 10), 110);
+        assert_eq!(scale_stepped(200, 10), 250);
+        assert_eq!(scale_stepped(250, -10), 200);
+        assert_eq!(scale_stepped(10, -10), 10);
+        assert_eq!(scale_stepped(1000, 10), 1000);
+    }
+
+    #[test]
+    fn custom_scale_and_focus() {
+        let b = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+        // 200% of a 1000x500 screen on a 1x display: 2000x1000, scrolled to the end.
+        let (d, s) = fit(b, (1000, 500), ViewStyle::Custom, 2.0, 1.0, Focus::Frac((1.0, 1.0)));
+        assert_eq!(s, 2.0);
+        assert_eq!((f32::from(d.origin.x), f32::from(d.origin.y)), (-1200., -400.));
+        // Fits: centred whatever the focus.
+        let (d, _) = fit(b, (400, 300), ViewStyle::Custom, 1.0, 1.0, Focus::Frac((1.0, 1.0)));
+        assert_eq!((f32::from(d.origin.x), f32::from(d.origin.y)), (200., 150.));
+        let (thumb, travel) = bar_thumb(600., 1000.);
+        assert!(thumb > 24. && travel > 0. && (thumb + travel - 590.).abs() < 0.01);
+    }
+}
+
+/// The frame rates the custom quality dialog steps through.
+const FPS_STEPS: [u16; 19] = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 75, 90, 120, 144, 165, 200, 240];
+
+/// The next frame rate up (d > 0) or down from `f` in the dialog.
+fn fps_stepped(f: u16, d: i16) -> u16 {
+    if d > 0 {
+        FPS_STEPS.iter().copied().find(|&s| s > f).unwrap_or(FPS_STEPS[FPS_STEPS.len() - 1])
+    } else {
+        FPS_STEPS.iter().rev().copied().find(|&s| s < f).unwrap_or(FPS_STEPS[0])
+    }
+}
+
+#[cfg(test)]
+mod fps_tests {
+    use super::fps_stepped;
+
+    #[test]
+    fn steps_up_to_240() {
+        assert_eq!(fps_stepped(60, 5), 75);
+        assert_eq!(fps_stepped(240, 5), 240);
+        assert_eq!(fps_stepped(144, -5), 120);
+        assert_eq!(fps_stepped(5, -5), 5);
+        assert_eq!(fps_stepped(33, 5), 35);
     }
 }

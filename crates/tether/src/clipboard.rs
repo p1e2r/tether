@@ -1,8 +1,11 @@
-//! Text clipboard sync. One background thread per process owns the system
-//! clipboard (so what we put there stays available after a session ends) and
-//! tells subscribed sessions when the local user copies something.
+//! Clipboard sync: text, pictures and copied files. One background thread
+//! per process owns the system clipboard (so what we put there stays
+//! available after a session ends) and tells subscribed sessions when the
+//! local user copies something.
 
 use std::{
+    hash::{Hash, Hasher},
+    path::{Path, PathBuf},
     sync::{mpsc as smpsc, Mutex, OnceLock},
     time::Duration,
 };
@@ -11,15 +14,31 @@ use tracing::{debug, warn};
 
 /// Bigger clipboard texts are not synced.
 pub const MAX_TEXT: usize = 1 << 20;
+/// Bigger pictures (as PNG) are not synced.
+pub const MAX_IMAGE: usize = 64 << 20;
+/// Copied files and folders bigger than this in total are not synced.
+pub const MAX_FILES: u64 = 2 << 30;
+/// PNG bytes per `ClipboardImage` message (frames are at most 1 MiB).
+pub const IMAGE_CHUNK: usize = 768 << 10;
+
+/// Something the local user copied, or something to put on the clipboard.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    Text(String),
+    /// A picture, as PNG.
+    Image(Vec<u8>),
+    /// Copied files and folders.
+    Files(Vec<PathBuf>),
+}
 
 struct Hub {
     cmd: Mutex<smpsc::Sender<Cmd>>,
 }
 
 enum Cmd {
-    Subscribe(u64, mpsc::UnboundedSender<String>),
+    Subscribe(u64, mpsc::UnboundedSender<Content>),
     Unsubscribe(u64),
-    Set(String),
+    Set(Content),
     Current(smpsc::Sender<Option<String>>),
 }
 
@@ -36,11 +55,11 @@ fn send(c: Cmd) {
     let _ = hub().cmd.lock().unwrap().send(c);
 }
 
-/// Receive the local clipboard text whenever the user copies something new.
-/// Dropping the subscription stops it.
+/// Receive what the user copies here, whenever it changes. Dropping the
+/// subscription stops it.
 pub struct Subscription {
     id: u64,
-    pub rx: mpsc::UnboundedReceiver<String>,
+    pub rx: mpsc::UnboundedReceiver<Content>,
 }
 
 impl Drop for Subscription {
@@ -61,8 +80,14 @@ pub fn subscribe() -> Subscription {
 /// back to subscribers.
 pub fn set(text: String) {
     if text.len() <= MAX_TEXT {
-        send(Cmd::Set(text));
+        send(Cmd::Set(Content::Text(text)));
     }
+}
+
+/// Put a picture (PNG) or files from the other computer on the local
+/// clipboard. Not echoed back either.
+pub fn set_content(c: Content) {
+    send(Cmd::Set(c));
 }
 
 /// The local clipboard text right now, if there is any.
@@ -70,6 +95,57 @@ pub fn current() -> Option<String> {
     let (tx, rx) = smpsc::channel();
     send(Cmd::Current(tx));
     rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+}
+
+/// What we compare to notice a new copy, without keeping big pictures twice.
+#[derive(PartialEq, Clone, Debug)]
+enum Seen {
+    Text(String),
+    Image(u64),
+    Files(Vec<PathBuf>),
+}
+
+fn hash(bytes: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// Files first (file managers often add the paths as text too), then text,
+/// then a picture. Pictures are only looked at when `images` is set, as
+/// reading one is slow.
+fn look(c: &mut arboard::Clipboard, images: bool) -> Option<(Seen, Option<Content>)> {
+    if let Ok(files) = c.get().file_list() {
+        let files: Vec<PathBuf> = files.into_iter().filter(|p| p.is_absolute()).collect();
+        if !files.is_empty() {
+            return Some((Seen::Files(files.clone()), Some(Content::Files(files))));
+        }
+    }
+    if let Ok(t) = c.get_text() {
+        if !t.is_empty() {
+            let ok = t.len() <= MAX_TEXT;
+            return Some((Seen::Text(t.clone()), ok.then_some(Content::Text(t))));
+        }
+    }
+    if images {
+        if let Ok(img) = c.get_image() {
+            let h = hash(&img.bytes);
+            return Some((Seen::Image(h), Some(Content::Image(Vec::new()))));
+        }
+    }
+    None
+}
+
+fn encode_png(img: &arboard::ImageData) -> Option<Vec<u8>> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::write_buffer_with_format(&mut out, &img.bytes, img.width as u32, img.height as u32, image::ColorType::Rgba8, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+fn decode_png(png: &[u8]) -> Option<arboard::ImageData<'static>> {
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    Some(arboard::ImageData { width: w as usize, height: h as usize, bytes: img.into_raw().into() })
 }
 
 fn run(rx: smpsc::Receiver<Cmd>) {
@@ -80,23 +156,42 @@ fn run(rx: smpsc::Receiver<Cmd>) {
             None
         }
     };
-    let mut subs: Vec<(u64, mpsc::UnboundedSender<String>)> = Vec::new();
+    let mut subs: Vec<(u64, mpsc::UnboundedSender<Content>)> = Vec::new();
     // What we last saw or wrote, so we only report real changes.
-    let mut last: Option<String> = cb.as_mut().and_then(|c| c.get_text().ok());
+    let mut last: Option<Seen> = cb.as_mut().and_then(|c| look(c, true)).map(|(s, _)| s);
+    let mut tick = 0u32;
     loop {
         match rx.recv_timeout(Duration::from_millis(400)) {
             Ok(Cmd::Subscribe(id, tx)) => {
                 // Only copies made from now on are reported.
-                if let Some(t) = cb.as_mut().and_then(|c| c.get_text().ok()) {
-                    last = Some(t);
+                if subs.is_empty() {
+                    if let Some((s, _)) = cb.as_mut().and_then(|c| look(c, true)) {
+                        last = Some(s);
+                    }
                 }
                 subs.push((id, tx));
             }
             Ok(Cmd::Unsubscribe(id)) => subs.retain(|(i, _)| *i != id),
-            Ok(Cmd::Set(t)) => {
+            Ok(Cmd::Set(content)) => {
                 if let Some(c) = cb.as_mut() {
-                    match c.set_text(t.clone()) {
-                        Ok(()) => last = Some(t),
+                    let r = match &content {
+                        Content::Text(t) => c.set_text(t.clone()).map(|_| Seen::Text(t.clone())),
+                        Content::Files(f) => c.set().file_list(f).map(|_| Seen::Files(f.clone())),
+                        Content::Image(png) => match decode_png(png) {
+                            Some(img) => {
+                                let h = hash(&img.bytes);
+                                c.set_image(img).map(|_| Seen::Image(h))
+                            }
+                            None => {
+                                debug!("clipboard picture from the other side isn't a PNG");
+                                continue;
+                            }
+                        },
+                    };
+                    match r {
+                        // Read it back, as the system may store it differently
+                        // (a picture's pixels, say) and we must not echo it.
+                        Ok(s) => last = look(c, true).map(|(s, _)| s).or(Some(s)),
                         Err(e) => debug!("clipboard set: {e}"),
                     }
                 }
@@ -111,11 +206,137 @@ fn run(rx: smpsc::Receiver<Cmd>) {
             continue;
         }
         let Some(c) = cb.as_mut() else { continue };
-        if let Ok(t) = c.get_text() {
-            if !t.is_empty() && t.len() <= MAX_TEXT && last.as_deref() != Some(t.as_str()) {
-                last = Some(t.clone());
-                subs.retain(|(_, tx)| tx.send(t.clone()).is_ok());
+        tick = tick.wrapping_add(1);
+        // Pictures every third look (about a second): reading one is slow.
+        let Some((seen, content)) = look(c, tick % 3 == 0) else { continue };
+        if last.as_ref() == Some(&seen) {
+            continue;
+        }
+        // A picture while we skipped pictures this time: wait for the next look.
+        let content = match content {
+            Some(Content::Image(_)) => match c.get_image().ok().and_then(|i| encode_png(&i)) {
+                Some(png) if png.len() <= MAX_IMAGE => Some(Content::Image(png)),
+                _ => None,
+            },
+            other => other,
+        };
+        last = Some(seen);
+        if let Some(content) = content {
+            subs.retain(|(_, tx)| tx.send(content.clone()).is_ok());
+        }
+    }
+}
+
+/// Total size of copied files and folders (stops counting past `limit`).
+pub fn files_size(paths: &[PathBuf], limit: u64) -> u64 {
+    fn walk(p: &Path, total: &mut u64, limit: u64) {
+        if *total > limit {
+            return;
+        }
+        let Ok(md) = std::fs::symlink_metadata(p) else { return };
+        if md.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(p) {
+                for e in rd.flatten() {
+                    walk(&e.path(), total, limit);
+                }
+            }
+        } else if md.is_file() {
+            *total += md.len();
+        }
+    }
+    let mut total = 0;
+    for p in paths {
+        walk(p, &mut total, limit);
+    }
+    total
+}
+
+/// A new, empty folder for files pasted from the other computer. This
+/// app's older ones are removed (the clipboard only ever points at the
+/// newest), and any left over for a day by other runs.
+pub fn new_files_dir() -> std::io::Result<PathBuf> {
+    let root = std::env::temp_dir().join("tether-clipboard");
+    std::fs::create_dir_all(&root)?;
+    let mine = format!("{}-", std::process::id());
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for e in rd.flatten() {
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > Duration::from_secs(86_400));
+            if old || e.file_name().to_string_lossy().starts_with(&mine) {
+                let _ = std::fs::remove_dir_all(e.path());
             }
         }
+    }
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = root.join(format!("{}-{}-{n}", std::process::id(), crate::recording::now_unix()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// The top-level files and folders written into `dir`, to put on the
+/// clipboard once a transfer of copied files is done.
+pub fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Gathers a picture sent in pieces.
+#[derive(Default)]
+pub struct ImageParts {
+    buf: Vec<u8>,
+    too_big: bool,
+}
+
+impl ImageParts {
+    /// Add one piece; the whole PNG once the last piece is in.
+    pub fn push(&mut self, part: Vec<u8>, more: bool) -> Option<Vec<u8>> {
+        if !self.too_big {
+            if self.buf.len() + part.len() > MAX_IMAGE {
+                self.too_big = true;
+                self.buf = Vec::new();
+            } else {
+                self.buf.extend_from_slice(&part);
+            }
+        }
+        if more {
+            return None;
+        }
+        let too_big = std::mem::take(&mut self.too_big);
+        let png = std::mem::take(&mut self.buf);
+        (!too_big && !png.is_empty()).then_some(png)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_round_trip_and_parts() {
+        let img = arboard::ImageData { width: 3, height: 2, bytes: (0..24u8).collect::<Vec<_>>().into() };
+        let png = encode_png(&img).unwrap();
+        let back = decode_png(&png).unwrap();
+        assert_eq!((back.width, back.height), (3, 2));
+        assert_eq!(back.bytes.as_ref(), img.bytes.as_ref());
+
+        let mut parts = ImageParts::default();
+        let (a, b) = png.split_at(png.len() / 2);
+        assert_eq!(parts.push(a.to_vec(), true), None);
+        assert_eq!(parts.push(b.to_vec(), false), Some(png.clone()));
+        // A new picture starts empty.
+        assert_eq!(parts.push(png.clone(), false), Some(png));
+    }
+
+    #[test]
+    fn counts_copied_files() {
+        let dir = std::env::temp_dir().join(format!("tether-clip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a"), [0u8; 10]).unwrap();
+        std::fs::write(dir.join("sub/b"), [0u8; 5]).unwrap();
+        assert_eq!(files_size(&[dir.clone()], u64::MAX), 15);
+        assert_eq!(files_in(&dir), vec![dir.join("a"), dir.join("sub")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
