@@ -143,6 +143,17 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
 - [ ] **Round 12, Windows and Linux extras**: request elevation and
       portable elevation, block user input, login screen and UAC capture,
       remote printer, RDP shortcut, Linux DRM capture for the login screen.
+- [ ] **Round 13, UI cleanup and polish**: go through every screen of the
+      app, the web console and the web client. Consistent spacing, sizes,
+      icons and wording; empty, loading and error states; dialogs and menus
+      that line up; keyboard focus and shortcuts; light and dark themes
+      checked side by side; screenshots before and after in the PR.
+- [ ] **Round 14 (final), optimization**: measure, then make it faster and
+      lighter. Capture and encode time per frame, frame latency, bandwidth
+      per codec, CPU and memory of the host, the app and the server, app
+      start time, binary and Docker image sizes, release build settings
+      (LTO, codegen units, stripping), and the server's database queries.
+      Numbers before and after go in the PR.
 
 Mobile apps stay out, because the app is built on GPUI. The full comparison
 with RustDesk is in `rustdesk-gap.md` in the project files: the round 7 list
