@@ -351,8 +351,9 @@ mod tests {
     #[test]
     fn force_logout_and_required_2fa() {
         let st = crate::test_state();
-        let admin_id = st.db.create_user("boss", &auth::hash_password("Boss-pass-123"), Role::Admin, false).unwrap();
-        let uid = st.db.create_user("ana", &auth::hash_password("Ana-pass-1234"), Role::User, false).unwrap();
+        let admin_id = st.db.create_user("boss", &auth::hash_password(&auth::random_password()), Role::Admin, false).unwrap();
+        let ana_pw = auth::random_password();
+        let uid = st.db.create_user("ana", &auth::hash_password(&ana_pw), Role::User, false).unwrap();
         let admin = st.db.user(admin_id).unwrap().unwrap();
         let a = Actor { user: &admin, ip: "127.0.0.1", via: "test" };
 
@@ -369,7 +370,7 @@ mod tests {
         // Required two-step: the app login is refused until it's set up.
         set_require_2fa(&st, &a, uid, true).unwrap();
         assert!(st.db.user(uid).unwrap().unwrap().needs_2fa_setup());
-        match crate::login::full(&st, "ana", "Ana-pass-1234", None, "127.0.0.1", "test") {
+        match crate::login::full(&st, "ana", &ana_pw, None, "127.0.0.1", "test") {
             crate::login::Outcome::Failed(m) => assert_eq!(m, crate::login::MUST_2FA),
             _ => panic!("the login should be refused"),
         }
@@ -398,7 +399,7 @@ mod tests {
     #[test]
     fn invite_by_email() {
         let st = crate::test_state();
-        let admin_id = st.db.create_user("boss", &auth::hash_password("Boss-pass-123"), Role::Admin, false).unwrap();
+        let admin_id = st.db.create_user("boss", &auth::hash_password(&auth::random_password()), Role::Admin, false).unwrap();
         let admin = st.db.user(admin_id).unwrap().unwrap();
         let a = Actor { user: &admin, ip: "127.0.0.1", via: "test" };
         assert!(invite_user(&st, &a, "ana", "not an address", Role::User).is_err());
@@ -419,7 +420,7 @@ mod tests {
     #[test]
     fn duplicate_strategy_names() {
         let st = crate::test_state();
-        let admin_id = st.db.create_user("boss", &auth::hash_password("Boss-pass-123"), Role::Admin, false).unwrap();
+        let admin_id = st.db.create_user("boss", &auth::hash_password(&auth::random_password()), Role::Admin, false).unwrap();
         let admin = st.db.user(admin_id).unwrap().unwrap();
         let a = Actor { user: &admin, ip: "127.0.0.1", via: "test" };
         let mut body = tether_proto::rendezvous::Strategy::default();
