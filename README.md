@@ -153,7 +153,8 @@ Nobody can become admin just by opening the console first.
   search, dates and CSV export. Settings › General sets how many days it is
   kept (log retention; by default everything is kept).
 - **Users** (admins): add users (they choose their own password at the first
-  login), change the role (admin or user), reset a password, require or turn
+  login) or invite them by email (a link to choose a password, valid 7 days;
+  needs email set up), change the role (admin or user), reset a password, require or turn
   off a user's two-step verification, log a user out everywhere (console and
   every logged-in app), disable or delete. A user who must use two-step
   verification sees only its setup until it's on, and can't log in from the

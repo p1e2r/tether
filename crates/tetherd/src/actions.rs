@@ -150,6 +150,45 @@ pub fn create_user(st: &AppState, a: &Actor, name: &str, password: &str, role: R
     Ok(id)
 }
 
+/// How long an emailed invite link works.
+pub const INVITE_SECS: i64 = 7 * 24 * 3600;
+
+/// Add a user who chooses their own password from an emailed link. Returns
+/// the new user's id and the link's token; the caller sends the email.
+pub fn invite_user(st: &AppState, a: &Actor, name: &str, email: &str, role: Role) -> Res<(i64, String)> {
+    a.admin()?;
+    let name = name.trim();
+    if !auth::valid_username(name) {
+        return Err("A username is 1 to 32 letters, digits, '.', '_' or '-'".into());
+    }
+    let Some(email) = crate::idp::mail::normalize_email(email) else { return Err("That email address doesn't look right".into()) };
+    // Nobody knows this password; the invite link replaces it.
+    let h = auth::hash_password(&auth::random_secret());
+    let id = st.db.create_user(name, &h, role, false).map_err(|e| if e.to_string().contains("taken") { "That username is taken".to_string() } else { internal(e) })?;
+    st.db.set_user_email(id, &email, false).map_err(internal)?;
+    let token = new_invite(st, id)?;
+    a.audit(st, "user_invite", "", format!("{name} ({}) at {}", role.as_str(), crate::idp::mail::mask(&email)));
+    Ok((id, token))
+}
+
+/// A fresh invite link for a user who hasn't logged in yet (the old one stops working).
+pub fn reinvite_user(st: &AppState, a: &Actor, id: i64) -> Res<(User, String)> {
+    a.admin()?;
+    let u = target(st, id)?;
+    if u.last_login != 0 || u.email.is_empty() || u.is_ldap() || !u.has_password() {
+        return Err("Only a user who was invited by email and hasn't logged in yet can get a new invite".into());
+    }
+    let token = new_invite(st, id)?;
+    a.audit(st, "user_invite", "", format!("{} again at {}", u.name, crate::idp::mail::mask(&u.email)));
+    Ok((u, token))
+}
+
+fn new_invite(st: &AppState, id: i64) -> Res<String> {
+    let token = format!("tthr_{}", auth::random_secret());
+    st.db.put_reset_token(&auth::hash_token(&token), id, INVITE_SECS).map_err(internal)?;
+    Ok(token)
+}
+
 fn target(st: &AppState, id: i64) -> Res<User> {
     st.db.user(id).map_err(internal)?.ok_or_else(|| "No such user".to_string())
 }
@@ -354,5 +393,26 @@ mod tests {
         assert_eq!(st.log_retention_days(), 30);
         assert_eq!(st.prune_logs(), 1);
         assert_eq!(st.prune_logs(), 0);
+    }
+
+    #[test]
+    fn invite_by_email() {
+        let st = crate::test_state();
+        let admin_id = st.db.create_user("boss", &auth::hash_password("Boss-pass-123"), Role::Admin, false).unwrap();
+        let admin = st.db.user(admin_id).unwrap().unwrap();
+        let a = Actor { user: &admin, ip: "127.0.0.1", via: "test" };
+        assert!(invite_user(&st, &a, "ana", "not an address", Role::User).is_err());
+        let (id, token) = invite_user(&st, &a, "ana", "Ana@Example.com", Role::User).unwrap();
+        let u = st.db.user(id).unwrap().unwrap();
+        assert_eq!(u.email, "ana@example.com");
+        assert!(!u.email_verified && !u.must_change && u.has_password());
+        assert_eq!(st.db.reset_token_user(&auth::hash_token(&token)).unwrap(), Some(id));
+        assert!(invite_user(&st, &a, "ana", "b@example.com", Role::User).is_err(), "name taken");
+        // A new invite replaces the old link.
+        let (_, t2) = reinvite_user(&st, &a, id).unwrap();
+        assert_eq!(st.db.reset_token_user(&auth::hash_token(&token)).unwrap(), None);
+        assert_eq!(st.db.reset_token_user(&auth::hash_token(&t2)).unwrap(), Some(id));
+        // Not for someone who already logged in.
+        assert!(reinvite_user(&st, &a, admin_id).is_err());
     }
 }

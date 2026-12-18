@@ -569,6 +569,24 @@ pub async fn users(State(st): State<Shared>, c: Console) -> Response {
                 div.field { label { "\u{00a0}" } button.btn type="submit" { (icon("add")) "Add user" } }
             }
         }
+        div.card {
+            h3 { "Invite by email" }
+            @if invites_possible(&st) {
+                p.muted { "They get a link to choose their own password. It works once, for 7 days." }
+                form.form-grid method="post" action="/users/invite" {
+                    (view::csrf(&c.csrf))
+                    div.field { label for="iu" { "Username" } input #iu type="text" name="username" required maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"; }
+                    div.field { label for="ie" { "Email" } input #ie type="email" name="email" required maxlength="255" autocomplete="off"; }
+                    div.field {
+                        label for="ir" { "Role" }
+                        select #ir name="role" { option value="user" { "User: their own devices" } option value="admin" { "Admin: everything" } }
+                    }
+                    div.field { label { "\u{00a0}" } button.btn type="submit" { (icon("mail")) "Send invite" } }
+                }
+            } @else {
+                p.muted { "To invite people by email, set up email and the server's public address on " a href="/settings" { "Settings" } "." }
+            }
+        }
         (super::control::users_bulk_bar(&st, &c.csrf))
         div.table-wrap {
             table {
@@ -629,6 +647,56 @@ pub async fn user_create(State(st): State<Shared>, c: Console, axum::Form(f): Fo
     }
 }
 
+/// Whether the server can email invites: mail is set up and it knows its public address.
+pub(super) fn invites_possible(st: &Shared) -> bool {
+    crate::idp::smtp_config(st).usable() && crate::idp::public_url(st).is_some()
+}
+
+/// Email an invite link; the failure, if any, is worded for the admin.
+async fn send_invite(st: &Shared, name: &str, email: &str, token: &str, by: &str) -> Result<(), String> {
+    let Some(base) = crate::idp::public_url(st) else { return Err("Set the server's public address under Settings first, so the link can point to it".into()) };
+    let link = format!("{base}/login/reset/{token}");
+    let body = format!(
+        "Hi {name},\n\n{by} invited you to their Tether server. Choose your password here:\n\n    {link}\n\nYour username is {name}. The link works once, for 7 days.\n"
+    );
+    let r = crate::idp::mail::send(&crate::idp::smtp_config(st), email, "You're invited to Tether", &body).await;
+    if let Err(e) = &r {
+        st.audit(crate::db::NewAudit {
+            category: "alarm",
+            action: "email_failed".into(),
+            user: name.into(),
+            detail: format!("invite to {}: {e}", crate::idp::mail::mask(email)),
+            ..Default::default()
+        });
+    }
+    r.map_err(|e| format!("The user was added, but the email didn't go out ({e}). Send a new invite from their page."))
+}
+
+pub async fn user_invite(State(st): State<Shared>, c: Console, axum::Form(f): Form) -> Response {
+    if let Err(r) = check_csrf(&c, &f) {
+        return r;
+    }
+    if !invites_possible(&st) {
+        return flash_to(&st, &c, false, "Set up email and the public address under Settings to send invites", "/users");
+    }
+    let role = Role::parse(field(&f, "role")).unwrap_or(Role::User);
+    let (st2, name, email) = (st.clone(), field(&f, "username").to_string(), field(&f, "email").to_string());
+    let (user, ip) = (c.user.clone(), c.ip.clone());
+    let r = tokio::task::spawn_blocking(move || {
+        let a = actions::Actor { user: &user, ip: &ip, via: "console" };
+        actions::invite_user(&st2, &a, &name, &email, role).map(|(_, t)| (name, email, t))
+    })
+    .await
+    .unwrap_or_else(|_| Err("server error".into()));
+    match r {
+        Ok((name, email, token)) => match send_invite(&st, &name, &email, &token, &c.user.name).await {
+            Ok(()) => flash_to(&st, &c, true, &format!("Invited {name}. The email asks them to choose a password within 7 days."), "/users"),
+            Err(e) => flash_to(&st, &c, false, &e, "/users"),
+        },
+        Err(e) => flash_to(&st, &c, false, &e, "/users"),
+    }
+}
+
 pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> Response {
     if let Some(r) = admin_only(&st, &c) {
         return r;
@@ -680,6 +748,10 @@ pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
             }
             div.card {
                 h3 { "Account" }
+                @if u.last_login == 0 && !u.email.is_empty() && !u.is_ldap() && u.has_password() && !me && invites_possible(&st) {
+                    p.muted { "Not logged in yet. A new invite emails a fresh link to " (crate::idp::mail::mask(&u.email)) "; the old link stops working." }
+                    form method="post" action={ (base) "/invite" } { (view::csrf(&c.csrf)) p { button.btn.tonal type="submit" { (icon("mail")) "Send a new invite" } } }
+                }
                 form method="post" action={ (base) "/require-2fa" } {
                     (view::csrf(&c.csrf))
                     input type="hidden" name="on" value=(if u.require_2fa { "0" } else { "1" });
@@ -730,6 +802,22 @@ pub async fn user_action(State(st): State<Shared>, c: Console, Path((id, action)
         return r;
     }
     let back = format!("/users/{id}");
+    if action == "invite" {
+        let (st2, user, ip) = (st.clone(), c.user.clone(), c.ip.clone());
+        let r = tokio::task::spawn_blocking(move || {
+            let a = actions::Actor { user: &user, ip: &ip, via: "console" };
+            actions::reinvite_user(&st2, &a, id)
+        })
+        .await
+        .unwrap_or_else(|_| Err("server error".into()));
+        return match r {
+            Ok((u, token)) => match send_invite(&st, &u.name, &u.email, &token, &c.user.name).await {
+                Ok(()) => flash_to(&st, &c, true, &format!("Sent a new invite to {}", crate::idp::mail::mask(&u.email)), &back),
+                Err(e) => flash_to(&st, &c, false, &e, &back),
+            },
+            Err(e) => flash_to(&st, &c, false, &e, &back),
+        };
+    }
     let (st2, user, ip, f2) = (st.clone(), c.user.clone(), c.ip.clone(), f.clone());
     let r = tokio::task::spawn_blocking(move || {
         let a = actions::Actor { user: &user, ip: &ip, via: "console" };

@@ -555,6 +555,10 @@ Added from RustDesk Pro in round 7:
 - [x] API token permissions: per area, read and write, read only or none
       (the token list shows them). Tested live: allowed reads, refused
       reads and writes (403), `/api/me` open to every token.
+- [x] Invite by email: Users › Invite by email sends a link to choose a
+      password (one use, 7 days); "Send a new invite" on the user's page
+      replaces it until they log in. Needs email and the public address set.
+      Tested live with a local mail sink.
 
 Kept though RustDesk lacks them: the login lockout after wrong passwords
 (protects accounts), GitHub sign-in (asked for), and the CLI (tests use it).

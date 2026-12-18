@@ -88,6 +88,7 @@ pub fn routes() -> Router<Shared> {
         .route("/devices/{id}/{action}", post(pages::device_action))
         .route("/users", get(pages::users).post(pages::user_create))
         .route("/users/bulk", post(control::users_bulk))
+        .route("/users/invite", post(pages::user_invite))
         .route("/users/{id}", get(pages::user))
         .route("/users/{id}/{action}", post(pages::user_action))
         .route("/groups", get(control::groups).post(control::group_create))
