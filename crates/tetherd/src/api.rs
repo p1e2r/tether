@@ -49,6 +49,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/strategies", get(strategies).post(create_strategy))
         .route("/api/strategies/default", get(default_strategy).post(set_default_strategy))
         .route("/api/strategies/{id}", get(strategy).post(update_strategy).delete(delete_strategy))
+        .route("/api/strategies/{id}/duplicate", post(duplicate_strategy))
         .route("/api/books", get(books).post(create_book))
         .route("/api/books/{id}", get(book).post(rename_book).delete(delete_book))
         .route("/api/books/{id}/entries", get(book).post(put_entry))
@@ -680,7 +681,7 @@ async fn delete_rule(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) 
 }
 
 fn strategy_row_json(r: &crate::store::StrategyRow) -> Value {
-    json!({ "id": r.id, "name": r.name, "settings": policy::strategy_json(&r.body), "created": r.created, "updated": r.updated })
+    json!({ "id": r.id, "name": r.name, "enabled": r.enabled, "settings": policy::strategy_json(&r.body), "created": r.created, "updated": r.updated })
 }
 
 /// A strategy's settings from JSON. Each field is the `Strategy` field of
@@ -700,6 +701,7 @@ fn strategy_from(v: &Value) -> actions::Res<(tether_proto::rendezvous::Strategy,
 struct StrategyBody {
     name: Option<String>,
     settings: Option<Value>,
+    enabled: Option<bool>,
 }
 
 async fn strategies(State(st): State<Shared>, u: ApiUser) -> Response {
@@ -738,10 +740,23 @@ async fn update_strategy(State(st): State<Shared>, u: ApiUser, Path(id): Path<i6
             Some(v) => strategy_from(v)?,
             None => (old.body.clone(), true),
         };
-        policy::update_strategy(&st, &u.actor(), id, b.name.as_deref().unwrap_or(&old.name), &s, keep)
+        if b.name.is_some() || b.settings.is_some() {
+            policy::update_strategy(&st, &u.actor(), id, b.name.as_deref().unwrap_or(&old.name), &s, keep)?;
+        }
+        if let Some(on) = b.enabled {
+            policy::set_strategy_enabled(&st, &u.actor(), id, on)?;
+        }
+        Ok(())
     })();
     match r {
         Ok(()) => strategy(State(st), u, Path(id)).await,
+        Err(m) => refused(m),
+    }
+}
+
+async fn duplicate_strategy(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match policy::duplicate_strategy(&st, &u.actor(), id) {
+        Ok(n) => strategy(State(st), u, Path(n)).await,
         Err(m) => refused(m),
     }
 }

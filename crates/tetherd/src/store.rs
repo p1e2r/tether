@@ -95,6 +95,7 @@ pub fn migrate(c: &Connection) -> Result<()> {
     add_column(c, "users", "group_id", "INTEGER")?;
     add_column(c, "devices", "group_id", "INTEGER")?;
     add_column(c, "devices", "strategy", "INTEGER")?;
+    add_column(c, "strategies", "enabled", "INTEGER NOT NULL DEFAULT 1")?;
     let now = crate::now() as i64;
     for table in ["user_groups", "device_groups"] {
         let have: bool = c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE builtin=1)"), [], |r| r.get(0))?;
@@ -239,6 +240,8 @@ pub struct StrategyRow {
     pub body: Strategy,
     pub created: i64,
     pub updated: i64,
+    /// Off keeps its assignments but devices stop getting its settings.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -311,7 +314,7 @@ fn rule_row(r: &rusqlite::Row) -> rusqlite::Result<Rule> {
 }
 
 fn strategy_row(r: &rusqlite::Row) -> rusqlite::Result<StrategyRow> {
-    Ok(StrategyRow { id: r.get(0)?, name: r.get(1)?, body: strategy_of(&r.get::<_, String>(2)?), created: r.get(3)?, updated: r.get(4)? })
+    Ok(StrategyRow { id: r.get(0)?, name: r.get(1)?, body: strategy_of(&r.get::<_, String>(2)?), created: r.get(3)?, updated: r.get(4)?, enabled: r.get::<_, i64>(5)? != 0 })
 }
 
 fn book_row(r: &rusqlite::Row) -> rusqlite::Result<BookRow> {
@@ -607,14 +610,14 @@ impl Db {
 
     pub fn strategies(&self) -> Result<Vec<StrategyRow>> {
         let c = self.0.lock().unwrap();
-        let mut stmt = c.prepare("SELECT id, name, body, created, updated FROM strategies ORDER BY name")?;
+        let mut stmt = c.prepare("SELECT id, name, body, created, updated, enabled FROM strategies ORDER BY name")?;
         let rows = stmt.query_map([], strategy_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
     pub fn strategy(&self, id: i64) -> Result<Option<StrategyRow>> {
         let c = self.0.lock().unwrap();
-        Ok(c.query_row("SELECT id, name, body, created, updated FROM strategies WHERE id=?1", [id], strategy_row).optional()?)
+        Ok(c.query_row("SELECT id, name, body, created, updated, enabled FROM strategies WHERE id=?1", [id], strategy_row).optional()?)
     }
 
     pub fn create_strategy(&self, name: &str, body: &Strategy) -> Result<i64> {
@@ -639,6 +642,12 @@ impl Db {
             params![id, cut(name, 64), serde_json::to_string(&body)?, crate::now() as i64],
         )
         .map_err(taken)?;
+        Ok(())
+    }
+
+    pub fn set_strategy_enabled(&self, id: i64, on: bool) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE strategies SET enabled=?2, updated=?3 WHERE id=?1", params![id, on as i64, crate::now() as i64])?;
         Ok(())
     }
 
@@ -679,7 +688,7 @@ impl Db {
         let c = self.0.lock().unwrap();
         let get = |id: Option<i64>| -> Result<Option<Strategy>> {
             Ok(match id {
-                Some(id) => c.query_row("SELECT body FROM strategies WHERE id=?1", [id], |r| r.get::<_, String>(0)).optional()?.map(|b| strategy_of(&b)),
+                Some(id) => c.query_row("SELECT body FROM strategies WHERE id=?1 AND enabled=1", [id], |r| r.get::<_, String>(0)).optional()?.map(|b| strategy_of(&b)),
                 None => None,
             })
         };
@@ -913,6 +922,12 @@ mod tests {
         let e = db.effective_strategy(&dev).unwrap();
         assert_eq!((e.otp_length, e.require_login, e.max_fps), (Some(6), Some(false), Some(10)));
         assert_eq!(e.name.as_deref(), Some("Device"));
+        // A strategy turned off stays assigned but stops counting.
+        db.set_strategy_enabled(s_dg, false).unwrap();
+        assert_eq!(db.effective_strategy(&dev).unwrap().require_login, Some(true));
+        assert!(!db.strategy(s_dg).unwrap().unwrap().enabled);
+        db.set_strategy_enabled(s_dg, true).unwrap();
+        assert_eq!(db.effective_strategy(&dev).unwrap().require_login, Some(false));
         db.delete_strategy(s_dev).unwrap();
         assert_eq!(db.device(&dev).unwrap().unwrap().strategy, None);
         assert_eq!(db.effective_strategy(&dev).unwrap().max_fps, None);

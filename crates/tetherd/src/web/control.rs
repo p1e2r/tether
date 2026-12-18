@@ -734,7 +734,7 @@ pub async fn strategies(State(st): State<Shared>, c: Console) -> Response {
                             @let uses = ugs.iter().filter(|g| g.strategy == Some(s.id)).count() + dgs.iter().filter(|g| g.strategy == Some(s.id)).count();
                             @let devs = devices.iter().filter(|d| d.strategy == Some(s.id)).count();
                             tr {
-                                td { a href={ "/strategies/" (s.id) } { (s.name) } }
+                                td { a href={ "/strategies/" (s.id) } { (s.name) } @if !s.enabled { " " span.chip.warn { "Off" } } }
                                 td.wrap.muted { (policy::strategy_text(&s.body)) }
                                 td {
                                     div.chips {
@@ -881,9 +881,25 @@ pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>)
             }
             div.row.end { button.btn type="submit" { (icon("check")) "Save strategy" } }
         }
-        h3.section { "Delete" }
-        form method="post" action={ (base) "/delete" } data-confirm="Delete this strategy? It's taken off everything it was assigned to." {
-            (view::csrf(&c.csrf)) button.btn.danger type="submit" { (icon("delete")) "Delete strategy" }
+        h3.section { "Turn off, copy or delete" }
+        @if s.enabled {
+            p.muted { "Turning it off keeps where it's assigned, but devices stop getting its settings until you turn it on again." }
+        } @else {
+            p.muted { "This strategy is off: devices it's assigned to don't get its settings." }
+        }
+        div.row {
+            form.inline method="post" action={ (base) "/enable" } {
+                (view::csrf(&c.csrf))
+                input type="hidden" name="on" value=(if s.enabled { "0" } else { "1" });
+                @if s.enabled { button.btn.outlined type="submit" { (icon("block")) "Turn off" } }
+                @else { button.btn.tonal type="submit" { (icon("check")) "Turn on" } }
+            }
+            form.inline method="post" action={ (base) "/duplicate" } {
+                (view::csrf(&c.csrf)) button.btn.outlined type="submit" { (icon("copy")) "Duplicate" }
+            }
+            form.inline method="post" action={ (base) "/delete" } data-confirm="Delete this strategy? It's taken off everything it was assigned to." {
+                (view::csrf(&c.csrf)) button.btn.danger type="submit" { (icon("delete")) "Delete strategy" }
+            }
         }
     };
     page(&st, &c, Nav::Strategies, &format!("Strategy {}", s.name), None, body)
@@ -936,6 +952,11 @@ pub async fn strategy_action(State(st): State<Shared>, c: Console, Path((id, act
             }
             Err(e) => Err(e),
         },
+        "enable" => {
+            let on = field(&f, "on") == "1";
+            run(&st, &c, move |st, a| policy::set_strategy_enabled(st, a, id, on)).await.map(|_| (if on { "Strategy on; online devices have it now" } else { "Strategy off; devices no longer get its settings" }, back.clone()))
+        }
+        "duplicate" => run(&st, &c, move |st, a| policy::duplicate_strategy(st, a, id)).await.map(|n| ("Copy made; it isn't assigned to anything yet", format!("/strategies/{n}"))),
         "delete" => run(&st, &c, move |st, a| policy::delete_strategy(st, a, id)).await.map(|_| ("Strategy deleted", "/strategies".to_string())),
         _ => Err("Unknown action".into()),
     };

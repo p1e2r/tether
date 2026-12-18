@@ -349,6 +349,35 @@ pub fn update_strategy(st: &AppState, a: &Actor, id: i64, name: &str, body: &Str
     Ok(())
 }
 
+/// Turn a strategy off or on. Off keeps where it's assigned, but devices
+/// stop getting its settings until it's on again.
+pub fn set_strategy_enabled(st: &AppState, a: &Actor, id: i64, on: bool) -> Res {
+    a.admin()?;
+    let s = strategy(st, id)?;
+    if s.enabled == on {
+        return Ok(());
+    }
+    st.db.set_strategy_enabled(id, on).map_err(internal)?;
+    a.audit(st, if on { "strategy_enable" } else { "strategy_disable" }, "", format!("\"{}\"", s.name));
+    crate::rendezvous::push_strategies(st);
+    Ok(())
+}
+
+/// A copy of a strategy, unassigned, named "<name> copy" (or "copy 2", ...).
+pub fn duplicate_strategy(st: &AppState, a: &Actor, id: i64) -> Res<i64> {
+    a.admin()?;
+    let s = strategy(st, id)?;
+    let names: Vec<String> = st.db.strategies().map_err(internal)?.into_iter().map(|r| r.name.to_lowercase()).collect();
+    let base: String = s.name.chars().take(58).collect();
+    let name = (1..)
+        .map(|n| if n == 1 { format!("{base} copy") } else { format!("{base} copy {n}") })
+        .find(|n| !names.contains(&n.to_lowercase()))
+        .unwrap_or_default();
+    let new = st.db.create_strategy(&name, &s.body).map_err(taken)?;
+    a.audit(st, "strategy_create", "", format!("\"{name}\", a copy of \"{}\": {}", s.name, strategy_text(&s.body)));
+    Ok(new)
+}
+
 pub fn delete_strategy(st: &AppState, a: &Actor, id: i64) -> Res {
     a.admin()?;
     let s = strategy(st, id)?;

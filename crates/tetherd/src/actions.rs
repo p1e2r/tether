@@ -415,4 +415,21 @@ mod tests {
         // Not for someone who already logged in.
         assert!(reinvite_user(&st, &a, admin_id).is_err());
     }
+
+    #[test]
+    fn duplicate_strategy_names() {
+        let st = crate::test_state();
+        let admin_id = st.db.create_user("boss", &auth::hash_password("Boss-pass-123"), Role::Admin, false).unwrap();
+        let admin = st.db.user(admin_id).unwrap().unwrap();
+        let a = Actor { user: &admin, ip: "127.0.0.1", via: "test" };
+        let mut body = tether_proto::rendezvous::Strategy::default();
+        body.max_fps = Some(15);
+        let id = crate::policy::create_strategy(&st, &a, "Kiosk", &body).unwrap();
+        let c1 = crate::policy::duplicate_strategy(&st, &a, id).unwrap();
+        let c2 = crate::policy::duplicate_strategy(&st, &a, id).unwrap();
+        let (r1, r2) = (st.db.strategy(c1).unwrap().unwrap(), st.db.strategy(c2).unwrap().unwrap());
+        assert_eq!((r1.name.as_str(), r2.name.as_str()), ("Kiosk copy", "Kiosk copy 2"));
+        assert_eq!(r1.body.max_fps, Some(15));
+        assert_eq!(r1.body.name.as_deref(), Some("Kiosk copy"));
+    }
 }
