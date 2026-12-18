@@ -97,10 +97,13 @@ Releases are on the [Releases page](https://github.com/p1e2r/tether/releases):
 
 - Windows: `tether-<version>-windows-x86_64-setup.exe` (installer, with an
   uninstaller under Settings › Apps) or the `.zip` with just `tether.exe`.
-- macOS: `tether-<version>-macos-aarch64.zip` (Apple silicon) or `-x86_64.zip`
-  (Intel). Builds are not notarized yet, so the first time, right-click
-  Tether.app and choose Open.
-- Linux: `tether-<version>-linux-x86_64.tar.gz`.
+- macOS: `tether-<version>-macos-aarch64.dmg` (Apple silicon) or
+  `-x86_64.dmg` (Intel); open it and drag Tether to Applications. The same
+  app also comes as a `.zip`. Builds are not notarized yet, so the first
+  time, right-click Tether.app and choose Open.
+- Linux: `tether_<version>_amd64.deb` for Debian and Ubuntu
+  (`sudo apt install ./tether_<version>_amd64.deb`, which also installs what
+  it needs), or `tether-<version>-linux-x86_64.tar.gz`.
 - Server: `docker pull ghcr.io/p1e2r/tetherd:latest`, or the
   `tetherd-<version>-linux-x86_64.tar.gz` binary.
 

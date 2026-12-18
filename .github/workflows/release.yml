@@ -95,6 +95,8 @@ jobs:
           cp target/release/tetherd LICENSE $srv/
           cp -r target/web $srv/web
           tar czf dist/$srv.tar.gz $srv
+      - name: Debian package
+        run: sh packaging/linux/build-deb.sh "$VERSION" target/release/tether dist
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -130,7 +132,12 @@ jobs:
           sed "s/APP_VERSION/$VERSION/g" packaging/macos/Info.plist > $app/Info.plist
           cd dist
           ditto -c -k --keepParent Tether.app tether-$VERSION-macos-${{ matrix.arch }}.zip
-          rm -rf Tether.app
+          # The disk image: Tether.app beside a link to Applications, to drag across.
+          mkdir dmg
+          mv Tether.app dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname "Tether $VERSION" -srcfolder dmg -ov -format UDZO tether-$VERSION-macos-${{ matrix.arch }}.dmg
+          rm -rf dmg
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
