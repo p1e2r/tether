@@ -81,10 +81,16 @@ pub struct RelayInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AuditEvent {
     /// Session established (host side reports).
-    SessionStart { session: String, peer_id: Option<String>, peer_name: String, peer_user: Option<String>, kind: SessionKind, direct: bool },
+    SessionStart { session: String, peer_id: Option<String>, peer_name: String, peer_user: Option<String>, kind: SessionKind, direct: bool,
+        /// How it got in, comma-separated: one_time_password,
+        /// permanent_password, two_step, trusted_device, accepted,
+        /// switch_sides (added in round 11).
+        auth: String },
     SessionEnd { session: String, seconds: u64 },
     /// File transfer on the host (`upload` = controller -> host).
-    File { session: String, path: String, size: u64, upload: bool },
+    /// `clipboard`: copied and pasted rather than sent with the file
+    /// manager (added in round 11).
+    File { session: String, path: String, size: u64, upload: bool, clipboard: bool },
     /// Failed password attempts, lockouts, etc.
     Alarm { kind: String, detail: String },
     /// The controller opened a TCP tunnel to `host:port` as seen from the host.

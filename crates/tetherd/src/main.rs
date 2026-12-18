@@ -14,6 +14,7 @@
 mod access;
 mod actions;
 mod adminroles;
+mod alarms;
 mod api;
 mod assign;
 mod auth;
@@ -82,6 +83,8 @@ pub struct AppState {
     pub web: webclient::Tickets,
     /// `TETHER_BLOCKLIST`: addresses refused by the rendezvous, relay and STUN.
     pub blocklist: Arc<limits::Blocklist>,
+    /// Alarm counters and when each alarm was last emailed.
+    pub alarms: alarms::Alarms,
 }
 
 impl AppState {
@@ -109,8 +112,14 @@ impl AppState {
     }
 
     pub fn audit(&self, a: db::NewAudit) {
-        if let Err(e) = self.db.audit(a) {
-            error!("audit log: {e:#}");
+        let raised = self.alarms.derive(&a, now());
+        for a in std::iter::once(a).chain(raised) {
+            if a.category == "alarm" {
+                alarms::mail(self, &a);
+            }
+            if let Err(e) = self.db.audit(a) {
+                error!("audit log: {e:#}");
+            }
         }
     }
 }
@@ -138,6 +147,7 @@ pub fn test_state_with(change: impl FnOnce(&mut Config)) -> Shared {
         geo: geo::Geo::default(),
         limiter: auth::Limiter::default(),
         throttle: auth::Throttle::default(),
+        alarms: Default::default(),
         idp: idp::Runtime::default(),
         provision_key: ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
         web: webclient::Tickets::default(),
@@ -295,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
         geo,
         limiter: auth::Limiter::default(),
         throttle: auth::Throttle::default(),
+        alarms: Default::default(),
         idp: idp::Runtime::default(),
         provision_key,
         web: webclient::Tickets::default(),

@@ -194,6 +194,12 @@ pub struct AuditRow {
     pub seconds: Option<i64>,
     /// Bytes (file records).
     pub size: Option<i64>,
+    /// How a session got in (connection start records), comma-separated.
+    pub auth: String,
+    /// Session type: control, view, file transfer, tunnel, terminal, camera.
+    pub kind: String,
+    /// A note an admin wrote on the record in the console.
+    pub note: String,
 }
 
 /// A new audit record (the id and time are filled in).
@@ -209,6 +215,8 @@ pub struct NewAudit {
     pub detail: String,
     pub seconds: Option<i64>,
     pub size: Option<i64>,
+    pub auth: String,
+    pub kind: String,
 }
 
 /// What a user may see of the audit log and the device list.
@@ -237,6 +245,9 @@ pub struct AuditFilter {
     pub device: Option<String>,
     pub since: Option<i64>,
     pub until: Option<i64>,
+    /// Session type ([`AuditRow::kind`]), or `not_logged_in` for records
+    /// with no account.
+    pub kind: Option<String>,
     pub limit: usize,
     pub offset: usize,
 }
@@ -315,7 +326,7 @@ fn token_row(r: &Row) -> rusqlite::Result<Token> {
     })
 }
 
-const AUDIT_COLS: &str = "id, ts, category, action, device_id, peer_id, user, ip, session, detail, seconds, size";
+const AUDIT_COLS: &str = "id, ts, category, action, device_id, peer_id, user, ip, session, detail, seconds, size, auth, kind, note";
 
 fn audit_row(r: &Row) -> rusqlite::Result<AuditRow> {
     Ok(AuditRow {
@@ -331,6 +342,9 @@ fn audit_row(r: &Row) -> rusqlite::Result<AuditRow> {
         detail: r.get(9)?,
         seconds: r.get(10)?,
         size: r.get(11)?,
+        auth: r.get(12)?,
+        kind: r.get(13)?,
+        note: r.get(14)?,
     })
 }
 
@@ -437,6 +451,10 @@ impl Db {
         add_column(c, "devices", "note", "TEXT NOT NULL DEFAULT ''")?;
         add_column(c, "devices", "owner", "INTEGER")?;
         add_column(c, "devices", "disabled", "INTEGER NOT NULL DEFAULT 0")?;
+        // Round 11: the audit log's Authentication and Type columns, and notes.
+        add_column(c, "audit", "auth", "TEXT NOT NULL DEFAULT ''")?;
+        add_column(c, "audit", "kind", "TEXT NOT NULL DEFAULT ''")?;
+        add_column(c, "audit", "note", "TEXT NOT NULL DEFAULT ''")?;
         // Round 4: groups, roles, access rules, strategies, address books.
         crate::store::migrate(c)?;
         // Round 5: single sign-on, LDAP and email.
@@ -879,7 +897,7 @@ impl Db {
     pub fn audit(&self, a: NewAudit) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute(
-            "INSERT INTO audit (ts, category, action, device_id, peer_id, user, ip, session, detail, seconds, size) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT INTO audit (ts, category, action, device_id, peer_id, user, ip, session, detail, seconds, size, auth, kind) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 crate::now() as i64,
                 a.category,
@@ -891,10 +909,45 @@ impl Db {
                 cut(&a.session, 64),
                 cut(&a.detail, 1000),
                 a.seconds,
-                a.size
+                a.size,
+                cut(&a.auth, 120),
+                cut(&a.kind, 32)
             ],
         )?;
         Ok(())
+    }
+
+    /// Write (or clear) an admin's note on one audit record.
+    pub fn set_audit_note(&self, id: i64, note: &str) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        Ok(c.execute("UPDATE audit SET note=?1 WHERE id=?2", params![cut(note.trim(), 1000), id])? > 0)
+    }
+
+    /// One audit record, if `scope` may see it.
+    pub fn audit_row(&self, scope: &Scope, id: i64) -> Result<Option<AuditRow>> {
+        let c = self.0.lock().unwrap();
+        let row = c.query_row(&format!("SELECT {AUDIT_COLS} FROM audit WHERE id=?1"), [id], audit_row).optional()?;
+        let owner_of = |d: &str| -> rusqlite::Result<Option<i64>> { c.query_row("SELECT owner FROM devices WHERE id=?1", [d], |r| r.get(0)).optional().map(|o| o.flatten()) };
+        Ok(match (row, scope) {
+            (Some(r), Scope::All) => Some(r),
+            (Some(r), Scope::User { id, name }) => (r.user == *name || owner_of(&r.device_id)? == Some(*id)).then_some(r),
+            (None, _) => None,
+        })
+    }
+
+    /// The files copied most often (file log, newest `days`): path, times, bytes.
+    pub fn top_files(&self, scope: &Scope, days: i64, n: usize) -> Result<Vec<(String, i64, i64)>> {
+        let rows = self.audit_rows(scope, &AuditFilter { category: Some("file".into()), since: Some(crate::now() as i64 - days * 86_400), limit: 10_000, ..Default::default() })?;
+        let mut m: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
+        for r in rows {
+            let e = m.entry(r.detail).or_default();
+            e.0 += 1;
+            e.1 += r.size.unwrap_or(0);
+        }
+        let mut v: Vec<(String, i64, i64)> = m.into_iter().map(|(p, (k, b))| (p, k, b)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.truncate(n);
+        Ok(v)
     }
 
     /// The host of a session that `controller` started (from the audit log's
@@ -938,6 +991,11 @@ impl Db {
             let ors: Vec<String> = cols.iter().map(|c| format!("{c} LIKE ?{n} ESCAPE '\\'")).collect();
             sql.push_str(&format!(" AND ({})", ors.join(" OR ")));
         }
+        match f.kind.as_deref() {
+            None | Some("") => {}
+            Some("not_logged_in") => sql.push_str(" AND user=''"),
+            Some(k) => push(&mut sql, &mut args, " AND kind=?", k.to_string().into()),
+        }
         if let Some(s) = f.since {
             push(&mut sql, &mut args, " AND ts>=?", s.into());
         }
@@ -962,6 +1020,24 @@ mod tests {
         assert_eq!(db.session_host("s1", "222", 7).unwrap().as_deref(), Some("111"));
         assert_eq!(db.session_host("s1", "333", 7).unwrap(), None, "another device didn't run it");
         assert_eq!(db.session_host("s2", "222", 7).unwrap(), None);
+    }
+
+    #[test]
+    fn audit_types_and_notes() {
+        let db = Db::memory();
+        db.audit(NewAudit { category: "conn", action: "start".into(), device_id: "111".into(), kind: "terminal".into(), auth: "permanent_password,two_step".into(), user: "bob".into(), ..Default::default() }).unwrap();
+        db.audit(NewAudit { category: "conn", action: "start".into(), device_id: "111".into(), kind: "control".into(), ..Default::default() }).unwrap();
+        let f = |k: &str| AuditFilter { kind: Some(k.into()), limit: 10, ..Default::default() };
+        let t = db.audit_rows(&Scope::All, &f("terminal")).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].auth, "permanent_password,two_step");
+        let anon = db.audit_rows(&Scope::All, &f("not_logged_in")).unwrap();
+        assert_eq!((anon.len(), anon[0].kind.as_str()), (1, "control"));
+        assert!(db.set_audit_note(t[0].id, "  checked with Bob  ").unwrap());
+        assert_eq!(db.audit_row(&Scope::All, t[0].id).unwrap().unwrap().note, "checked with Bob");
+        let carol = Scope::User { id: 9, name: "carol".into() };
+        assert!(db.audit_row(&carol, t[0].id).unwrap().is_none(), "not hers to see");
+        assert!(db.audit_row(&Scope::User { id: 9, name: "bob".into() }, t[0].id).unwrap().is_some());
     }
 
     #[test]

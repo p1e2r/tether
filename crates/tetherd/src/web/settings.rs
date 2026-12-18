@@ -122,6 +122,19 @@ pub async fn general(State(st): State<Shared>, c: Console, headers: HeaderMap) -
                 }
             }
             div.card {
+                h3 { "Alarm emails" }
+                p.muted { "Who gets an email when the server raises an alarm: wrong passwords or codes on a device, an address outside a device's IP whitelist, or many failed logins. The same alarm is emailed at most once every 10 minutes. Email has to be set up under Email." }
+                form method="post" action="/settings/alarms" {
+                    (view::csrf(&c.csrf))
+                    div.field {
+                        label for="am" { "Send alarms to" }
+                        input #am type="text" name="emails" value=(crate::alarms::recipients(&st).join(", ")) placeholder="security@example.com, admin@example.com";
+                        span.help { "Addresses separated by commas. Empty sends none." }
+                    }
+                    div.row.end { button.btn type="submit" { "Save" } }
+                }
+            }
+            div.card {
                 h3 { "Two-step verification expiry" }
                 p.muted { "Apps stay logged in. For users with two-step verification (an authenticator or emailed codes), an app's login ends after this many days and the app logs in again, code included. Console sessions end within 7 days anyway." }
                 form method="post" action="/settings/twofa" {
@@ -204,6 +217,34 @@ pub async fn retention_save(State(st): State<Shared>, c: Console, axum::Form(f):
     let gone = st.prune_logs();
     let msg = if gone > 0 { format!("Saved; {gone} older entries were deleted") } else { "Saved".into() };
     flash_to(&st, &c, true, &msg, "/settings")
+}
+
+pub async fn alarms_save(State(st): State<Shared>, c: Console, axum::Form(f): Form) -> Response {
+    if let Some(r) = admins(&st, &c) {
+        return r;
+    }
+    if let Err(r) = check_csrf(&c, &f) {
+        return r;
+    }
+    let raw = field(&f, "emails");
+    let mut list = Vec::new();
+    for part in raw.split([',', ';', ' ', '\n']).map(str::trim).filter(|p| !p.is_empty()) {
+        match crate::idp::mail::normalize_email(part) {
+            Some(e) if !list.contains(&e) => list.push(e),
+            Some(_) => {}
+            None => return flash_to(&st, &c, false, &format!("{part} isn't an email address"), "/settings"),
+        }
+    }
+    if list.len() > 20 {
+        return flash_to(&st, &c, false, "Up to 20 addresses", "/settings");
+    }
+    let v = list.join(",");
+    if st.db.set_setting(crate::alarms::MAIL_KEY, Some(v.as_str()).filter(|v| !v.is_empty())).is_err() {
+        return flash_to(&st, &c, false, "The server couldn't save it", "/settings");
+    }
+    audit(&st, &c, "settings_changed", if list.is_empty() { "alarm emails: off".into() } else { format!("alarm emails: {}", list.join(", ")) });
+    let note = if !list.is_empty() && !crate::idp::smtp_config(&st).usable() { "Saved. Email isn't set up yet, so nothing is sent until it is." } else { "Saved" };
+    flash_to(&st, &c, true, note, "/settings")
 }
 
 pub async fn twofa_save(State(st): State<Shared>, c: Console, axum::Form(f): Form) -> Response {

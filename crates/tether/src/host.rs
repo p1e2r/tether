@@ -147,6 +147,13 @@ async fn serve(
     };
     if let Some(r) = refused {
         info!("refused {who}: {r}");
+        if cfg.incoming_allowed() && !cfg.ip_allowed(&controller.ip) {
+            // RustDesk's "access outside the IP whitelist" alarm.
+            let _ = to_server.send(ToServer::Audit(AuditEvent::Alarm {
+                kind: "ip_whitelist".into(),
+                detail: format!("from {} ({})", from_id.as_deref().unwrap_or("?"), controller.ip),
+            }));
+        }
         e.tx.send(&refuse(r)).await?;
         return Ok(false);
     }
@@ -186,12 +193,20 @@ async fn serve(
         let perm_ok = (cfg.verify.permanent() || cfg.permanent_managed) && cfg.permanent.as_deref().is_some_and(|v| {
             <[u8; 32]>::try_from(v).is_ok_and(|v| crypto::ct_eq(p, &crypto::password_proof(&v, &hash)))
         });
-        otp_ok || perm_ok
+        if otp_ok {
+            Some("one_time_password")
+        } else if perm_ok {
+            Some("permanent_password")
+        } else {
+            None
+        }
     };
     // The person here may be asked to click Accept while the other side can
     // also type a password; whichever comes first lets them in.
     let mut asking: Option<tokio::sync::oneshot::Receiver<bool>> = None;
     let mut tries = 0;
+    // How the session got in, for the audit log's Authentication column.
+    let mut how: Vec<&'static str> = Vec::new();
     let ask_deadline = tokio::time::sleep(Duration::from_secs(ASK_SECONDS));
     tokio::pin!(ask_deadline);
     let end_ask = |core: &CoreRef| {
@@ -218,6 +233,7 @@ async fn serve(
                 end_ask(core);
                 if a.unwrap_or(false) {
                     info!("{who} was accepted");
+                    how.push("accepted");
                     break true;
                 }
                 info!("{who} was not let in");
@@ -238,13 +254,21 @@ async fn serve(
                 let Ok(Some(Msg::Auth { proof, ask_approval })) = m else { break false };
                 if switching && proof.as_deref().is_some_and(|p| switch_check(p)) {
                     info!("{who} connected back after switching sides");
+                    how.push("switch_sides");
                     break true;
                 }
                 if let Some(p) = proof.filter(|_| pw_allowed) {
-                    if check(&p) {
+                    if let Some(method) = check(&p) {
+                        how.push(method);
                         // The two-step check, unless this device is trusted.
-                        if cfg.two_factor.is_some() && !cfg.is_trusted(&e.remote_key, recording::now_unix()) && !two_factor(core, &mut e.tx, &mut e.rx, &e.remote_key, &name, from_id.as_deref(), &who, &to_server, &controller.ip).await? {
-                            break false;
+                        if cfg.two_factor.is_some() {
+                            if cfg.is_trusted(&e.remote_key, recording::now_unix()) {
+                                how.push("trusted_device");
+                            } else if two_factor(core, &mut e.tx, &mut e.rx, &e.remote_key, &name, from_id.as_deref(), &who, &to_server, &controller.ip).await? {
+                                how.push("two_step");
+                            } else {
+                                break false;
+                            }
                         }
                         if !notify {
                             break true;
@@ -368,6 +392,7 @@ async fn serve(
         peer_user: controller.user.clone(),
         kind,
         direct,
+        auth: how.join(","),
     }));
 
     // Media + input.
@@ -579,7 +604,7 @@ async fn serve(
                                     clip_xfer = clip_xfer.wrapping_add(1).max(0xC000_0001);
                                     let xfer = clip_xfer;
                                     for p in &paths {
-                                        let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path: p.display().to_string(), size, upload: false }));
+                                        let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path: p.display().to_string(), size, upload: false, clipboard: true }));
                                     }
                                     tx.send(&Msg::ClipboardFiles { xfer }).await?;
                                     let progress = std::sync::Arc::new(crate::files::Progress::default());
@@ -864,7 +889,7 @@ async fn serve(
                         Msg::Download { xfer, path } if perms.file_transfer => {
                             info!("{who} downloads {path}");
                             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                            let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path: path.clone(), size, upload: false }));
+                            let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path: path.clone(), size, upload: false, clipboard: false }));
                             let progress = std::sync::Arc::new(crate::files::Progress::default());
                             downloads.insert(xfer, progress.clone());
                             let fs_tx = fs_tx.clone();
@@ -886,10 +911,10 @@ async fn serve(
                             tx.send(&Msg::TransferDone { xfer, error: Some(NO_FILES.into()) }).await?;
                         }
                         m @ (Msg::FileStart { .. } | Msg::FileChunk { .. } | Msg::FileEnd { .. } | Msg::TransferDone { .. }) => {
-                            let start = match &m { Msg::FileStart { path, size, .. } => Some((path.clone(), *size)), _ => None };
+                            let start = match &m { Msg::FileStart { xfer, path, size, .. } => Some((path.clone(), *size, clip_in.contains_key(xfer))), _ => None };
                             if let Some((xfer, r)) = uploads.handle(m) {
-                                if let Some((path, size)) = start {
-                                    let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path, size, upload: true }));
+                                if let Some((path, size, clipboard)) = start {
+                                    let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path, size, upload: true, clipboard }));
                                 }
                                 match r {
                                     crate::files::Received::Done { error, .. } => {

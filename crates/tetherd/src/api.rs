@@ -34,6 +34,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{session}/kill", post(kill))
         .route("/api/audit", get(audit))
+        .route("/api/audit/{id}/note", post(audit_note))
         .route("/api/devices/{id}/strategy", get(device_strategy))
         .route("/api/users/{id}", post(update_user))
         .route("/api/users/{id}/logout", post(force_logout))
@@ -313,6 +314,10 @@ struct AuditQuery {
     device: Option<String>,
     since: Option<i64>,
     until: Option<i64>,
+    /// Session type, or `not_logged_in`.
+    kind: Option<String>,
+    /// Only the last this many days.
+    days: Option<i64>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -322,14 +327,30 @@ async fn audit(State(st): State<Shared>, u: ApiUser, Query(q): Query<AuditQuery>
         category: q.category.filter(|c| !c.is_empty()),
         q: q.q,
         device: q.device,
-        since: q.since,
+        since: match (q.since, q.days.filter(|d| *d > 0)) {
+            (s, Some(d)) => Some(s.unwrap_or(0).max(crate::now() as i64 - d.min(36_500) * 86_400)),
+            (s, None) => s,
+        },
         until: q.until,
+        kind: q.kind.filter(|k| !k.is_empty()),
         limit: q.limit.unwrap_or(100).min(1000),
         offset: q.offset.unwrap_or(0),
     };
     match st.db.audit_rows(&adminroles::audit_scope(&st, &u.user), &f) {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct NoteBody {
+    note: String,
+}
+
+async fn audit_note(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<NoteBody>) -> Response {
+    match actions::set_audit_note(&st, &u.actor(), id, &b.note) {
+        Ok(()) => Json(json!({ "id": id, "note": b.note.trim() })).into_response(),
+        Err(m) => refused(m),
     }
 }
 

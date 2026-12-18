@@ -522,7 +522,7 @@ pub async fn device(State(st): State<Shared>, c: Console, Path(id): Path<String>
             } }
         }
         h3.section { "Recent activity" }
-        (audit_table("all", &recent))
+        (audit_table("all", &recent, &RowTools { csrf: &c.csrf, notes: false, live: &Default::default(), back: "/audit" }))
     };
     page(&st, &c, Nav::Devices, &format!("Device {}", pretty_id(&d.id)), None, body)
 }
@@ -959,6 +959,36 @@ const AUDIT_TABS: [(&str, &str, &str); 5] = [
 
 const PAGE: usize = 100;
 
+/// The Type filter of the connection and file logs: value, label.
+const CONN_TYPES: [(&str, &str); 7] = [
+    ("control", "Remote control"),
+    ("view", "View"),
+    ("file transfer", "File transfer"),
+    ("tunnel", "TCP tunnel"),
+    ("terminal", "Terminal"),
+    ("camera", "View camera"),
+    ("not_logged_in", "Not logged in"),
+];
+const FILE_TYPES: [(&str, &str); 2] = [("file transfer", "File manager"), ("clipboard", "Copy and paste")];
+const DAYS: [(&str, &str); 5] = [("1", "Last day"), ("7", "Last 7 days"), ("30", "Last 30 days"), ("90", "Last 90 days"), ("365", "Last year")];
+
+/// The Authentication column: how a session got in.
+fn auth_text(a: &str) -> String {
+    a.split(',')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p {
+            "one_time_password" => "One-time password",
+            "permanent_password" => "Permanent password",
+            "two_step" => "Two-step check",
+            "trusted_device" => "Trusted device",
+            "accepted" => "Accepted by click",
+            "switch_sides" => "Switch sides",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn audit_filter(q: &HashMap<String, String>, limit: usize) -> (String, AuditFilter, usize) {
     let tab = q.get("tab").filter(|t| AUDIT_TABS.iter().any(|(k, _, _)| k == t)).cloned().unwrap_or_else(|| "conn".into());
     let page: usize = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(0).min(1000);
@@ -968,9 +998,15 @@ fn audit_filter(q: &HashMap<String, String>, limit: usize) -> (String, AuditFilt
         device: q.get("device").and_then(|d| tether_proto::id::normalize(d).or(Some(d.trim().to_string()))).filter(|s| !s.is_empty()),
         since: q.get("from").and_then(|d| view::parse_date(d)),
         until: q.get("to").and_then(|d| view::parse_date(d)).map(|t| t + 86_400),
+        kind: q.get("type").filter(|t| CONN_TYPES.iter().chain(FILE_TYPES.iter()).any(|(k, _)| k == t)).cloned(),
         limit,
         offset: page * limit,
     };
+    let mut f = f;
+    if let Some(d) = q.get("days").and_then(|d| d.parse::<i64>().ok()).filter(|d| (1..=36_500).contains(d)) {
+        let since = crate::now() as i64 - d * 86_400;
+        f.since = Some(f.since.map_or(since, |s| s.max(since)));
+    }
     (tab, f, page)
 }
 
@@ -978,6 +1014,8 @@ fn action_chip(r: &AuditRow) -> Markup {
     let class = match r.action.as_str() {
         "accepted" | "start" | "login" | "device_login" | "upload" | "download" | "open" => "chip ok",
         "rejected" | "denied" | "login_failed" | "login_locked" | "wrong_password" | "wrong_2fa_code" | "session_kill" | "device_delete" | "user_delete" | "no_answer" => "chip err",
+        "ip_whitelist" | "wrong_2fa_code" => "chip err",
+        a if a.starts_with("access_attempts") || a.starts_with("login_attempts") => "chip err",
         "end" | "offline" | "logout" => "chip",
         _ => "chip primary",
     };
@@ -1003,8 +1041,34 @@ fn dash(s: &str) -> Markup {
     html! { @if s.is_empty() { span.muted { "-" } } @else { (s) } }
 }
 
+/// What the audit table may offer per row: note editing and disconnecting.
+struct RowTools<'a> {
+    csrf: &'a str,
+    /// May they write notes (any record they can see; the server checks each).
+    notes: bool,
+    /// Sessions still running.
+    live: &'a std::collections::HashSet<String>,
+    /// Back here after a form.
+    back: &'a str,
+}
+
+fn note_cell(r: &AuditRow, t: &RowTools) -> Markup {
+    html! {
+        @if t.notes {
+            form.inline-note method="post" action={ "/audit/" (r.id) "/note" } {
+                input type="hidden" name="csrf" value=(t.csrf);
+                input type="hidden" name="back" value=(t.back);
+                input type="text" name="note" value=(r.note) maxlength="1000" placeholder="Add a note" aria-label="Note";
+                button.btn.text.small type="submit" { "Save" }
+            }
+        } @else {
+            (dash(&r.note))
+        }
+    }
+}
+
 /// The audit rows as a table, with the columns that matter for `tab`.
-fn audit_table(tab: &str, rows: &[AuditRow]) -> Markup {
+fn audit_table(tab: &str, rows: &[AuditRow], t: &RowTools) -> Markup {
     html! {
         div.table-wrap {
             @if rows.is_empty() {
@@ -1014,8 +1078,8 @@ fn audit_table(tab: &str, rows: &[AuditRow]) -> Markup {
                     thead { tr {
                         th { "Time" }
                         @match tab {
-                            "conn" => { th { "Event" } th { "Device" } th { "From" } th { "User" } th { "IP address" } th { "Details" } th { "Duration" } }
-                            "file" => { th { "Direction" } th { "Device" } th { "From" } th { "User" } th { "Path" } th { "Size" } }
+                            "conn" => { th { "Event" } th { "Device" } th { "From" } th { "User" } th { "IP address" } th { "Authentication" } th { "Details" } th { "Duration" } th { "Note" } th {} }
+                            "file" => { th { "Direction" } th { "Via" } th { "Device" } th { "From" } th { "User" } th { "Path" } th { "Size" } }
                             "tunnel" => { th { "Device" } th { "From" } th { "User" } th { "IP address" } th { "Target" } }
                             "alarm" => { th { "Alarm" } th { "Device" } th { "User" } th { "IP address" } th { "Details" } }
                             "console" => { th { "Action" } th { "User" } th { "IP address" } th { "Device" } th { "Details" } }
@@ -1029,10 +1093,22 @@ fn audit_table(tab: &str, rows: &[AuditRow]) -> Markup {
                                 @match tab {
                                     "conn" => {
                                         td { (action_chip(r)) } td { (dev(r)) } td { (who(r)) } td { (dash(&r.user)) } td.mono { (r.ip) }
+                                        td { (dash(&auth_text(&r.auth))) }
                                         td.wrap { (r.detail) } td { @if let Some(s) = r.seconds { (duration(s)) } }
+                                        td { (note_cell(r, t)) }
+                                        td {
+                                            @if r.action == "start" && !r.session.is_empty() && t.live.contains(&r.session) {
+                                                form method="post" action={ "/sessions/" (r.session) "/kill" } {
+                                                    input type="hidden" name="csrf" value=(t.csrf);
+                                                    button.btn.text.small.danger type="submit" { "Disconnect" }
+                                                }
+                                            }
+                                        }
                                     }
                                     "file" => {
-                                        td { (action_chip(r)) } td { (dev(r)) } td { (who(r)) } td { (dash(&r.user)) }
+                                        td { span class={ "chip" @if r.action == "upload" { " primary" } } { @if r.action == "upload" { "To device" } @else { "From device" } } }
+                                        td { @if r.kind == "clipboard" { "Copy and paste" } @else { "File manager" } }
+                                        td { (dev(r)) } td { (who(r)) } td { (dash(&r.user)) }
                                         td.wrap.mono { (r.detail) } td { @if let Some(s) = r.size { (size(s)) } }
                                     }
                                     "tunnel" => {
@@ -1078,6 +1154,16 @@ pub async fn audit(State(st): State<Shared>, c: Console, Query(q): Q) -> Respons
     let more = rows.len() > PAGE;
     rows.truncate(PAGE);
     let get = |k: &str| q.get(k).cloned().unwrap_or_default();
+    let live: std::collections::HashSet<String> = st.hub.live_sessions().into_iter().map(|l| l.session).collect();
+    let back = format!("/audit?{}", audit_link(&q, &[]));
+    let g = adminroles::Grants::of(&st, &c.user);
+    let tools = RowTools { csrf: &c.csrf, notes: g.global(adminroles::Perm::AuditsEdit) || g.can(adminroles::Perm::AuditsEdit, adminroles::On::Any), live: &live, back: &back };
+    let types: &[(&str, &str)] = match tab.as_str() {
+        "conn" => &CONN_TYPES,
+        "file" => &FILE_TYPES,
+        _ => &[],
+    };
+    let top = if tab == "file" { st.db.top_files(&scope, 30, 10).unwrap_or_default() } else { Vec::new() };
     let csv = format!("/audit.csv?{}", audit_link(&q, &[("tab", tab.clone()), ("page", String::new())]));
     let actions = html! { a.btn.tonal href=(csv) { (icon("download")) "Export CSV" } };
     let body = html! {
@@ -1090,11 +1176,30 @@ pub async fn audit(State(st): State<Shared>, c: Console, Query(q): Q) -> Respons
             input type="hidden" name="tab" value=(tab);
             div.field.grow { label for="q" { "Search" } input #q type="search" name="q" value=(get("q")) placeholder="User, IP, path, details..."; }
             div.field { label for="d" { "Device" } input #d type="text" name="device" value=(get("device")) placeholder="ID"; }
+            @if !types.is_empty() {
+                div.field { label for="type" { "Type" } select #type name="type" {
+                    option value="" { "All" }
+                    @for (k, label) in types { option value=(k) selected[get("type") == *k] { (label) } }
+                } }
+            }
+            div.field { label for="days" { "Period" } select #days name="days" {
+                option value="" { "Any time" }
+                @for (k, label) in DAYS { option value=(k) selected[get("days") == k] { (label) } }
+            } }
             div.field { label for="from" { "From" } input #from type="date" name="from" value=(get("from")); }
             div.field { label for="to" { "To" } input #to type="date" name="to" value=(get("to")); }
             button.btn.tonal type="submit" { (icon("search")) "Filter" }
         }
-        (audit_table(&tab, &rows))
+        @if !top.is_empty() {
+            details.card.top-files {
+                summary { (icon_small("folder")) "Most copied files, last 30 days" }
+                table {
+                    thead { tr { th { "Path" } th { "Times" } th { "Total size" } } }
+                    tbody { @for (p, n, b) in &top { tr { td.wrap.mono { (p) } td { (n) } td { (size(*b)) } } } }
+                }
+            }
+        }
+        (audit_table(&tab, &rows, &tools))
         div.row.end {
             @if page_no > 0 { a.btn.text href={ "/audit?" (audit_link(&q, &[("page", (page_no - 1).to_string())])) } { "Newer" } }
             @if more { a.btn.text href={ "/audit?" (audit_link(&q, &[("page", (page_no + 1).to_string())])) } { "Older" } }
@@ -1102,6 +1207,18 @@ pub async fn audit(State(st): State<Shared>, c: Console, Query(q): Q) -> Respons
         p.small.muted { "Times are in UTC. " @if !all { "You see records about your own devices and your own account." } }
     };
     page(&st, &c, Nav::Audit, "Audit log", Some(actions), body)
+}
+
+pub async fn audit_note(State(st): State<Shared>, c: Console, Path(id): Path<i64>, axum::Form(f): Form) -> Response {
+    if let Err(r) = check_csrf(&c, &f) {
+        return r;
+    }
+    // Back to the same audit page (only a path on this server).
+    let back = f.get("back").filter(|b| b.starts_with("/audit?") && !b.contains("//") && !b.contains('\\')).cloned().unwrap_or_else(|| "/audit".into());
+    match actions::set_audit_note(&st, &c.actor(), id, f.get("note").map(String::as_str).unwrap_or("")) {
+        Ok(()) => flash_to(&st, &c, true, "Note saved.", &back),
+        Err(e) => flash_to(&st, &c, false, &e, &back),
+    }
 }
 
 /// One CSV field: quoted, and with a leading quote mark on anything a
@@ -1115,20 +1232,23 @@ pub async fn audit_csv(State(st): State<Shared>, c: Console, Query(q): Q) -> Res
     let (tab, mut f, _) = audit_filter(&q, 10_000);
     f.offset = 0;
     let rows = st.db.audit_rows(&adminroles::audit_scope(&st, &c.user), &f).unwrap_or_default();
-    let mut out = String::from("time_utc,category,event,device,from,user,ip,session,details,seconds,bytes\r\n");
+    let mut out = String::from("time_utc,category,event,type,device,from,user,ip,session,authentication,details,seconds,bytes,note\r\n");
     for r in &rows {
         let cols = [
             datetime(r.ts),
             r.category.clone(),
             r.action.clone(),
+            r.kind.clone(),
             r.device_id.clone(),
             r.peer_id.clone(),
             r.user.clone(),
             r.ip.clone(),
             r.session.clone(),
+            auth_text(&r.auth),
             r.detail.clone(),
             r.seconds.map(|s| s.to_string()).unwrap_or_default(),
             r.size.map(|s| s.to_string()).unwrap_or_default(),
+            r.note.clone(),
         ];
         out.push_str(&cols.iter().map(|c| csv_field(c)).collect::<Vec<_>>().join(","));
         out.push_str("\r\n");

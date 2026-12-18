@@ -158,6 +158,27 @@ pub fn kill_session(st: &AppState, a: &Actor, session: &str) -> Res {
     Ok(())
 }
 
+/// Write (or clear) a note on an audit record: full admins, a global admin
+/// role with Audit log > Edit, or an individual one on the user's own devices.
+pub fn set_audit_note(st: &AppState, a: &Actor, id: i64, note: &str) -> Res {
+    let scope = adminroles::audit_scope(st, a.user);
+    let row = st.db.audit_row(&scope, id).map_err(internal)?.ok_or("No such record")?;
+    let dev = if row.device_id.is_empty() { None } else { st.db.device(&row.device_id).ok().flatten() };
+    let ok = match &dev {
+        Some(d) => adminroles::can(st, a.user, Perm::AuditsEdit, On::Device(d)),
+        None => a.user.is_admin() || adminroles::Grants::of(st, a.user).global(Perm::AuditsEdit),
+    };
+    if !ok {
+        return Err("Only admins and roles with Audit log > Edit can write notes".into());
+    }
+    if note.chars().count() > 1000 {
+        return Err("A note is at most 1000 characters".into());
+    }
+    st.db.set_audit_note(id, note).map_err(internal)?;
+    a.audit(st, "audit_note", &row.device_id, format!("on record {id}"));
+    Ok(())
+}
+
 // --- users (admins, and admin roles) ---------------------------------------------------
 
 /// Who may add a user, and where: full admins anything; an admin role only

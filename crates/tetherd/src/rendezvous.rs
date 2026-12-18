@@ -932,6 +932,7 @@ fn conn_audit(st: &Shared, action: &str, host: &str, a: &Asker, session: &str, d
         ip: a.controller.ip.clone(),
         session: session.into(),
         detail: if detail.is_empty() { kind_name(a.kind).to_string() } else { format!("{}: {detail}", kind_name(a.kind)) },
+        kind: kind_name(a.kind).into(),
         ..Default::default()
     });
 }
@@ -964,7 +965,7 @@ fn controller_note(st: &Shared, my_id: &str, me: &Me, ip: &str, session: &str, n
 fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
     let live = |session: &str| st.hub.live.lock().unwrap().get(session).filter(|l| l.host_id == host_id).cloned();
     match ev {
-        AuditEvent::SessionStart { session, peer_id, peer_name, peer_user, kind, direct } => {
+        AuditEvent::SessionStart { session, peer_id, peer_name, peer_user, kind, direct, auth } => {
             let asked = st.hub.accepted.lock().unwrap().remove(&session).map(|(a, _)| a);
             let ip = asked.as_ref().map(|a| a.controller.ip.clone()).unwrap_or_else(|| if direct { peer_name.clone() } else { String::new() });
             // The server's own record of who logged in wins over the host's report.
@@ -1001,6 +1002,8 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                     (Some(a), false) if !a.relay.is_empty() && a.relay != "This server" => format!("{}, relay {}", kind_name(kind), a.relay),
                     _ => kind_name(kind).to_string(),
                 },
+                auth: auth.split(',').map(str::trim).filter(|a| !a.is_empty()).take(6).collect::<Vec<_>>().join(","),
+                kind: kind_name(kind).into(),
                 ..Default::default()
             });
         }
@@ -1020,12 +1023,13 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 user: l.as_ref().and_then(|l| l.user.clone()).unwrap_or_default(),
                 ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
                 detail: l.as_ref().map(|l| l.kind.clone()).unwrap_or_default(),
+                kind: l.as_ref().map(|l| l.kind.clone()).unwrap_or_default(),
                 session,
                 seconds: Some(seconds as i64),
                 ..Default::default()
             });
         }
-        AuditEvent::File { session, path, size, upload } => {
+        AuditEvent::File { session, path, size, upload, clipboard } => {
             let l = live(&session);
             st.audit(NewAudit {
                 category: "file",
@@ -1037,6 +1041,7 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 session,
                 detail: path,
                 size: Some(size as i64),
+                kind: if clipboard { "clipboard" } else { "file transfer" }.into(),
                 ..Default::default()
             });
         }
@@ -1054,6 +1059,7 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
                 session,
                 detail: cut(&file, 200),
+                kind: l.as_ref().map(|l| l.kind.clone()).unwrap_or_default(),
                 seconds: (!start).then_some(seconds as i64),
                 ..Default::default()
             });
@@ -1070,6 +1076,7 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
                 session,
                 detail: error.map(|e| format!("failed: {}", cut(&e, 200))).unwrap_or_default(),
+                kind: l.as_ref().map(|l| l.kind.clone()).unwrap_or_default(),
                 ..Default::default()
             });
         }
@@ -1086,6 +1093,7 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
                 session,
                 detail: format!("{host}:{port}"),
+                kind: "tunnel".into(),
                 ..Default::default()
             });
         }
