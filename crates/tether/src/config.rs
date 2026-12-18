@@ -60,6 +60,9 @@ pub struct Config {
     pub direct_access: bool,
     #[serde(default = "default_direct_port")]
     pub direct_port: u16,
+    /// Only these IP addresses and ranges may connect in (empty: anyone).
+    #[serde(default)]
+    pub ip_whitelist: Vec<String>,
     /// Answer "who's there?" from other tether apps on the local network.
     #[serde(default = "yes")]
     pub lan_discovery: bool,
@@ -307,6 +310,7 @@ impl Config {
                 accept: Accept::default(),
                 direct_access: false,
                 direct_port: tether_proto::DEFAULT_DIRECT_PORT,
+                ip_whitelist: Vec::new(),
                 lan_discovery: true,
                 account_token: None,
                 account: None,
@@ -478,6 +482,16 @@ impl Config {
         self.managed.allow_incoming != Some(false) && !self.provision.outgoing_only
     }
 
+    /// The whitelist in force: the strategy's when it sets one.
+    pub fn ip_whitelist(&self) -> &[String] {
+        self.managed.ip_whitelist.as_deref().unwrap_or(&self.ip_whitelist)
+    }
+
+    /// `ip` may connect in (always, while the whitelist is empty).
+    pub fn ip_allowed(&self, ip: &str) -> bool {
+        tether_proto::ipmatch::allowed(self.ip_whitelist(), ip)
+    }
+
     /// The LAN listener is on.
     pub fn direct_on(&self) -> bool {
         self.incoming_allowed() && self.direct_access && self.managed.allow_direct != Some(false)
@@ -618,6 +632,19 @@ mod book_tests {
         assert_eq!(b.entry("111222333").unwrap().alias, "Lab");
         c.apply_local(&BookOp::Remove("111222333".into()));
         assert_eq!(c.book, ["192.168.1.5"]);
+    }
+
+    #[test]
+    fn ip_whitelist() {
+        let mut c = cfg();
+        assert!(c.ip_allowed("8.8.8.8"));
+        c.ip_whitelist = vec!["192.168.1.0/24".into()];
+        assert!(c.ip_allowed("192.168.1.9") && c.ip_allowed("::ffff:192.168.1.9") && !c.ip_allowed("8.8.8.8"));
+        // The strategy's list wins; an empty one turns the whitelist off.
+        c.apply_strategy(Strategy { ip_whitelist: Some(vec!["8.8.8.8".into()]), ..Default::default() });
+        assert!(c.ip_allowed("8.8.8.8") && !c.ip_allowed("192.168.1.9"));
+        c.apply_strategy(Strategy { ip_whitelist: Some(vec![]), ..Default::default() });
+        assert!(c.ip_allowed("192.168.1.9") && c.ip_allowed("1.1.1.1"));
     }
 
     #[test]

@@ -97,6 +97,8 @@ async fn serve(
     let perms = Permissions::ALL.intersect(server_perms).intersect(cfg.host_perms()).for_kind(kind);
     let refused = if !cfg.incoming_allowed() {
         Some("this computer doesn't accept incoming sessions (managed by its organization)")
+    } else if !cfg.ip_allowed(&controller.ip) {
+        Some("your IP address isn't on this computer's whitelist")
     } else if cfg.require_login() && controller.user.is_none() {
         Some("this computer only lets in people logged in to its server")
     } else {

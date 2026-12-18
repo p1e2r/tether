@@ -38,6 +38,9 @@ pub struct Strategy {
     pub max_fps: Option<u8>,
     /// Let controllers turn on privacy mode (blank this computer's screen).
     pub allow_privacy: Option<bool>,
+    /// Only these addresses and ranges may connect (empty list: everyone).
+    #[serde(default)]
+    pub ip_whitelist: Option<Vec<String>>,
 }
 
 impl Strategy {
@@ -50,7 +53,7 @@ impl Strategy {
     pub fn merge(&self, top: &Strategy) -> Strategy {
         macro_rules! m { ($($f:ident),*) => { Strategy { $($f: top.$f.clone().or_else(|| self.$f.clone()),)* } } }
         m!(name, allow_incoming, accept_mode, perms, permanent_password, otp_length, require_login,
-           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, allow_privacy)
+           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, allow_privacy, ip_whitelist)
     }
 }
 

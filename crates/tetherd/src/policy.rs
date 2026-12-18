@@ -257,6 +257,12 @@ pub fn check_strategy(s: &Strategy) -> Res {
             return Err("Highest frame rate is 1 to 60".into());
         }
     }
+    if let Some(w) = &s.ip_whitelist {
+        if w.len() > 500 {
+            return Err("An IP whitelist holds at most 500 addresses and ranges".into());
+        }
+        tether_proto::ipmatch::parse_list(w).map_err(|e| format!("IP whitelist: {e}"))?;
+    }
     if let Some(p) = &s.permanent_password {
         if p.chars().count() < 8 || p.len() > 128 {
             return Err("A permanent password is 8 to 128 characters".into());
@@ -307,6 +313,9 @@ pub fn strategy_text(s: &Strategy) -> String {
     }
     if let Some(x) = s.allow_privacy {
         v.push(format!("privacy mode {}", b(x)));
+    }
+    if let Some(w) = &s.ip_whitelist {
+        v.push(if w.is_empty() { "IP whitelist off".into() } else { format!("IP whitelist {}", w.join(" ")) });
     }
     if v.is_empty() { "sets nothing".into() } else { v.join(", ") }
 }

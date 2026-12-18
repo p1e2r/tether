@@ -847,6 +847,16 @@ pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>)
                     (tri("always_notify", "Ask on the device every time", "Someone at the device must click Accept even when the password was right.", b.always_notify, "Always ask", "Don't force"))
                     (tri("require_login", "Only logged-in controllers", "Refuse controllers that aren't logged in to this server (also direct LAN connections).", b.require_login, "Required", "Not required"))
                     (tri("allow_direct", "Direct LAN connections", "Off closes the device's LAN listener; sessions go through this server.", b.allow_direct, "Allowed", "Off"))
+                    div.field {
+                        label for="ip_whitelist_on" { "IP whitelist" }
+                        select #ip_whitelist_on name="ip_whitelist_on" {
+                            @for (v, l) in [("", "Not set (each device decides)"), ("1", "Only the addresses below"), ("0", "Off (anyone may connect)")] {
+                                option value=(v) selected[match &b.ip_whitelist { None => v.is_empty(), Some(w) if w.is_empty() => v == "0", Some(_) => v == "1" }] { (l) }
+                            }
+                        }
+                        textarea name="ip_whitelist" rows="3" placeholder="192.168.1.0/24" { (b.ip_whitelist.as_deref().unwrap_or(&[]).join("\n")) }
+                        span.help { "One address or range a line, like 10.0.0.5 or 192.168.1.0/24. Others are refused, also on direct LAN connections." }
+                    }
                 }
                 div.card {
                     h3 { "Passwords" }
@@ -935,6 +945,17 @@ fn strategy_from_form(f: &HashMap<String, String>) -> Res<(Strategy, bool)> {
         max_quality: num("max_quality")?,
         max_fps: num("max_fps")?,
         allow_privacy: tri("allow_privacy"),
+        ip_whitelist: match field(f, "ip_whitelist_on") {
+            "1" => {
+                let w = tether_proto::ipmatch::parse_list(field(f, "ip_whitelist").split(|c: char| c == '\n' || c == ',' || c == ' '))?;
+                if w.is_empty() {
+                    return Err("Add at least one address or range to the IP whitelist, or turn it off".into());
+                }
+                Some(w)
+            }
+            "0" => Some(Vec::new()),
+            _ => None,
+        },
     };
     Ok((s, !clear))
 }
@@ -1172,5 +1193,27 @@ pub async fn book_action(State(st): State<Shared>, c: Console, Path((id, action)
     match r {
         Ok(m) => flash_to(&st, &c, true, m, if action == "delete" { "/books" } else { &back }),
         Err(e) => flash_to(&st, &c, false, &e, &back),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(v: &[(&str, &str)]) -> HashMap<String, String> {
+        v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn whitelist_from_form() {
+        let (s, _) = strategy_from_form(&form(&[])).unwrap();
+        assert_eq!(s.ip_whitelist, None);
+        let (s, _) = strategy_from_form(&form(&[("ip_whitelist_on", "0"), ("ip_whitelist", "1.2.3.4")])).unwrap();
+        assert_eq!(s.ip_whitelist, Some(vec![]));
+        let (s, _) = strategy_from_form(&form(&[("ip_whitelist_on", "1"), ("ip_whitelist", "10.0.0.0/8\r\n 1.2.3.4, ::1")])).unwrap();
+        assert_eq!(s.ip_whitelist.unwrap(), ["10.0.0.0/8", "1.2.3.4", "::1"]);
+        assert!(strategy_from_form(&form(&[("ip_whitelist_on", "1"), ("ip_whitelist", "")])).is_err());
+        assert!(strategy_from_form(&form(&[("ip_whitelist_on", "1"), ("ip_whitelist", "nope")])).is_err());
+        assert!(crate::policy::check_strategy(&Strategy { ip_whitelist: Some(vec!["300.1.1.1".into()]), ..Default::default() }).is_err());
     }
 }

@@ -106,6 +106,7 @@ pub struct MainWindow {
     server: Entity<TextField>,
     perm: Entity<TextField>,
     perm2: Entity<TextField>,
+    whitelist: Entity<TextField>,
     rename: Entity<TextField>,
     search: Entity<TextField>,
     peer_tab: PeerTab,
@@ -165,6 +166,7 @@ impl MainWindow {
         let server = cx.new(|cx| TextField::new("wss://remote.example.com", false, cx).mono());
         let perm = cx.new(|cx| TextField::new("Password", true, cx));
         let perm2 = cx.new(|cx| TextField::new("Confirm password", true, cx));
+        let whitelist = cx.new(|cx| TextField::new("192.168.1.0/24, 10.0.0.5", false, cx).mono());
         let rename = cx.new(|cx| TextField::new("Name", false, cx));
         let search = cx.new(|cx| TextField::new("Search ID, name or user", false, cx));
         let book_id = cx.new(|cx| TextField::new("ID or IP address", false, cx));
@@ -197,6 +199,7 @@ impl MainWindow {
             server,
             perm,
             perm2,
+            whitelist,
             rename,
             search,
             peer_tab: PeerTab::Recent,
@@ -675,8 +678,9 @@ impl MainWindow {
         self.settings_open = true;
         self.page = Page::Settings;
         self.section = section;
-        let server = self.core.cfg().server;
-        self.server.update(cx, |f, cx| f.set(server, cx));
+        let cfg = self.core.cfg();
+        self.server.update(cx, |f, cx| f.set(cfg.server.clone(), cx));
+        self.whitelist.update(cx, |f, cx| f.set(cfg.ip_whitelist.join(", "), cx));
         cx.notify();
     }
 
@@ -1998,7 +2002,43 @@ impl MainWindow {
                         this.toast("New one-time password made", cx);
                     }))),
                 );
-                body = body.child(approve).child(pw).child(otp);
+                let wl_managed = m.ip_whitelist.is_some();
+                let wl_on = !cfg.ip_whitelist().is_empty();
+                let wl = Self::card(t, "IP whitelist")
+                    .child(muted(
+                        if wl_on {
+                            format!("Only {} may connect to this computer, also by direct IP access.", cfg.ip_whitelist().join(", "))
+                        } else {
+                            "Anyone with the password or your Accept may connect. Add addresses or ranges to let only those in.".to_string()
+                        }
+                        .into(),
+                    ));
+                let wl = if locked || wl_managed {
+                    wl.child(managed_note("The IP whitelist is"))
+                } else {
+                    wl.child(self.whitelist.clone()).child(
+                        div().flex().gap_2().justify_end()
+                            .when(!cfg.ip_whitelist.is_empty(), |d| {
+                                d.child(button(t, "wl-clear", "Turn off", Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.core.update_cfg(|c| c.ip_whitelist.clear());
+                                    this.whitelist.update(cx, |f, cx| f.set("", cx));
+                                    this.toast("IP whitelist off", cx);
+                                })))
+                            })
+                            .child(button(t, "wl-save", "Save", Btn::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let text = this.whitelist.read(cx).text.clone();
+                                match tether_proto::ipmatch::parse_list(text.split([',', ' ', '\n'])) {
+                                    Ok(w) => {
+                                        let on = !w.is_empty();
+                                        this.core.update_cfg(|c| c.ip_whitelist = w);
+                                        this.toast(if on { "IP whitelist saved" } else { "IP whitelist off" }, cx);
+                                    }
+                                    Err(e) => this.toast(e, cx),
+                                }
+                            }))),
+                    )
+                };
+                body = body.child(approve).child(pw).child(otp).child(wl);
             }
             Section::Network => {
                 let card = Self::card(t, "ID / Relay server")
