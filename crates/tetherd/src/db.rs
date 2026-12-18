@@ -376,6 +376,7 @@ impl Db {
     fn migrate(c: &Connection) -> Result<()> {
         c.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS devices (
                id TEXT PRIMARY KEY,
@@ -456,6 +457,17 @@ impl Db {
         add_column(c, "audit", "auth", "TEXT NOT NULL DEFAULT ''")?;
         add_column(c, "audit", "kind", "TEXT NOT NULL DEFAULT ''")?;
         add_column(c, "audit", "note", "TEXT NOT NULL DEFAULT ''")?;
+        // Round 14: the audit log's searches (by computer, by time, by
+        // session) and the retention clean-up use these instead of a scan.
+        c.execute_batch(
+            "CREATE INDEX IF NOT EXISTS audit_ts ON audit (ts);
+             CREATE INDEX IF NOT EXISTS audit_peer ON audit (peer_id);
+             CREATE INDEX IF NOT EXISTS audit_session ON audit (session);
+             CREATE INDEX IF NOT EXISTS devices_owner ON devices (owner);
+             CREATE INDEX IF NOT EXISTS tokens_user ON tokens (user_id);
+             CREATE INDEX IF NOT EXISTS tokens_device ON tokens (device_id);
+             CREATE INDEX IF NOT EXISTS web_sessions_user ON web_sessions (user_id);",
+        )?;
         add_column(c, "devices", "hostname_set", "TEXT NOT NULL DEFAULT ''")?;
         add_column(c, "devices", "username_set", "TEXT NOT NULL DEFAULT ''")?;
         // Round 4: groups, roles, access rules, strategies, address books.
@@ -970,7 +982,8 @@ impl Db {
         let c = self.0.lock().unwrap();
         let since = crate::now() as i64 - days * 86400;
         Ok(c.query_row(
-            "SELECT device_id FROM audit WHERE category = 'conn' AND action = 'start' AND session = ?1 AND peer_id = ?2 AND ts >= ?3 ORDER BY id DESC LIMIT 1",
+            // `+` keeps SQLite on the session index (category's matches far more rows).
+            "SELECT device_id FROM audit WHERE +category = 'conn' AND action = 'start' AND session = ?1 AND peer_id = ?2 AND +ts >= ?3 ORDER BY id DESC LIMIT 1",
             params![session, controller, since],
             |r| r.get(0),
         )
