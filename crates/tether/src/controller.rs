@@ -279,6 +279,13 @@ async fn run(
     let mut active: HashMap<u32, Arc<Progress>> = HashMap::new();
     let mut uploads: HashMap<u32, Arc<Progress>> = HashMap::new();
     let (up_tx, mut up_rx) = mpsc::channel::<Msg>(16);
+    // Copied files: ours going over (to stop on an error) and theirs coming
+    // here, with the folder they go to.
+    let mut clip_out: HashMap<u32, Arc<Progress>> = HashMap::new();
+    let mut clip_in: HashMap<u32, std::path::PathBuf> = HashMap::new();
+    let mut clip_image = crate::clipboard::ImageParts::default();
+    let mut clip_xfer = 0x8000_0000u32;
+    let clip_files = sync_clipboard && perms.file_transfer;
     let (mut tunnels, mut tunnel_rx) = Tunnels::new();
     let next_tunnel = Arc::new(AtomicU32::new(1));
     let mut listeners = Listeners::default();
@@ -339,6 +346,9 @@ async fn run(
                         tx.send(&m).await?;
                     }
                 } else {
+                    if let Msg::TransferDone { xfer, .. } = &m {
+                        clip_out.remove(xfer);
+                    }
                     tx.send(&m).await?;
                 }
             }
@@ -439,9 +449,38 @@ async fn run(
                     }
                 }
             },
-            Some(t) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
+            Some(c) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
+                use crate::clipboard::Content;
                 if clip_on.load(Ordering::Relaxed) {
-                    tx.send(&Msg::Clipboard(t)).await?
+                    match c {
+                        Content::Text(t) => tx.send(&Msg::Clipboard(t)).await?,
+                        Content::Image(png) => {
+                            let n = png.len().div_ceil(crate::clipboard::IMAGE_CHUNK);
+                            for (i, part) in png.chunks(crate::clipboard::IMAGE_CHUNK).enumerate() {
+                                tx.send(&Msg::ClipboardImage { png: part.to_vec(), more: i + 1 < n }).await?;
+                            }
+                        }
+                        Content::Files(paths) if clip_files => {
+                            let size = tokio::task::spawn_blocking({
+                                let paths = paths.clone();
+                                move || crate::clipboard::files_size(&paths, crate::clipboard::MAX_FILES)
+                            }).await?;
+                            if size > crate::clipboard::MAX_FILES {
+                                info!("copied files are too big to send");
+                            } else {
+                                // Only the newest copy is worth finishing.
+                                for p in clip_out.values() { p.cancel.store(true, Ordering::Relaxed) }
+                                clip_xfer = clip_xfer.wrapping_add(1).max(0x8000_0001);
+                                let xfer = clip_xfer;
+                                let p = Arc::new(Progress::default());
+                                clip_out.insert(xfer, p.clone());
+                                tx.send(&Msg::ClipboardFiles { xfer }).await?;
+                                let up_tx = up_tx.clone();
+                                tokio::task::spawn_blocking(move || files::send_many(xfer, &paths, &up_tx, &p));
+                            }
+                        }
+                        Content::Files(_) => {}
+                    }
                 }
             }
             _ = ping.tick(), if screen => {
@@ -526,12 +565,31 @@ async fn run(
                         }
                         emit(Event::Clipboard(t));
                     }
+                    Msg::ClipboardImage { png, more } => {
+                        if let Some(png) = clip_image.push(png, more) {
+                            if sync_clipboard && clip_on.load(Ordering::Relaxed) {
+                                crate::clipboard::set_content(crate::clipboard::Content::Image(png));
+                            }
+                        }
+                    }
+                    Msg::ClipboardFiles { xfer } => {
+                        if clip_files && clip_on.load(Ordering::Relaxed) {
+                            match crate::clipboard::new_files_dir() {
+                                Ok(dir) => {
+                                    for old in clip_in.drain().map(|(x, _)| x).collect::<Vec<_>>() { downloads.cancel(old) }
+                                    downloads.expect(xfer, dir.clone(), None);
+                                    clip_in.insert(xfer, dir);
+                                }
+                                Err(e) => warn!("no folder for copied files: {e}"),
+                            }
+                        }
+                    }
                     Msg::Chat(t) => emit(Event::Chat(t)),
                     Msg::Perms(p) => emit(Event::Perms(p)),
                     m @ (Msg::RootsList { .. } | Msg::DirEntries { .. } | Msg::FsOk { .. } | Msg::FsError { .. }) => emit(Event::Fs(m)),
                     Msg::FileError { xfer, msg } => {
                         // The other side can't take the rest of an upload.
-                        if let Some(p) = uploads.get(&xfer) {
+                        if let Some(p) = uploads.get(&xfer).or(clip_out.get(&xfer)) {
                             p.cancel.store(true, Ordering::Relaxed);
                         }
                         if let Some(p) = active.get(&xfer) {
@@ -546,7 +604,12 @@ async fn run(
                     }
                     m @ (Msg::FileStart { .. } | Msg::FileChunk { .. } | Msg::FileEnd { .. } | Msg::TransferDone { .. }) => {
                         if let Some((xfer, Received::Done { error, .. })) = downloads.handle(m) {
-                            if let Some(p) = active.remove(&xfer) {
+                            if let Some(dir) = clip_in.remove(&xfer) {
+                                match error {
+                                    Some(e) => info!("copied files from the other side failed: {e}"),
+                                    None => crate::clipboard::set_content(crate::clipboard::Content::Files(crate::clipboard::files_in(&dir))),
+                                }
+                            } else if let Some(p) = active.remove(&xfer) {
                                 emit(report(xfer, &p, true, error));
                             }
                         }

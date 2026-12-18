@@ -531,6 +531,20 @@ pub enum Msg {
     /// Host -> controller: the pointer or the window in front is now on
     /// this display (sent once per move, only when asked with `SetFollow`).
     FollowDisplay(u8),
+    /// Both ways: a picture the sender copied, as PNG, in pieces of at most
+    /// 768 KiB; `more` is false on the last piece.
+    ClipboardImage {
+        png: Vec<u8>,
+        more: bool,
+    },
+    /// Both ways: the files and folders the sender copied follow as
+    /// transfer `xfer` (FileStart, FileChunk, FileEnd, TransferDone, paths
+    /// relative to each copied item's folder). The receiver writes them to a
+    /// new folder of its own and puts them on its clipboard, ready to paste.
+    /// It doesn't answer with TransferDone.
+    ClipboardFiles {
+        xfer: u32,
+    },
 }
 
 /// Sound in sessions: Opus at this rate, in frames of this many samples per channel.

@@ -106,7 +106,18 @@ pub struct Progress {
 /// (paths relative to `path`'s parent, with `/` separators), then
 /// TransferDone. Blocking: run it on a blocking thread.
 pub fn send_tree(xfer: u32, path: &Path, tx: &mpsc::Sender<Msg>, progress: &Progress) {
-    let result = (|| -> Result<(), String> {
+    send_many(xfer, &[path.to_path_buf()], tx, progress)
+}
+
+/// Like `send_tree`, for several files and folders in one transfer (copied
+/// files on the clipboard), each relative to its own parent folder.
+pub fn send_many(xfer: u32, paths: &[PathBuf], tx: &mpsc::Sender<Msg>, progress: &Progress) {
+    let result = paths.iter().try_for_each(|p| send_one(xfer, p, tx, progress));
+    let _ = tx.blocking_send(Msg::TransferDone { xfer, error: result.err() });
+}
+
+fn send_one(xfer: u32, path: &Path, tx: &mpsc::Sender<Msg>, progress: &Progress) -> Result<(), String> {
+    {
         let md = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new(""));
         let mut files = Vec::new();
@@ -147,8 +158,7 @@ pub fn send_tree(xfer: u32, path: &Path, tx: &mpsc::Sender<Msg>, progress: &Prog
             send(tx, Msg::FileEnd { xfer })?;
         }
         Ok(())
-    })();
-    let _ = tx.blocking_send(Msg::TransferDone { xfer, error: result.err() });
+    }
 }
 
 fn send(tx: &mpsc::Sender<Msg>, m: Msg) -> Result<(), String> {

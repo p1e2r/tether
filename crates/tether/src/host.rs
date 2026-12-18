@@ -340,6 +340,12 @@ async fn serve(
     let mut downloads: std::collections::HashMap<u32, std::sync::Arc<crate::files::Progress>> = Default::default();
     let mut uploads = crate::files::Receiver::default();
     let mut upload_failed = std::collections::HashSet::<u32>::new();
+    // Copied files from the controller being written, and where they go.
+    let mut clip_in = std::collections::HashMap::<u32, std::path::PathBuf>::new();
+    let mut clip_image = crate::clipboard::ImageParts::default();
+    // Our own transfer numbers for copied files sent the other way; the
+    // controller numbers its own from 1.
+    let mut clip_xfer = 0xC000_0000u32;
     let (mut tunnels, mut tunnel_rx) = crate::tunnel::Tunnels::new();
     // Show something about this session in the connection window.
     let flag = |f: &dyn Fn(&mut crate::core::Incoming)| {
@@ -458,8 +464,41 @@ async fn serve(
                     }
                     tx.send(&m).await?
                 }
-                Some(t) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
-                    if live.lock().unwrap().clipboard { tx.send(&Msg::Clipboard(t)).await? }
+                Some(c) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
+                    use crate::clipboard::Content;
+                    let perms = *live.lock().unwrap();
+                    if perms.clipboard {
+                        match c {
+                            Content::Text(t) => tx.send(&Msg::Clipboard(t)).await?,
+                            Content::Image(png) => {
+                                let n = png.len().div_ceil(crate::clipboard::IMAGE_CHUNK);
+                                for (i, part) in png.chunks(crate::clipboard::IMAGE_CHUNK).enumerate() {
+                                    tx.send(&Msg::ClipboardImage { png: part.to_vec(), more: i + 1 < n }).await?;
+                                }
+                            }
+                            Content::Files(paths) if perms.file_transfer => {
+                                let size = tokio::task::spawn_blocking({
+                                    let paths = paths.clone();
+                                    move || crate::clipboard::files_size(&paths, crate::clipboard::MAX_FILES)
+                                }).await?;
+                                if size > crate::clipboard::MAX_FILES {
+                                    info!("copied files are too big to send to {who}");
+                                } else {
+                                    clip_xfer = clip_xfer.wrapping_add(1).max(0xC000_0001);
+                                    let xfer = clip_xfer;
+                                    for p in &paths {
+                                        let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path: p.display().to_string(), size, upload: false }));
+                                    }
+                                    tx.send(&Msg::ClipboardFiles { xfer }).await?;
+                                    let progress = std::sync::Arc::new(crate::files::Progress::default());
+                                    downloads.insert(xfer, progress.clone());
+                                    let fs_tx = fs_tx.clone();
+                                    tokio::task::spawn_blocking(move || crate::files::send_many(xfer, &paths, &fs_tx, &progress));
+                                }
+                            }
+                            Content::Files(_) => {}
+                        }
+                    }
                 }
                 Some(ev) = tunnel_rx.recv() => {
                     use crate::tunnel::Ev;
@@ -681,6 +720,24 @@ async fn serve(
                             }
                         }
                         Msg::Clipboard(t) => if perms.clipboard { crate::clipboard::set(t) },
+                        Msg::ClipboardImage { png, more } => {
+                            if let Some(png) = clip_image.push(png, more) {
+                                if perms.clipboard { crate::clipboard::set_content(crate::clipboard::Content::Image(png)) }
+                            }
+                        }
+                        Msg::ClipboardFiles { xfer } if perms.clipboard && perms.file_transfer => {
+                            match crate::clipboard::new_files_dir() {
+                                Ok(dir) => {
+                                    info!("{who} copied files; writing them to {}", dir.display());
+                                    // Only the newest copy counts.
+                                    for old in clip_in.drain().map(|(x, _)| x).collect::<Vec<_>>() { uploads.cancel(old) }
+                                    uploads.expect(xfer, dir.clone(), None);
+                                    clip_in.insert(xfer, dir);
+                                }
+                                Err(e) => warn!("no folder for copied files: {e}"),
+                            }
+                        }
+                        Msg::ClipboardFiles { .. } => {}
                         Msg::Chat(t) => if perms.chat() {
                             info!("chat from {who}: {t}");
                             let mut st = core.state.lock().unwrap();
@@ -736,7 +793,14 @@ async fn serve(
                                 match r {
                                     crate::files::Received::Done { error, .. } => {
                                         upload_failed.remove(&xfer);
-                                        tx.send(&Msg::TransferDone { xfer, error }).await?;
+                                        if let Some(dir) = clip_in.remove(&xfer) {
+                                            match error {
+                                                Some(e) => info!("copied files from {who} failed: {e}"),
+                                                None => crate::clipboard::set_content(crate::clipboard::Content::Files(crate::clipboard::files_in(&dir))),
+                                            }
+                                        } else {
+                                            tx.send(&Msg::TransferDone { xfer, error }).await?;
+                                        }
                                     }
                                     crate::files::Received::Progress => {
                                         if let Some(e) = uploads.error(xfer) {
