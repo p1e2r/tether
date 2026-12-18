@@ -158,6 +158,17 @@ pub struct DisplayInfo {
     pub primary: bool,
 }
 
+/// How the screen is sent. New codecs go at the end.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoCodec {
+    /// Changed rectangles as JPEG tiles (`Msg::Frame`). Every app and the
+    /// web client understand it.
+    #[default]
+    Jpeg,
+    /// H.264 (`Msg::Video`), whole pictures, 4:2:0.
+    H264,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tile {
     pub x: u16,
@@ -478,6 +489,24 @@ pub enum Msg {
     /// Both ways during a voice call: one Opus packet of microphone sound
     /// (48 kHz, stereo, 20 ms).
     Voice(Vec<u8>),
+
+    // ---- round 9 ----
+    /// Controller -> host: send the screen with this codec from now on. The
+    /// host starts with a key frame, and falls back to `Jpeg` tiles when it
+    /// can't (or while it records the session itself).
+    SetCodec(VideoCodec),
+    /// Host -> controller: one compressed picture of the whole display,
+    /// acknowledged with `FrameAck` like `Frame`. `width` and `height` are the
+    /// display's; the coded picture may be a pixel bigger (even sizes).
+    Video {
+        seq: u32,
+        display: u8,
+        width: u32,
+        height: u32,
+        codec: VideoCodec,
+        key: bool,
+        data: Vec<u8>,
+    },
 }
 
 /// Sound in sessions: Opus at this rate, in frames of this many samples per channel.

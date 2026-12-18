@@ -15,12 +15,12 @@ use std::{
 };
 use tether_proto::{
     crypto,
-    msg::{DisplayInfo, HostInfo, Msg, Permissions, RemoteAction, SessionKind},
+    msg::{DisplayInfo, HostInfo, Msg, Permissions, RemoteAction, SessionKind, VideoCodec},
     rendezvous::ConnectResult,
     transport,
 };
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{info, warn};
 
 /// A decoded rectangle of the remote screen (RGBA).
 pub struct Patch {
@@ -304,6 +304,14 @@ async fn run(
     let mut voice: Option<crate::audio::Voice> = None;
     let mut rec: Option<crate::recording::Recorder> = None;
     let mut asked_full = std::time::Instant::now();
+    // The screen as H.264 unless JPEG tiles were chosen; recordings hold
+    // JPEG tiles, so recording switches back to them.
+    let want_codec = cfg.codec.codec();
+    if screen && want_codec != VideoCodec::Jpeg {
+        tx.send(&Msg::SetCodec(want_codec)).await?;
+    }
+    let mut h264: Option<crate::video::Decoder> = None;
+    let mut asked_key = std::time::Instant::now() - Duration::from_secs(10);
     let report = |xfer: u32, p: &Progress, done: bool, error: Option<String>| Event::Transfer {
         xfer,
         file: p.file.lock().unwrap().clone(),
@@ -331,6 +339,9 @@ async fn run(
                         Ok(r) => {
                             info!("recording to {}", r.path().display());
                             tx.send(&Msg::Recording { on: true, file: r.file_name(), seconds: 0 }).await?;
+                            if want_codec != VideoCodec::Jpeg {
+                                tx.send(&Msg::SetCodec(VideoCodec::Jpeg)).await?;
+                            }
                             // The recording starts with a full picture.
                             tx.send(&Msg::Refresh).await?;
                             asked_full = std::time::Instant::now();
@@ -343,6 +354,9 @@ async fn run(
                     if let Some(r) = rec.take() {
                         let (file, seconds) = stop_recording(r);
                         tx.send(&Msg::Recording { on: false, file: file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), seconds }).await?;
+                        if want_codec != VideoCodec::Jpeg {
+                            tx.send(&Msg::SetCodec(want_codec)).await?;
+                        }
                         emit(Event::Recording { on: false, file: Some(file), error: None });
                     }
                 }
@@ -440,6 +454,55 @@ async fn run(
                         let patches = tokio::task::spawn_blocking(move || decode_tiles(tiles)).await?;
                         tx.send(&Msg::FrameAck { seq }).await?;
                         emit(Event::Frame { size: (width as usize, height as usize), full, patches, bytes });
+                    }
+                    Msg::Video { seq, width, height, codec: VideoCodec::H264, key, data, .. } => {
+                        if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) || rec.is_some() {
+                            tx.send(&Msg::FrameAck { seq }).await?;
+                            continue;
+                        }
+                        if h264.is_none() && !key {
+                            // Joined mid-stream (or after an error): wait for a key frame.
+                            tx.send(&Msg::FrameAck { seq }).await?;
+                            if asked_key.elapsed() > Duration::from_secs(1) {
+                                tx.send(&Msg::Refresh).await?;
+                                asked_key = std::time::Instant::now();
+                            }
+                            continue;
+                        }
+                        let dec = match h264.take() {
+                            Some(d) => d,
+                            None => match crate::video::Decoder::new() {
+                                Ok(d) => d,
+                                Err(err) => {
+                                    // Can't decode here: ask for JPEG tiles.
+                                    warn!("{err:#}");
+                                    tx.send(&Msg::SetCodec(VideoCodec::Jpeg)).await?;
+                                    tx.send(&Msg::FrameAck { seq }).await?;
+                                    continue;
+                                }
+                            },
+                        };
+                        let bytes = data.len();
+                        let (w, h) = (width as usize, height as usize);
+                        let (dec, out) = tokio::task::spawn_blocking(move || {
+                            let mut dec = dec;
+                            let out = dec.decode(&data, w, h);
+                            (dec, out)
+                        })
+                        .await?;
+                        tx.send(&Msg::FrameAck { seq }).await?;
+                        match out {
+                            Ok(Some(rgba)) => {
+                                h264 = Some(dec);
+                                emit(Event::Frame { size: (w, h), full: true, patches: vec![Patch { x: 0, y: 0, w, h, rgba }], bytes });
+                            }
+                            Ok(None) => h264 = Some(dec),
+                            Err(err) => {
+                                warn!("{err:#}");
+                                tx.send(&Msg::Refresh).await?;
+                                asked_key = std::time::Instant::now();
+                            }
+                        }
                     }
                     Msg::Cursor { x, y, .. } => emit(Event::Cursor { x, y }),
                     Msg::Clipboard(t) => {

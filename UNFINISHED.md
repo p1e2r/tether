@@ -663,6 +663,21 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
       behind a Cloudflare tunnel gets no UDP: set `TETHER_STUN_ADDR` to a
       reachable `host:port` or leave punching to fail over to the relay.
       Older apps keep using the relay.
+- [x] H.264 video (one of RustDesk's codecs), built from Cisco's OpenH264
+      source (BSD-2, C++, about the only part of the app that isn't Rust).
+      Settings › Display › Codec: Auto (H.264), H.264 or JPEG tiles. The
+      host encodes the whole screen with OpenH264's screen-content mode at a
+      bitrate set from the quality and fps, and falls back to JPEG tiles for
+      the rest of the session if the encoder fails. Recordings, the web
+      client and older apps use JPEG tiles. Tested with unit tests (odd
+      sizes, colours, key frames) and live on Linux (H.264 and JPEG, same
+      picture). Not done: VP8, VP9, AV1 and H.265, hardware encoding,
+      adaptive bitrate, 4:4:4, and a codec choice inside the session. AV1
+      (rav1e) was tried and dropped: it held 3 to 4 frames back even in
+      low-latency mode. Patents: H.264 is covered by patents in some
+      countries. Cisco pays the licence only for its own prebuilt binary,
+      and this build compiles the source, so check this before shipping
+      builds commercially where that matters.
 
 ## Known gaps
 

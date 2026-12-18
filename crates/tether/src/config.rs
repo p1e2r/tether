@@ -55,6 +55,9 @@ pub struct Config {
     /// Image quality new sessions start with.
     #[serde(default)]
     pub quality: Quality,
+    /// How the other computer sends its screen to this one.
+    #[serde(default)]
+    pub codec: CodecPref,
     /// Let computers on the local network connect by IP address, without the server.
     #[serde(default)]
     pub direct_access: bool,
@@ -128,6 +131,34 @@ impl Quality {
             Quality::Best => "Good image quality",
             Quality::Balanced => "Balanced",
             Quality::Fast => "Optimize reaction time",
+        }
+    }
+}
+
+/// RustDesk's "Codec" choice: Auto picks H.264 (tether has no VP8, VP9 or
+/// AV1 yet); JPEG tiles is what the web client and older apps use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodecPref {
+    #[default]
+    Auto,
+    H264,
+    Jpeg,
+}
+
+impl CodecPref {
+    pub const ALL: [CodecPref; 3] = [CodecPref::Auto, CodecPref::H264, CodecPref::Jpeg];
+    pub fn label(self) -> &'static str {
+        match self {
+            CodecPref::Auto => "Auto",
+            CodecPref::H264 => "H.264",
+            CodecPref::Jpeg => "JPEG tiles",
+        }
+    }
+    pub fn codec(self) -> tether_proto::msg::VideoCodec {
+        match self {
+            CodecPref::Auto | CodecPref::H264 => tether_proto::msg::VideoCodec::H264,
+            CodecPref::Jpeg => tether_proto::msg::VideoCodec::Jpeg,
         }
     }
 }
@@ -351,6 +382,7 @@ impl Config {
                 book: Vec::new(),
                 tags: Vec::new(),
                 quality: Quality::default(),
+                codec: CodecPref::default(),
                 last_id: None,
                 provision: ProvisionConfig::default(),
                 provision_key: None,

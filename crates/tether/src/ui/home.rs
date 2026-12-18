@@ -2127,6 +2127,17 @@ impl MainWindow {
                         },
                     )));
                 }
+                let mut codec = Self::card(t, "Codec");
+                for (n, c) in crate::config::CodecPref::ALL.into_iter().enumerate() {
+                    codec = codec.child(radio(t, ("codec", n), c.label(), cfg.codec == c).disabled(locked).on_change(cx.listener(
+                        move |this, _: &bool, _, cx| {
+                            this.core.update_cfg(|cf| cf.codec = c);
+                            cx.notify();
+                        },
+                    )));
+                }
+                codec = codec.child(muted("How other computers send their screen to this one. H.264 uses much less data than JPEG tiles; Auto uses it when the other computer has it. Recording a session switches to JPEG tiles for the recording. New sessions use this.".into()));
+                body = body.child(codec);
                 if m.max_quality.is_some() || m.max_fps.is_some() {
                     let (q, f) = cfg.quality_cap();
                     card = card.child(muted(format!("People connecting to this computer get at most {q}% quality and {f} frames a second.")));

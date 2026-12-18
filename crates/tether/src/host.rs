@@ -517,6 +517,9 @@ async fn serve(
                             ctl.fps.store(fps.min(max_fps) as u32, Ordering::Relaxed);
                         }
                         Msg::Refresh => ctl.force_full.store(true, Ordering::Release),
+                        // A recording here keeps JPEG tiles, which is what
+                        // the recording file holds.
+                        Msg::SetCodec(c) => ctl.set_codec(if rec.is_some() { tether_proto::msg::VideoCodec::Jpeg } else { c }),
                         m @ (Msg::MouseMove { .. } | Msg::MouseButton { .. } | Msg::Scroll { .. } | Msg::Key { .. } | Msg::Text(_)) => {
                             if perms.input {
                                 if let Some(inj) = &injector { inj.send(m) }

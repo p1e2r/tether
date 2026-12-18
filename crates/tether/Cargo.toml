@@ -25,6 +25,8 @@ xcap = "0.10"
 enigo = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 jpeg-encoder = "0.7"
+# H.264 for the screen, built from OpenH264's source (BSD-2-Clause).
+openh264 = "0.9"
 dirs = "6"
 whoami = "1"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }

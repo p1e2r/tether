@@ -5,7 +5,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
-use tether_proto::msg::{DisplayInfo, Msg, Tile};
+use tether_proto::msg::{DisplayInfo, Msg, Tile, VideoCodec};
 use tokio::sync::mpsc;
 use tracing::warn;
 
@@ -44,6 +44,9 @@ pub struct Control {
     pub in_flight: AtomicI32,
     pub stop: AtomicBool,
     pub geometry: Mutex<Geometry>,
+    /// What the controller asked for (`VideoCodec as u32`); JPEG tiles
+    /// unless it asked for H.264.
+    pub codec: AtomicU32,
 }
 
 impl Control {
@@ -56,8 +59,26 @@ impl Control {
             in_flight: AtomicI32::new(0),
             stop: AtomicBool::new(false),
             geometry: Mutex::new(Geometry::default()),
+            codec: AtomicU32::new(0),
         })
     }
+    pub fn set_codec(&self, c: VideoCodec) {
+        let n = match c {
+            VideoCodec::Jpeg => 0,
+            VideoCodec::H264 => 1,
+        };
+        if self.codec.swap(n, Ordering::AcqRel) != n {
+            self.force_full.store(true, Ordering::Release);
+        }
+    }
+
+    fn codec(&self) -> VideoCodec {
+        match self.codec.load(Ordering::Acquire) {
+            1 => VideoCodec::H264,
+            _ => VideoCodec::Jpeg,
+        }
+    }
+
     pub fn ack(&self) {
         let v = self.in_flight.fetch_sub(1, Ordering::AcqRel);
         if v <= 0 {
@@ -112,6 +133,10 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
     // Where the mouse pointer is, for "show remote cursor" over there.
     let pointer = enigo::Enigo::new(&enigo::Settings::default()).map_err(|e| warn!("pointer position: {e}")).ok();
     let mut last_cursor: Option<(u32, i32, i32, bool)> = None;
+    // H.264 encoder for the current size, quality and frame rate.
+    let mut h264: Option<(u32, u32, u8, u32, crate::video::Encoder)> = None;
+    let mut h264_again = false;
+    let mut h264_failed = false;
     while !ctl.stop.load(Ordering::Acquire) {
         let started = Instant::now();
         let fps = ctl.fps.load(Ordering::Relaxed).clamp(1, 60);
@@ -176,7 +201,46 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
         let full = ctl.force_full.swap(false, Ordering::AcqRel)
             || !matches!(&prev, Some((pi, p)) if *pi == idx as u32 && p.dimensions() == (w, h));
         let rects = if full { vec![(0, 0, w, h)] } else { changed_rects(&prev.as_ref().unwrap().1, &img) };
-        if !rects.is_empty() {
+        let codec = if h264_failed { VideoCodec::Jpeg } else { ctl.codec() };
+        if codec == VideoCodec::H264 && (!rects.is_empty() || h264_again) {
+            let fps = fps as u32;
+            let fresh = !matches!(&h264, Some((ew, eh, q, f, _)) if (*ew, *eh, *q, *f) == (w, h, quality, fps));
+            if fresh {
+                h264 = match crate::video::Encoder::new(w as usize, h as usize, quality, fps) {
+                    Ok(e) => Some((w, h, quality, fps, e)),
+                    Err(e) => {
+                        warn!("H.264: {e:#}, sending JPEG tiles");
+                        h264_failed = true;
+                        ctl.force_full.store(true, Ordering::Release);
+                        None
+                    }
+                };
+            }
+            if let Some((_, _, _, _, enc)) = h264.as_mut() {
+                let yuv = crate::video::Yuv::from_rgba(img.as_raw(), w as usize, h as usize);
+                match enc.encode(&yuv, full || fresh) {
+                    Ok(Some((data, key))) => {
+                        h264_again = false;
+                        seq = seq.wrapping_add(1);
+                        ctl.in_flight.fetch_add(1, Ordering::AcqRel);
+                        let msg = Msg::Video { seq, display: idx as u8, width: w, height: h, codec, key, data };
+                        if out.blocking_send(msg).is_err() {
+                            break;
+                        }
+                    }
+                    // Nothing came out: code the picture again next time,
+                    // even if the screen doesn't change.
+                    Ok(None) => h264_again = true,
+                    Err(e) => {
+                        warn!("{e:#}, sending JPEG tiles");
+                        h264 = None;
+                        h264_failed = true;
+                        ctl.force_full.store(true, Ordering::Release);
+                    }
+                }
+            }
+        } else if codec == VideoCodec::Jpeg && !rects.is_empty() {
+            h264 = None;
             let tiles: Vec<Tile> = rects
                 .into_iter()
                 .filter_map(|(x, y, rw, rh)| {
