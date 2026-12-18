@@ -152,6 +152,33 @@ download have them, see [Web client](#web-client)). A relay node takes
 | `TETHER_BLOCKLIST` | A text file of IP addresses and ranges to refuse (`203.0.113.7`, `198.51.100.0/24`, `2001:db8::/32`, one a line, `#` comments). The rendezvous, the relay and the STUN port drop them. Read again within 10 seconds of a change. Works on relay nodes too. |
 | `TETHER_ALWAYS_USE_RELAY` | `Y`: never help two devices connect directly (no STUN port, no addresses, no hole punching), so every session goes through a relay. Direct LAN connections the apps make on their own are a strategy setting ("direct LAN"). |
 
+Server commands (like RustDesk's `rustdesk-utils`). They work on the data
+folder (`TETHER_DATA`) without starting the server, and can run while it
+runs; in Docker, `docker compose exec tetherd tetherd doctor`. Each change
+goes in the audit log.
+
+- `tetherd set-password <user> [password]`: set a user's password and end
+  their console sessions. Without a password, a random one is made and
+  printed, and they choose their own at the next login; `-` reads it from
+  stdin (a password typed on the command line stays in the shell history).
+  Not for LDAP users.
+- `tetherd reset-2fa <user>`: turn off the user's authenticator and its
+  recovery codes (if two-step verification is required for them, they set
+  it up again at the next login).
+- `tetherd reset-email-verification <user>`: turn off the user's emailed
+  login codes (says so when the server requires them for everyone).
+- `tetherd genkeypair`: print a new key pair for signing custom clients'
+  settings (put the secret in `<data>/provision_key` before the first start
+  to use it). `tetherd validatekeypair [secret [public]]` checks the stored
+  `provision_key` (or the given pair) and prints its public key and
+  fingerprint.
+- `tetherd doctor`: checks the data folder is writable, the database opens
+  and passes SQLite's integrity check, there's an admin, the keys are valid,
+  the TCP and UDP ports are free (or in use by the running server), the
+  public address is set and HTTPS, and email is set up; one line each, exit
+  code 1 if something is broken.
+- `tetherd help`: the list.
+
 Direct connections: the server also answers on UDP port 21800 so two devices
 behind home routers can find a direct path to each other (NAT hole punching).
 When that works, the picture and input skip the relay; when it doesn't, the

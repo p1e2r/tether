@@ -17,6 +17,7 @@ mod adminroles;
 mod api;
 mod assign;
 mod auth;
+mod cli;
 mod db;
 mod geo;
 mod stun;
@@ -264,10 +265,15 @@ async fn main() -> anyhow::Result<()> {
         "relay" => return relays::run_node().await,
         "" | "server" => {}
         "-h" | "--help" | "help" => {
-            println!("tetherd {}\n\nUsage:\n  tetherd           the server (rendezvous, relay, web console, API)\n  tetherd relay     a relay node (needs TETHER_RELAY_KEY and TETHER_SERVER)\n\nSee the README for the environment variables.", env!("CARGO_PKG_VERSION"));
+            println!("tetherd {}\n\n{}", env!("CARGO_PKG_VERSION"), cli::HELP);
             return Ok(());
         }
-        other => anyhow::bail!("unknown mode {other:?}: use `tetherd` or `tetherd relay`"),
+        c if cli::is_command(c) => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let code = tokio::task::spawn_blocking(move || cli::run(&mode, &args)).await??;
+            std::process::exit(code);
+        }
+        other => anyhow::bail!("unknown command {other:?}; see `tetherd help`"),
     }
     let cfg = load_config()?;
     let db = db::Db::open(&cfg.data_dir.join("tether.db"))?;

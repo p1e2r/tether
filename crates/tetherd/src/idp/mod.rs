@@ -87,9 +87,14 @@ pub fn save_ldap(st: &AppState, c: &ldap::Config, password: Option<&str>) -> any
 }
 
 pub fn smtp_config(st: &AppState) -> mail::SmtpConfig {
-    let mut c: mail::SmtpConfig = st.db.setting(SMTP_KEY).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
-    c.password = st.db.setting(SMTP_SECRET).ok().flatten().unwrap_or_default();
-    c.client_secret = st.db.setting(SMTP_CLIENT_SECRET).ok().flatten().unwrap_or_default();
+    smtp_config_db(&st.db)
+}
+
+/// The SMTP settings straight from a database (`tetherd doctor`).
+pub fn smtp_config_db(db: &crate::db::Db) -> mail::SmtpConfig {
+    let mut c: mail::SmtpConfig = db.setting(SMTP_KEY).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    c.password = db.setting(SMTP_SECRET).ok().flatten().unwrap_or_default();
+    c.client_secret = db.setting(SMTP_CLIENT_SECRET).ok().flatten().unwrap_or_default();
     c
 }
 
@@ -117,7 +122,15 @@ pub fn set_email_login_required(st: &AppState, on: bool) -> anyhow::Result<()> {
 
 /// The console's own setting for its public address, if set.
 pub fn public_url_setting(st: &AppState) -> String {
-    st.db.setting(PUBLIC_URL).ok().flatten().unwrap_or_default()
+    public_url_setting_db(&st.db)
+}
+
+pub fn public_url_setting_db(db: &crate::db::Db) -> String {
+    db.setting(PUBLIC_URL).ok().flatten().unwrap_or_default()
+}
+
+pub fn email_login_required_db(db: &crate::db::Db) -> bool {
+    db.setting(EMAIL_REQUIRED).ok().flatten().as_deref() == Some("1")
 }
 
 pub fn set_public_url(st: &AppState, url: &str) -> anyhow::Result<()> {
