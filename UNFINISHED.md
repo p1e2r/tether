@@ -687,7 +687,7 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
   resolutions of the display shown; picking one changes it over there, and
   the host puts the old size back when the session ends. Linux (X11 RandR)
   tested live; Windows (ChangeDisplaySettingsEx, temporary) compiles but
-  isn't run; macOS (Core Graphics display modes) only builds in CI. Not
+  isn't run; macOS (Core Graphics display modes) only builds in CI. Also
   in the display menu: Custom quality (image quality and fps), Codec
   (Auto, H.264, JPEG tiles) for this session, and Full screen. Not done
   yet: custom scale,
