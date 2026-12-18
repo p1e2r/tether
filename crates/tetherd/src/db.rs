@@ -104,6 +104,8 @@ pub struct User {
     pub source: String,
     /// Full name from the directory or the sign-in provider.
     pub display_name: String,
+    /// An admin requires two-step verification for this user.
+    pub require_2fa: bool,
 }
 
 impl User {
@@ -112,6 +114,11 @@ impl User {
     }
     pub fn has_2fa(&self) -> bool {
         self.totp_secret.is_some()
+    }
+    /// Two-step verification is required and not set up yet: the console
+    /// shows only the setup until it is, and the app can't log in.
+    pub fn needs_2fa_setup(&self) -> bool {
+        self.require_2fa && !self.has_2fa()
     }
     /// The account has a password kept by this server (not LDAP or SSO only).
     pub fn has_password(&self) -> bool {
@@ -265,7 +272,7 @@ pub(crate) fn device_row(r: &Row) -> rusqlite::Result<Device> {
     })
 }
 
-pub(crate) const USER_COLS: &str = "id, name, role, disabled, must_change, pw_hash, totp_secret, totp_last_step, created, last_login, group_id, email, email_verified, email_login, source, display_name";
+pub(crate) const USER_COLS: &str = "id, name, role, disabled, must_change, pw_hash, totp_secret, totp_last_step, created, last_login, group_id, email, email_verified, email_login, source, display_name, require_2fa";
 
 pub(crate) fn user_row(r: &Row) -> rusqlite::Result<User> {
     Ok(User {
@@ -285,6 +292,7 @@ pub(crate) fn user_row(r: &Row) -> rusqlite::Result<User> {
         email_login: r.get::<_, i64>(13)? != 0,
         source: r.get(14)?,
         display_name: r.get(15)?,
+        require_2fa: r.get::<_, i64>(16)? != 0,
     })
 }
 
@@ -764,6 +772,18 @@ impl Db {
         let ids = stmt.query_map([device_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
         c.execute("DELETE FROM tokens WHERE kind='device' AND device_id=?1", [device_id])?;
         Ok(ids)
+    }
+
+    /// Logs every app out of a user's account: their device logins go.
+    pub fn delete_user_device_tokens(&self, user_id: i64) -> Result<usize> {
+        let c = self.0.lock().unwrap();
+        Ok(c.execute("DELETE FROM tokens WHERE kind='device' AND user_id=?1", [user_id])?)
+    }
+
+    pub fn set_require_2fa(&self, user_id: i64, on: bool) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE users SET require_2fa=?2 WHERE id=?1", params![user_id, on as i64])?;
+        Ok(())
     }
 
     pub fn delete_token(&self, id: i64) -> Result<()> {

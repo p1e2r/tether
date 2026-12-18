@@ -35,6 +35,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/audit", get(audit))
         .route("/api/devices/{id}/strategy", get(device_strategy))
         .route("/api/users/{id}", post(update_user))
+        .route("/api/users/{id}/logout", post(force_logout))
         .route("/api/user-groups", get(user_groups).post(create_user_group))
         .route("/api/user-groups/{id}", get(user_group).post(update_user_group).delete(delete_user_group))
         .route("/api/user-groups/{id}/members", post(user_group_members))
@@ -364,11 +365,25 @@ async fn device_strategy(State(st): State<Shared>, u: ApiUser, Path(id): Path<St
 struct UserUpdate {
     /// User group id.
     group: Option<i64>,
+    /// Require two-step verification.
+    require_2fa: Option<bool>,
+}
+
+async fn force_logout(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match actions::force_logout(&st, &u.actor(), id) {
+        Ok(apps) => Json(json!({ "ok": true, "apps_logged_out": apps })).into_response(),
+        Err(m) => refused(m),
+    }
 }
 
 async fn update_user(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<UserUpdate>) -> Response {
     if let Some(g) = b.group {
         if let Err(m) = policy::move_users(&st, &u.actor(), &[id], g) {
+            return refused(m);
+        }
+    }
+    if let Some(on) = b.require_2fa {
+        if let Err(m) = actions::set_require_2fa(&st, &u.actor(), id, on) {
             return refused(m);
         }
     }

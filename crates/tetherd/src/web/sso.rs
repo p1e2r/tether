@@ -284,6 +284,10 @@ pub fn device_done(st: &Shared, hash: &str, u: &crate::db::User, https: bool) ->
         let _ = st.db.finish_device_login(hash, Err(login::MUST_CHANGE));
         return html_status(StatusCode::UNAUTHORIZED, message("Change your password first", "lock", Some(false), login::MUST_CHANGE, Some(("/login", "Log in to the console"))));
     }
+    if u.needs_2fa_setup() {
+        let _ = st.db.finish_device_login(hash, Err(login::MUST_2FA));
+        return html_status(StatusCode::UNAUTHORIZED, message("Set up two-step verification first", "shield", Some(false), login::MUST_2FA, Some(("/login", "Log in to the console"))));
+    }
     match st.db.finish_device_login(hash, Ok(u.id)) {
         Ok(true) => {
             let (name, id) = dl.map(|d| (d.device_name, d.device_id)).unwrap_or_default();

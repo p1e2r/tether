@@ -646,7 +646,7 @@ pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                 dl.kv {
                     dt { "Role" } dd { (if u.is_admin() { "Admin" } else { "User" }) }
                     dt { "Status" } dd { (if u.disabled { "Disabled" } else if u.must_change { "Must change password at next login" } else { "Active" }) }
-                    dt { "Two-step" } dd { (if u.has_2fa() { "On" } else { "Off" }) }
+                    dt { "Two-step" } dd { (if u.has_2fa() { "On" } else { "Off" }) @if u.require_2fa { " (required)" } }
                     dt { "Created" } dd { (datetime(u.created)) }
                     dt { "Last login" } dd { (datetime(u.last_login)) }
                     dt { "Devices" } dd { @if devices.is_empty() { "-" } @for d in &devices { a href={ "/devices/" (d.id) } { (pretty_id(&d.id)) } " " } }
@@ -680,6 +680,23 @@ pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
             }
             div.card {
                 h3 { "Account" }
+                form method="post" action={ (base) "/require-2fa" } {
+                    (view::csrf(&c.csrf))
+                    input type="hidden" name="on" value=(if u.require_2fa { "0" } else { "1" });
+                    @if u.require_2fa {
+                        p.muted { "Two-step verification is required: they can't turn it off, and until it's set up the console shows only its setup and the app can't log in." }
+                        p { button.btn.outlined type="submit" { (icon("shield")) "Stop requiring two-step" } }
+                    } @else {
+                        p.muted { "Require two-step verification: at their next console login they must set it up before anything else." }
+                        p { button.btn.tonal type="submit" { (icon("shield")) "Require two-step" } }
+                    }
+                }
+                @if !me {
+                    p.muted { "Log out ends their console sessions and logs out every Tether app signed in to their account. Their API tokens keep working." }
+                    form method="post" action={ (base) "/logout" } data-confirm="Log this user out everywhere?" {
+                        (view::csrf(&c.csrf)) p { button.btn.outlined type="submit" { (icon("logout")) "Log out everywhere" } }
+                    }
+                }
                 @if u.has_2fa() {
                     p.muted { "If they lost their authenticator and recovery codes, turn two-step verification off; they can set it up again." }
                     form method="post" action={ (base) "/reset-2fa" } data-confirm="Turn off two-step verification for this user?" {
@@ -720,6 +737,11 @@ pub async fn user_action(State(st): State<Shared>, c: Console, Path((id, action)
             "role" => actions::set_role(&st2, &a, id, Role::parse(field(&f2, "role")).unwrap_or(Role::User)).map(|_| ("Role saved", false)),
             "password" => actions::reset_password(&st2, &a, id, field(&f2, "password")).map(|_| ("Password reset; they choose a new one at the next login", false)),
             "reset-2fa" => actions::reset_2fa(&st2, &a, id).map(|_| ("Two-step verification is off for this user", false)),
+            "require-2fa" => {
+                let on = field(&f2, "on") == "1";
+                actions::set_require_2fa(&st2, &a, id, on).map(|_| (if on { "Two-step verification is now required" } else { "Two-step verification is no longer required" }, false))
+            }
+            "logout" => actions::force_logout(&st2, &a, id).map(|_| ("Logged out everywhere", false)),
             "disable" => actions::set_user_disabled(&st2, &a, id, true).map(|_| ("User disabled", false)),
             "enable" => actions::set_user_disabled(&st2, &a, id, false).map(|_| ("User enabled", false)),
             "delete" => actions::delete_user(&st2, &a, id).map(|_| ("User deleted", true)),
@@ -1154,6 +1176,9 @@ fn two_step_card(st: &Shared, c: &Console) -> Markup {
                 }
             } @else {
                 p { span.chip { "Off" } }
+                @if c.user.require_2fa {
+                    p { strong { "Your admin requires two-step verification." } " Set it up to use the rest of the console and to log in from the app." }
+                }
                 p.muted { "Ask for a code from an authenticator app at every login, so a stolen password isn't enough." }
                 form method="post" action="/account/2fa-start" { (view::csrf(&c.csrf)) button.btn type="submit" { (icon("shield")) "Set up" } }
             }
@@ -1250,6 +1275,9 @@ pub async fn account_action(State(st): State<Shared>, c: Console, Path(action): 
         "2fa-off" | "recovery" => {
             if !c.user.has_2fa() {
                 return Redirect::to("/account").into_response();
+            }
+            if action == "2fa-off" && c.user.require_2fa {
+                return flash_to(&st, &c, false, "Your admin requires two-step verification, so it stays on", "/account");
             }
             let ok = if c.user.has_password() {
                 check_pw(field(&f, "password").to_string()).await.unwrap_or(false)

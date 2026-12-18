@@ -220,6 +220,34 @@ pub fn delete_user(st: &AppState, a: &Actor, id: i64) -> Res {
     Ok(())
 }
 
+/// Log a user out everywhere: console sessions, logged-in apps and live
+/// app logins, as RustDesk's "force logout". Their tokens for scripts stay.
+pub fn force_logout(st: &AppState, a: &Actor, id: i64) -> Res<usize> {
+    a.admin()?;
+    let u = target(st, id)?;
+    if u.id == a.user.id {
+        return Err("Use Log out on your own account page instead".into());
+    }
+    st.db.delete_web_sessions(id, None).map_err(internal)?;
+    let apps = st.db.delete_user_device_tokens(id).map_err(internal)?;
+    st.hub.drop_account(id, None);
+    a.audit(st, "user_force_logout", "", format!("{} ({apps} apps)", u.name));
+    crate::rendezvous::push_strategies(st);
+    Ok(apps)
+}
+
+/// Require two-step verification for a user (or stop requiring it).
+pub fn set_require_2fa(st: &AppState, a: &Actor, id: i64, on: bool) -> Res {
+    a.admin()?;
+    let u = target(st, id)?;
+    if u.require_2fa == on {
+        return Ok(());
+    }
+    st.db.set_require_2fa(id, on).map_err(internal)?;
+    a.audit(st, if on { "2fa_required" } else { "2fa_not_required" }, "", u.name.clone());
+    Ok(())
+}
+
 pub fn reset_2fa(st: &AppState, a: &Actor, id: i64) -> Res {
     a.admin()?;
     let u = target(st, id)?;
@@ -272,4 +300,40 @@ pub fn revoke_token(st: &AppState, a: &Actor, id: i64) -> Res {
     };
     a.audit(st, "token_revoke", t.device_id.as_deref().unwrap_or(""), what);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn force_logout_and_required_2fa() {
+        let st = crate::test_state();
+        let admin_id = st.db.create_user("boss", &auth::hash_password("Boss-pass-123"), Role::Admin, false).unwrap();
+        let uid = st.db.create_user("ana", &auth::hash_password("Ana-pass-1234"), Role::User, false).unwrap();
+        let admin = st.db.user(admin_id).unwrap().unwrap();
+        let a = Actor { user: &admin, ip: "127.0.0.1", via: "test" };
+
+        // Two app logins and a script token; logging out removes only the app logins.
+        for d in ["111", "222"] {
+            st.db.create_token(uid, TokenKind::Device, d, &auth::hash_token(d), "", None, Some(d)).unwrap();
+        }
+        st.db.create_token(uid, TokenKind::Api, "ci", &auth::hash_token("ci"), "", None, None).unwrap();
+        assert_eq!(force_logout(&st, &a, uid).unwrap(), 2);
+        assert!(st.db.check_token(&auth::hash_token("111"), TokenKind::Device).unwrap().is_none());
+        assert!(st.db.check_token(&auth::hash_token("ci"), TokenKind::Api).unwrap().is_some());
+        assert!(force_logout(&st, &a, admin_id).is_err(), "not yourself");
+
+        // Required two-step: the app login is refused until it's set up.
+        set_require_2fa(&st, &a, uid, true).unwrap();
+        assert!(st.db.user(uid).unwrap().unwrap().needs_2fa_setup());
+        match crate::login::full(&st, "ana", "Ana-pass-1234", None, "127.0.0.1", "test") {
+            crate::login::Outcome::Failed(m) => assert_eq!(m, crate::login::MUST_2FA),
+            _ => panic!("the login should be refused"),
+        }
+        st.db.set_totp(uid, Some("JBSWY3DPEHPK3PXP"), 0, &[]).unwrap();
+        assert!(!st.db.user(uid).unwrap().unwrap().needs_2fa_setup());
+        set_require_2fa(&st, &a, uid, false).unwrap();
+        assert!(!st.db.user(uid).unwrap().unwrap().require_2fa);
+    }
 }

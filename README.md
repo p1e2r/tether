@@ -152,8 +152,11 @@ Nobody can become admin just by opening the console first.
   passwords, login lockouts, disconnected sessions) and console actions, with
   search, dates and CSV export.
 - **Users** (admins): add users (they choose their own password at the first
-  login), change the role (admin or user), reset a password, turn off a
-  user's two-step verification, disable or delete.
+  login), change the role (admin or user), reset a password, require or turn
+  off a user's two-step verification, log a user out everywhere (console and
+  every logged-in app), disable or delete. A user who must use two-step
+  verification sees only its setup until it's on, and can't log in from the
+  app before that.
 - **Account**: change your password, set up two-step verification (any TOTP
   authenticator app; 10 one-time recovery codes), your email address and
   emailed login codes, linked sign-in methods (single sign-on accounts), API
@@ -453,7 +456,8 @@ devices and records).
 | `POST /api/sessions/{session}/kill` | disconnect one |
 | `GET /api/audit` | audit records, newest first; query `category` (`conn`, `file`, `tunnel`, `alarm`, `console`), `q`, `device`, `since`, `until` (Unix seconds), `limit`, `offset` |
 | `GET /api/devices/{id}/strategy` | the settings the device gets (all its strategies merged; the password only as `permanent_password_set`) |
-| `POST /api/users/{id}` | `{"group": id}` moves a user to a user group (admins) |
+| `POST /api/users/{id}` | `{"group": id}` moves a user to a user group; `{"require_2fa": true}` requires two-step verification (admins) |
+| `POST /api/users/{id}/logout` | logs a user out everywhere: console sessions and every logged-in app (admins) |
 | `GET/POST /api/user-groups`, `GET/POST/DELETE /api/user-groups/{id}` | user groups; `name`, `note`, `same_group` (members reach each other's devices), `member_role`, `strategy` (admins) |
 | `POST /api/user-groups/{id}/members` | `{"users": [id or name, ...]}` moves them in |
 | `GET/POST /api/device-groups`, `GET/POST/DELETE /api/device-groups/{id}` | device groups; `name`, `note`, `strategy` (admins) |

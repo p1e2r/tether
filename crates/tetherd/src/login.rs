@@ -335,8 +335,10 @@ pub fn full(st: &AppState, username: &str, pw: &str, code_in: Option<&str>, ip: 
     };
     match done {
         Outcome::Ok(u) if u.must_change => Outcome::Failed(MUST_CHANGE),
+        Outcome::Ok(u) if u.needs_2fa_setup() => Outcome::Failed(MUST_2FA),
         other => other,
     }
 }
 
+pub const MUST_2FA: &str = "Your admin requires two-step verification: log in to the web console once and set it up first";
 pub const MUST_CHANGE: &str = "Log in to the web console once and choose a new password first";

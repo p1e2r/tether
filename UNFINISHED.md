@@ -538,6 +538,19 @@ These were dropped because RustDesk doesn't have them:
 - Log out in the remote power menu (RustDesk has lock, restart and
   Ctrl+Alt+Del).
 
+Added from RustDesk Pro in round 7:
+
+- [x] Custom client direction: both ways, incoming only (just the ID and
+      password; it can't connect out) or outgoing only (nobody can connect to
+      it). The console sets it, the signed config carries it, the app hides
+      the side it doesn't use, and the server refuses sessions the wrong way.
+- [x] Force logout: an admin logs a user out of the console and every
+      logged-in app at once (console button and `POST /api/users/{id}/logout`).
+      API tokens for scripts keep working.
+- [x] Two-step verification required per user: until it's set up the
+      console shows only its setup, app and CLI logins are refused with a
+      message, and the user can't turn it off.
+
 Kept though RustDesk lacks them: the login lockout after wrong passwords
 (protects accounts), GitHub sign-in (asked for), and the CLI (tests use it).
 
