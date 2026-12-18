@@ -111,7 +111,7 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
       out). Add RustDesk Pro's smaller pieces: invite by email, force logout,
       2FA required per user, log retention, API token scopes, strategy on/off
       and duplicate, incoming-only client, IP/ID whitelist, `--assign`.
-- [ ] **Round 8, admin and session**: admin roles like RustDesk's, GeoIP
+- [x] **Round 8, admin and session**: admin roles like RustDesk's, GeoIP
       relay choice, voice call, switch sides, view options, tabs, connection
       notes.
 - [ ] **Round 9, media and platform**: NAT punching, video codecs, file and
