@@ -263,10 +263,8 @@ pub fn check_strategy(s: &Strategy) -> Res {
             return Err("Highest quality is 10 to 100".into());
         }
     }
-    if let Some(f) = s.max_fps {
-        if !(1..=60).contains(&f) {
-            return Err("Highest frame rate is 1 to 60".into());
-        }
+    if s.max_fps == Some(0) {
+        return Err("Highest frame rate is at least 1 frame a second".into());
     }
     if let Some(w) = &s.ip_whitelist {
         if w.len() > 500 {
@@ -573,4 +571,18 @@ fn ops_text(ops: &[BookOp]) -> String {
         };
     }
     format!("{} changes", ops.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_rate_cap_takes_any_positive_number() {
+        let with = |f| Strategy { max_fps: Some(f), ..Default::default() };
+        assert!(check_strategy(&with(0)).is_err());
+        for f in [1, 30, 240, 500, u16::MAX] {
+            assert!(check_strategy(&with(f)).is_ok(), "{f}");
+        }
+    }
 }

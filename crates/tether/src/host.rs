@@ -24,6 +24,8 @@ fn kind_refused(kind: SessionKind, p: Permissions) -> Option<&'static str> {
         SessionKind::Control | SessionKind::View if !p.view => Some("seeing the screen isn't allowed on this computer"),
         SessionKind::FileTransfer if !p.file_transfer => Some("file transfer isn't allowed on this computer"),
         SessionKind::Tunnel if !p.tunnel => Some("TCP tunnels aren't allowed on this computer"),
+        SessionKind::Terminal if !p.terminal => Some("the terminal isn't allowed on this computer"),
+        SessionKind::Camera if !p.camera => Some("the camera isn't allowed on this computer"),
         _ => None,
     }
 }

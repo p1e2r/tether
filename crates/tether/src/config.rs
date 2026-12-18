@@ -122,7 +122,7 @@ pub enum Quality {
 impl Quality {
     pub const ALL: [Quality; 3] = [Quality::Best, Quality::Balanced, Quality::Fast];
     /// JPEG quality and frames per second.
-    pub fn preset(self) -> (u8, u8) {
+    pub fn preset(self) -> (u8, u16) {
         match self {
             Quality::Fast => (35, 20),
             Quality::Balanced => (70, 30),
@@ -669,9 +669,10 @@ impl Config {
         self.managed.otp_length.map(usize::from).unwrap_or(6)
     }
 
-    /// Highest image quality and frame rate a session may ask for.
-    pub fn quality_cap(&self) -> (u8, u8) {
-        (self.managed.max_quality.unwrap_or(100), self.managed.max_fps.unwrap_or(60))
+    /// Highest image quality and frame rate a session may ask for. A
+    /// strategy's max_fps replaces the default ceiling, higher or lower.
+    pub fn quality_cap(&self) -> (u8, u16) {
+        (self.managed.max_quality.unwrap_or(100), self.managed.max_fps.unwrap_or(DEFAULT_MAX_FPS))
     }
 
     // --- the address book as a `Book` ----------------------------------------------
@@ -874,3 +875,6 @@ mod provision_tests {
         assert!(!f.locked() && f.provision_key.is_none());
     }
 }
+
+/// The frame rate a session may ask for when no strategy sets one.
+pub const DEFAULT_MAX_FPS: u16 = 240;

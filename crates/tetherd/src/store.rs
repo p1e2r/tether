@@ -135,13 +135,16 @@ fn perms_of(s: &str) -> Permissions {
     serde_json::from_value(v).unwrap_or(Permissions::NONE)
 }
 
-/// Permissions saved before privacy mode existed: a role or strategy that
-/// allowed the actions (lock, restart) allows privacy mode too.
+/// Permissions saved before a permission existed take it from an older one:
+/// privacy mode from the actions (lock, restart), the terminal from mouse
+/// and keyboard, the camera from seeing the screen.
 fn fill_privacy(v: &mut serde_json::Value) {
     if let Some(o) = v.as_object_mut() {
-        if !o.contains_key("privacy") {
-            let actions = o.get("actions").and_then(|a| a.as_bool()).unwrap_or(false);
-            o.insert("privacy".into(), actions.into());
+        for (new, from) in [("privacy", "actions"), ("terminal", "input"), ("camera", "view")] {
+            if !o.contains_key(new) {
+                let on = o.get(from).and_then(|a| a.as_bool()).unwrap_or(false);
+                o.insert(new.into(), on.into());
+            }
         }
     }
 }
@@ -159,7 +162,7 @@ mod privacy_tests {
     #[test]
     fn old_permissions_get_privacy_from_actions() {
         let full = r#"{"view":true,"input":true,"clipboard":true,"file_transfer":true,"tunnel":true,"chat":true,"audio":true,"actions":true,"recording":true}"#;
-        assert!(super::perms_of(full).privacy);
+        assert!(super::perms_of(full).privacy && super::perms_of(full).terminal && super::perms_of(full).camera);
         let view = r#"{"view":true,"input":false,"clipboard":false,"file_transfer":false,"tunnel":false,"chat":true,"audio":false,"actions":false,"recording":false}"#;
         assert!(!super::perms_of(view).privacy && super::perms_of(view).view);
         let s = super::strategy_of(&format!(r#"{{"perms":{full},"record_incoming":true}}"#));

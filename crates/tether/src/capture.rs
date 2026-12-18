@@ -142,11 +142,15 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
     let mut h264_failed = false;
     while !ctl.stop.load(Ordering::Acquire) {
         let started = Instant::now();
-        let fps = ctl.fps.load(Ordering::Relaxed).clamp(1, 60);
-        let interval = Duration::from_millis(1000 / fps as u64);
+        // The host already capped fps at its limit (240, or a strategy's).
+        let fps = ctl.fps.load(Ordering::Relaxed).max(1);
+        let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
+        // More frames may be on their way at high rates, so a link with some
+        // delay isn't held to a handful a second.
+        let max_in_flight = ((fps / 30) as i32).max(MAX_IN_FLIGHT);
 
         // Flow control: don't flood a slow link.
-        if ctl.in_flight.load(Ordering::Acquire) >= MAX_IN_FLIGHT {
+        if ctl.in_flight.load(Ordering::Acquire) >= max_in_flight {
             let since = *ack_wait_since.get_or_insert_with(Instant::now);
             if since.elapsed() < Duration::from_secs(3) {
                 std::thread::sleep(Duration::from_millis(4));
@@ -271,6 +275,8 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
             }
         }
         prev = Some((idx as u32, img));
+        // A frame clock: the next frame is due one interval after this one
+        // started, so the time spent capturing doesn't slow the rate.
         if let Some(rest) = interval.checked_sub(started.elapsed()) {
             std::thread::sleep(rest);
         }

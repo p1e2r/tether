@@ -94,9 +94,9 @@ pub struct Session {
     /// computer as keystrokes, then Enter.
     os_password: bool,
     /// Custom image quality and frames per second, when picked over the presets.
-    custom_quality: Option<(u8, u8)>,
+    custom_quality: Option<(u8, u16)>,
     /// The custom quality dialog is open with these values.
-    quality_dialog: Option<(u8, u8)>,
+    quality_dialog: Option<(u8, u16)>,
     /// The codec picked for this session.
     codec: CodecPref,
     /// Sizes each display over there can switch to, and its size now.
@@ -1681,7 +1681,7 @@ impl RemoteWindow {
             if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
                 if let Some((q, f)) = t.quality_dialog.as_mut() {
                     *q = (*q as i16 + dq).clamp(10, 95) as u8;
-                    *f = (*f as i16 + df).clamp(5, 60) as u8;
+                    *f = fps_stepped(*f, df);
                 }
             }
             cx.notify();
@@ -1743,7 +1743,7 @@ impl RemoteWindow {
                     .gap_3()
                     .child(row("cq-q", "Image quality", format!("{q}%"), Self::quality_step(cx, sid, -5, 0), Self::quality_step(cx, sid, 5, 0)))
                     .child(row("cq-f", "Frames per second", format!("{f}"), Self::quality_step(cx, sid, 0, -5), Self::quality_step(cx, sid, 0, 5)))
-                    .child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child("The other computer may cap these with its own limits.")),
+                    .child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child("The other computer may cap these with its own limits. Above 60, the real rate depends on how fast it captures its screen and on the network.")),
                 div()
                     .flex()
                     .child(button(t, "cq-cancel", "Cancel", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2325,5 +2325,31 @@ mod tests {
         assert_eq!((f32::from(d.origin.x), f32::from(d.origin.y)), (200., 150.));
         let (thumb, travel) = bar_thumb(600., 1000.);
         assert!(thumb > 24. && travel > 0. && (thumb + travel - 590.).abs() < 0.01);
+    }
+}
+
+/// The frame rates the custom quality dialog steps through.
+const FPS_STEPS: [u16; 19] = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 75, 90, 120, 144, 165, 200, 240];
+
+/// The next frame rate up (d > 0) or down from `f` in the dialog.
+fn fps_stepped(f: u16, d: i16) -> u16 {
+    if d > 0 {
+        FPS_STEPS.iter().copied().find(|&s| s > f).unwrap_or(FPS_STEPS[FPS_STEPS.len() - 1])
+    } else {
+        FPS_STEPS.iter().rev().copied().find(|&s| s < f).unwrap_or(FPS_STEPS[0])
+    }
+}
+
+#[cfg(test)]
+mod fps_tests {
+    use super::fps_stepped;
+
+    #[test]
+    fn steps_up_to_240() {
+        assert_eq!(fps_stepped(60, 5), 75);
+        assert_eq!(fps_stepped(240, 5), 240);
+        assert_eq!(fps_stepped(144, -5), 120);
+        assert_eq!(fps_stepped(5, -5), 5);
+        assert_eq!(fps_stepped(33, 5), 35);
     }
 }

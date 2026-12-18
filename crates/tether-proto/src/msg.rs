@@ -13,6 +13,10 @@ pub enum SessionKind {
     FileTransfer,
     /// TCP port forwarding only.
     Tunnel,
+    /// A command line (shell) on the host, as in RustDesk's Terminal.
+    Terminal,
+    /// The host's camera instead of its screen (RustDesk's View camera).
+    Camera,
 }
 
 /// What the controller may do. The host intersects its own settings, the
@@ -31,6 +35,14 @@ pub struct Permissions {
     /// Added in round 6; settings saved before it read as off.
     #[serde(default)]
     pub privacy: bool,
+    /// Open a command line on the host (Terminal sessions). Added in round
+    /// 9; settings saved before it follow `input`.
+    #[serde(default)]
+    pub terminal: bool,
+    /// See the host's camera (View camera sessions). Added in round 9;
+    /// settings saved before it follow `view`.
+    #[serde(default)]
+    pub camera: bool,
 }
 
 impl Permissions {
@@ -44,6 +56,8 @@ impl Permissions {
         actions: true,
         recording: true,
         privacy: true,
+        terminal: true,
+        camera: true,
     };
     pub const NONE: Permissions = Permissions {
         view: false,
@@ -55,6 +69,8 @@ impl Permissions {
         actions: false,
         recording: false,
         privacy: false,
+        terminal: false,
+        camera: false,
     };
     /// Chat comes with every session that shows the screen or files, as in
     /// RustDesk, where it isn't a permission of its own.
@@ -72,6 +88,8 @@ impl Permissions {
             actions: self.actions && o.actions,
             recording: self.recording && o.recording,
             privacy: self.privacy && o.privacy,
+            terminal: self.terminal && o.terminal,
+            camera: self.camera && o.camera,
         }
     }
     /// Everything either side allows.
@@ -86,10 +104,12 @@ impl Permissions {
             actions: self.actions || o.actions,
             recording: self.recording || o.recording,
             privacy: self.privacy || o.privacy,
+            terminal: self.terminal || o.terminal,
+            camera: self.camera || o.camera,
         }
     }
     /// The permissions as (field name, label, value), in display order.
-    pub fn fields(self) -> [(&'static str, &'static str, bool); 9] {
+    pub fn fields(self) -> [(&'static str, &'static str, bool); 11] {
         [
             ("view", "See the screen", self.view),
             ("input", "Mouse and keyboard", self.input),
@@ -100,6 +120,8 @@ impl Permissions {
             ("actions", "Ctrl+Alt+Del, lock, restart", self.actions),
             ("recording", "Recording", self.recording),
             ("privacy", "Privacy mode (blank the screen)", self.privacy),
+            ("terminal", "Terminal", self.terminal),
+            ("camera", "Camera", self.camera),
         ]
     }
     /// Set one permission by its field name (see `fields`); false if unknown.
@@ -114,6 +136,8 @@ impl Permissions {
             "actions" => &mut self.actions,
             "recording" => &mut self.recording,
             "privacy" => &mut self.privacy,
+            "terminal" => &mut self.terminal,
+            "camera" => &mut self.camera,
             _ => return false,
         };
         *f = on;
@@ -122,14 +146,24 @@ impl Permissions {
     /// Restrict to what a session kind needs.
     pub fn for_kind(self, kind: SessionKind) -> Permissions {
         match kind {
-            SessionKind::Control => self,
+            SessionKind::Control => Permissions { camera: false, ..self },
             SessionKind::View => Permissions {
                 input: false,
                 clipboard: false,
                 tunnel: false,
                 actions: false,
                 privacy: false,
+                terminal: false,
+                camera: false,
                 ..self
+            },
+            SessionKind::Terminal => Permissions {
+                terminal: self.terminal,
+                ..Permissions::NONE
+            },
+            SessionKind::Camera => Permissions {
+                camera: self.camera,
+                ..Permissions::NONE
             },
             SessionKind::FileTransfer => Permissions {
                 file_transfer: self.file_transfer,
@@ -305,10 +339,11 @@ pub enum Msg {
         visible: bool,
     },
     SelectDisplay(u8),
-    /// quality 10..=95 (JPEG), fps 1..=60.
+    /// quality 10..=95 (JPEG); fps from 1, capped by the host's limit
+    /// (240 unless a strategy sets another).
     SetQuality {
         quality: u8,
-        fps: u8,
+        fps: u16,
     },
     /// Ask for a full refresh.
     Refresh,
@@ -544,6 +579,21 @@ pub enum Msg {
     /// It doesn't answer with TransferDone.
     ClipboardFiles {
         xfer: u32,
+    },
+    /// Controller -> host (Terminal sessions): open the shell with a window
+    /// this many characters wide and lines high, or resize it.
+    TermSize {
+        cols: u16,
+        rows: u16,
+    },
+    /// Both ways: bytes typed into the terminal (controller -> host), or
+    /// what the shell printed (host -> controller).
+    TermData(Vec<u8>),
+    /// Host -> controller: the shell ended (its exit code if it has one),
+    /// or couldn't start and why.
+    TermExit {
+        code: Option<i32>,
+        error: Option<String>,
     },
 }
 

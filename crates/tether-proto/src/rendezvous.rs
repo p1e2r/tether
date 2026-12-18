@@ -33,9 +33,10 @@ pub struct Strategy {
     pub lock_settings: Option<bool>,
     /// Record incoming sessions on the host side.
     pub record_incoming: Option<bool>,
-    /// Max JPEG quality / fps.
+    /// Max JPEG quality / fps. A max_fps replaces the app's own ceiling
+    /// (240), higher or lower.
     pub max_quality: Option<u8>,
-    pub max_fps: Option<u8>,
+    pub max_fps: Option<u16>,
     /// Let controllers turn on privacy mode (blank this computer's screen).
     pub allow_privacy: Option<bool>,
     /// Only these addresses and ranges may connect (empty list: everyone).

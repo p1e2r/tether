@@ -839,11 +839,11 @@ fn tri(name: &str, label: &str, help: &str, v: Option<bool>, on: &str, off: &str
     }
 }
 
-fn num(name: &str, label: &str, help: &str, v: Option<u8>, min: u8, max: u8) -> Markup {
+fn num(name: &str, label: &str, help: &str, v: Option<u16>, min: u16, max: Option<u16>) -> Markup {
     html! {
         div.field {
             label for=(name) { (label) }
-            input id=(name) type="number" name=(name) min=(min) max=(max) value=[v] placeholder="Not set";
+            input id=(name) type="number" name=(name) min=(min) max=[max] value=[v] placeholder="Not set";
             span.help { (help) }
         }
     }
@@ -919,10 +919,10 @@ pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>)
                     @if b.permanent_password.is_some() {
                         label.check style="margin-bottom: 12px" { input type="checkbox" name="clear_password" value="1"; span { "Remove the permanent password from this strategy" } }
                     }
-                    (num("otp_length", "One-time password length", "4 to 16 characters; 0 turns one-time passwords off.", b.otp_length, 0, 16))
+                    (num("otp_length", "One-time password length", "4 to 16 characters; 0 turns one-time passwords off.", b.otp_length.map(u16::from), 0, Some(16)))
                     h3 { "Display" }
-                    (num("max_quality", "Highest image quality", "10 to 100.", b.max_quality, 10, 100))
-                    (num("max_fps", "Highest frame rate", "1 to 60 frames a second.", b.max_fps, 1, 60))
+                    (num("max_quality", "Highest image quality", "10 to 100.", b.max_quality.map(u16::from), 10, Some(100)))
+                    (num("max_fps", "Highest frame rate", "Frames a second, from 1. Without it the app allows up to 240; a higher or lower number here replaces that. Real frame rates above 60 depend on how fast the computer captures its screen and on the network.", b.max_fps, 1, None))
                 }
                 div.card {
                     h3 { "The app" }
@@ -972,13 +972,13 @@ fn strategy_from_form(f: &HashMap<String, String>) -> Res<(Strategy, bool)> {
         "0" => Some(false),
         _ => None,
     };
-    let num = |k: &str| -> Res<Option<u8>> {
+    fn num<T: std::str::FromStr>(f: &HashMap<String, String>, k: &str) -> Res<Option<T>> {
         let v = field(f, k).trim();
         if v.is_empty() {
             return Ok(None);
         }
-        v.parse().map(Some).map_err(|_| format!("\"{v}\" isn't a number"))
-    };
+        v.parse().map(Some).map_err(|_| format!("\"{v}\" isn't a number in range"))
+    }
     let pw = field(f, "permanent_password");
     let clear = field(f, "clear_password") == "1";
     let s = Strategy {
@@ -987,14 +987,14 @@ fn strategy_from_form(f: &HashMap<String, String>) -> Res<(Strategy, bool)> {
         accept_mode: Some(field(f, "accept_mode").to_string()).filter(|m| !m.is_empty()),
         perms: (field(f, "limit_perms") == "1").then(|| perms_from_form("p_", f)),
         permanent_password: (!pw.is_empty()).then(|| pw.to_string()),
-        otp_length: num("otp_length")?,
+        otp_length: num(f, "otp_length")?,
         require_login: tri("require_login"),
         allow_direct: tri("allow_direct"),
         always_notify: tri("always_notify"),
         lock_settings: tri("lock_settings"),
         record_incoming: tri("record_incoming"),
-        max_quality: num("max_quality")?,
-        max_fps: num("max_fps")?,
+        max_quality: num(f, "max_quality")?,
+        max_fps: num(f, "max_fps")?,
         allow_privacy: tri("allow_privacy"),
         ask_for_note: tri("ask_for_note"),
         ip_whitelist: match field(f, "ip_whitelist_on") {

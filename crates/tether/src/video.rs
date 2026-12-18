@@ -108,7 +108,7 @@ impl Encoder {
             .usage_type(UsageType::ScreenContentRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
             .bitrate(BitRate::from_bps(bitrate(quality, w, h, fps)))
-            .max_frame_rate(FrameRate::from_hz(fps.clamp(1, 60) as f32))
+            .max_frame_rate(FrameRate::from_hz(fps.max(1) as f32))
             // A skipped picture would stay missing on a screen that then
             // stops changing, so every picture is coded.
             .skip_frames(false)

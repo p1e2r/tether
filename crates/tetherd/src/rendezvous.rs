@@ -146,6 +146,8 @@ pub fn kind_name(k: SessionKind) -> &'static str {
         SessionKind::View => "view",
         SessionKind::FileTransfer => "file transfer",
         SessionKind::Tunnel => "tunnel",
+        SessionKind::Terminal => "terminal",
+        SessionKind::Camera => "camera",
     }
 }
 

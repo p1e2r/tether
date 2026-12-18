@@ -31,6 +31,10 @@ dirs = "6"
 whoami = "1"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
 socket2 = "0.6"
+# Terminal sessions: a shell on a pseudo terminal (MIT), and the screen it
+# draws, parsed for the window (MIT).
+portable-pty = "0.9"
+vt100 = "0.16"
 if-addrs = "0.16.0"
 gpui-kit = "1.0.0"
 gpui-kit-material = "0.7"
