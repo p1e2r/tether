@@ -717,9 +717,16 @@ to the computers you connect to.
 ## Making a release
 
 1. Set the new `version` in the root `Cargo.toml` and merge it to `main`.
-2. Tag it: `git tag v0.2.0 && git push origin v0.2.0`.
+2. Start the release one of two ways:
+   - On GitHub, open Actions › Release › Run workflow on `main` and tick
+     **Publish a GitHub Release** and, if you want the server image too,
+     **Build and push the server image**. The tag (`v` plus the version) is
+     made on the commit that was built.
+   - Or tag it yourself: `git tag v0.2.0 && git push origin v0.2.0`, which
+     always does both.
 3. The Release workflow builds every file, publishes the GitHub Release and
-   pushes `ghcr.io/p1e2r/tetherd:<version>` and `:latest`.
+   pushes `ghcr.io/p1e2r/tetherd:<version>` and `:latest` (only the parts you
+   ticked when run by hand).
 
 ## Contributing
 
