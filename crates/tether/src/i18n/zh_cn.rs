@@ -446,4 +446,12 @@ pub const T: &[(&str, &str)] = &[
     ("Use permanent password", "使用固定密码"),
     ("Wrong PIN", "PIN 错误"),
     ("{0} minutes", "{0} 分钟"),
+    ("Default connection password", "默认连接密码"),
+    ("Default connection password removed", "已删除默认连接密码"),
+    ("Default connection password set", "已设置默认连接密码"),
+    ("Forget password", "忘记密码"),
+    ("Password forgotten", "已忘记密码"),
+    ("Remember password", "记住密码"),
+    ("Set. It's tried first when you connect to a computer whose password isn't remembered.", "已设置。连接到未记住密码的计算机时会先尝试它。"),
+    ("Tried first when you connect to a computer whose password isn't remembered.", "连接到未记住密码的计算机时会先尝试它。"),
 ];

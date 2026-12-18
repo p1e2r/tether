@@ -446,4 +446,12 @@ pub const T: &[(&str, &str)] = &[
     ("Use permanent password", "Vast wachtwoord gebruiken"),
     ("Wrong PIN", "Onjuiste pincode"),
     ("{0} minutes", "{0} minuten"),
+    ("Default connection password", "Standaard verbindingswachtwoord"),
+    ("Default connection password removed", "Standaard verbindingswachtwoord verwijderd"),
+    ("Default connection password set", "Standaard verbindingswachtwoord ingesteld"),
+    ("Forget password", "Wachtwoord vergeten"),
+    ("Password forgotten", "Wachtwoord vergeten"),
+    ("Remember password", "Wachtwoord onthouden"),
+    ("Set. It's tried first when you connect to a computer whose password isn't remembered.", "Ingesteld. Het wordt eerst geprobeerd als je verbindt met een computer waarvan het wachtwoord niet is onthouden."),
+    ("Tried first when you connect to a computer whose password isn't remembered.", "Wordt eerst geprobeerd als je verbindt met een computer waarvan het wachtwoord niet is onthouden."),
 ];

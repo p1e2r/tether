@@ -9,12 +9,12 @@ use super::{
     theme::{Theme, c, font, shape, theme},
     open_remote_window,
     widgets::{
-        Btn, HasMenu, MAC, Menu, MenuItem, Submit, TextField, button, close_button, dialog, icon, icon_button, icon_filled, kit_icon_filled, kit_icon, menu_layer, tab,
+        Btn, HasMenu, MAC, Menu, MenuItem, Submit, TextField, button, checkbox, close_button, dialog, icon, icon_button, icon_filled, kit_icon_filled, kit_icon, menu_layer, tab,
         toast,
     },
 };
 use gpui_kit_material::{
-    components::{ButtonSize, ButtonTone, IconButton, IconButtonVariant},
+    components::{ButtonSize, ButtonTone, CheckboxState, IconButton, IconButtonVariant},
     tokens::elevation,
 };
 use crate::{
@@ -104,6 +104,8 @@ pub struct Session {
     /// The OS password dialog is showing: what is typed goes to the other
     /// computer as keystrokes, then Enter.
     os_password: bool,
+    /// "Remember password" is ticked in the password box.
+    remember_pw: bool,
     /// Custom image quality and frames per second, when picked over the presets.
     custom_quality: Option<(u8, u16)>,
     /// The custom quality dialog is open with these values.
@@ -881,6 +883,7 @@ impl RemoteWindow {
             privacy: false,
             confirm_restart: false,
             os_password: false,
+            remember_pw: false,
             custom_quality: None,
             quality_dialog: None,
             codec: self.core.cfg().codec,
@@ -1030,7 +1033,7 @@ impl RemoteWindow {
             return;
         }
         t.password = pw.clone();
-        let _ = t.handle.password.send(pw);
+        let _ = t.handle.password.send((pw, t.remember_pw));
         if let Some(n) = t.need_pw.as_mut() {
             n.error = None;
         }
@@ -1971,7 +1974,15 @@ impl RemoteWindow {
                         }
                     })),
                 ))
-                .when_some(n.error.clone(), |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e)));
+                .when_some(n.error.clone(), |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e)))
+                .child(checkbox(t, "pw-remember", tr("Remember password"), s.remember_pw).on_change(cx.listener(
+                    move |this, on: &CheckboxState, _, cx| {
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                            t.remember_pw = *on == CheckboxState::Checked;
+                        }
+                        cx.notify();
+                    },
+                )));
             return Some(dialog(
                 t,
                 tr("Password Required"),

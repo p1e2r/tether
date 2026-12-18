@@ -446,4 +446,12 @@ pub const T: &[(&str, &str)] = &[
     ("Use permanent password", "Kalıcı parolayı kullan"),
     ("Wrong PIN", "Yanlış PIN"),
     ("{0} minutes", "{0} dakika"),
+    ("Default connection password", "Varsayılan bağlantı parolası"),
+    ("Default connection password removed", "Varsayılan bağlantı parolası kaldırıldı"),
+    ("Default connection password set", "Varsayılan bağlantı parolası ayarlandı"),
+    ("Forget password", "Parolayı unut"),
+    ("Password forgotten", "Parola unutuldu"),
+    ("Remember password", "Parolayı hatırla"),
+    ("Set. It's tried first when you connect to a computer whose password isn't remembered.", "Ayarlandı. Parolası hatırlanmayan bir bilgisayara bağlanırken önce bu denenir."),
+    ("Tried first when you connect to a computer whose password isn't remembered.", "Parolası hatırlanmayan bir bilgisayara bağlanırken önce bu denenir."),
 ];

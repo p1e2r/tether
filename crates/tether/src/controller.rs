@@ -96,10 +96,24 @@ pub enum TunnelCmd {
     Remove(u16),
 }
 
+/// Where the password being tried came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tried {
+    /// Given when the session started.
+    Given,
+    /// Remembered for this computer.
+    Saved,
+    /// The default connection password.
+    Default,
+    /// Typed in the password box.
+    Typed { remember: bool },
+}
+
 pub struct Handle {
     pub to_host: mpsc::UnboundedSender<Msg>,
-    /// Passwords typed after `Event::NeedPassword`.
-    pub password: mpsc::UnboundedSender<String>,
+    /// Passwords typed after `Event::NeedPassword`, and whether to
+    /// remember them for this computer.
+    pub password: mpsc::UnboundedSender<(String, bool)>,
     pub files: mpsc::UnboundedSender<FileCmd>,
     pub tunnels: mpsc::UnboundedSender<TunnelCmd>,
     /// Start (true) or stop recording this session.
@@ -152,7 +166,7 @@ async fn run(
     mut cmd_rx: mpsc::UnboundedReceiver<Msg>,
     mut file_rx: mpsc::UnboundedReceiver<FileCmd>,
     mut tun_rx: mpsc::UnboundedReceiver<TunnelCmd>,
-    mut pw_rx: mpsc::UnboundedReceiver<String>,
+    mut pw_rx: mpsc::UnboundedReceiver<(String, bool)>,
     mut rec_rx: mpsc::UnboundedReceiver<bool>,
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<String> {
@@ -225,11 +239,27 @@ async fn run(
         _ => bail!("the other side hung up"),
     };
     let hash = e.handshake_hash;
-    let proof = |pw: &str| Msg::Auth { proof: Some(crypto::password_proof(&crypto::password_verifier(&salt, pw.trim()), &hash).to_vec()), ask_approval: false };
+    let proof = |v: &[u8; 32]| Msg::Auth { proof: Some(crypto::password_proof(v, &hash).to_vec()), ask_approval: false };
+    let verifier = |pw: &str| crypto::password_verifier(&salt, pw.trim());
+    // The password to try first: the one given, else the one remembered
+    // for this computer (its verifier for this salt, never the password
+    // itself), else the default connection password. Only one goes without
+    // asking, so a wrong one costs a single try.
     let pw = password.trim();
-    if !pw.is_empty() && pw_ok {
-        e.tx.send(&proof(pw)).await?;
+    let saved = cfg.peers.get(&target).and_then(|p| p.saved_pw.as_ref()).filter(|s| s.salt == salt).and_then(|s| <[u8; 32]>::try_from(s.verifier.as_slice()).ok());
+    let mut trying = if !pw.is_empty() {
+        Some((verifier(pw), Tried::Given))
+    } else if let Some(v) = saved {
+        Some((v, Tried::Saved))
+    } else if !cfg.default_password.trim().is_empty() {
+        Some((verifier(&cfg.default_password), Tried::Default))
     } else {
+        None
+    };
+    if let (Some((v, _)), true) = (&trying, pw_ok) {
+        e.tx.send(&proof(v)).await?;
+    } else {
+        trying = None;
         if approval {
             e.tx.send(&Msg::Auth { proof: None, ask_approval: true }).await?;
             emit(Event::Status("Waiting for the other person to accept…".into()));
@@ -244,8 +274,10 @@ async fn run(
     let (perms, displays, host_info) = loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => bail!("the other computer did not answer"),
-            Some(p) = pw_rx.recv(), if pw_ok => {
-                e.tx.send(&proof(&p)).await?;
+            Some((p, remember)) = pw_rx.recv(), if pw_ok => {
+                let v = verifier(&p);
+                e.tx.send(&proof(&v)).await?;
+                trying = Some((v, Tried::Typed { remember }));
                 deadline = tokio::time::Instant::now() + Duration::from_secs(130);
             }
             m = e.rx.recv() => match m? {
@@ -254,7 +286,13 @@ async fn run(
                     let reason = reason.unwrap_or_else(|| "access denied".into());
                     // The host keeps the door open for another try.
                     if reason == "wrong password" && pw_ok {
-                        emit(Event::NeedPassword { waiting: approval, error: Some("Wrong password".into()) });
+                        // A remembered password that no longer works is forgotten.
+                        let tried = trying.take().map(|(_, t)| t);
+                        if tried == Some(Tried::Saved) {
+                            core.update_cfg(|c| if let Some(p) = c.peers.get_mut(&target) { p.saved_pw = None });
+                        }
+                        let typed = matches!(tried, Some(Tried::Given | Tried::Typed { .. }));
+                        emit(Event::NeedPassword { waiting: approval, error: typed.then(|| "Wrong password".into()) });
                     } else {
                         bail!("{reason}");
                     }
@@ -265,7 +303,14 @@ async fn run(
         }
     };
     info!("connected to {target}");
-    core.update_cfg(|c| c.remember_peer(&target, host_info.as_ref()));
+    let remember = matches!(trying, Some((_, Tried::Typed { remember: true })));
+    let verifier_used = trying.map(|(v, _)| v);
+    core.update_cfg(|c| {
+        c.remember_peer(&target, host_info.as_ref());
+        if let (true, Some(v), Some(p)) = (remember, verifier_used, c.peers.get_mut(&target)) {
+            p.saved_pw = Some(crate::config::SavedPassword { salt: salt.clone(), verifier: v.to_vec() });
+        }
+    });
     emit(Event::Connected { displays, perms, info: host_info, fingerprint: fp, key_changed, session: server_session });
 
     let mut tx = e.tx;

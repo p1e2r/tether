@@ -446,4 +446,12 @@ pub const T: &[(&str, &str)] = &[
     ("Use permanent password", "Gunakan kata sandi permanen"),
     ("Wrong PIN", "PIN salah"),
     ("{0} minutes", "{0} menit"),
+    ("Default connection password", "Kata sandi koneksi bawaan"),
+    ("Default connection password removed", "Kata sandi koneksi bawaan dihapus"),
+    ("Default connection password set", "Kata sandi koneksi bawaan disetel"),
+    ("Forget password", "Lupakan kata sandi"),
+    ("Password forgotten", "Kata sandi dilupakan"),
+    ("Remember password", "Ingat kata sandi"),
+    ("Set. It's tried first when you connect to a computer whose password isn't remembered.", "Disetel. Dicoba lebih dulu saat Anda terhubung ke komputer yang kata sandinya tidak diingat."),
+    ("Tried first when you connect to a computer whose password isn't remembered.", "Dicoba lebih dulu saat Anda terhubung ke komputer yang kata sandinya tidak diingat."),
 ];

@@ -446,4 +446,12 @@ pub const T: &[(&str, &str)] = &[
     ("Use permanent password", "固定パスワードを使用"),
     ("Wrong PIN", "PIN が違います"),
     ("{0} minutes", "{0} 分"),
+    ("Default connection password", "既定の接続パスワード"),
+    ("Default connection password removed", "既定の接続パスワードを削除しました"),
+    ("Default connection password set", "既定の接続パスワードを設定しました"),
+    ("Forget password", "パスワードを削除"),
+    ("Password forgotten", "パスワードを削除しました"),
+    ("Remember password", "パスワードを記憶"),
+    ("Set. It's tried first when you connect to a computer whose password isn't remembered.", "設定済み。パスワードを記憶していないコンピューターに接続するとき、最初に試します。"),
+    ("Tried first when you connect to a computer whose password isn't remembered.", "パスワードを記憶していないコンピューターに接続するとき、最初に試します。"),
 ];

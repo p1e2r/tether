@@ -446,4 +446,12 @@ pub const T: &[(&str, &str)] = &[
     ("Use permanent password", "Permanentes Passwort verwenden"),
     ("Wrong PIN", "Falsche PIN"),
     ("{0} minutes", "{0} Minuten"),
+    ("Default connection password", "Standard-Verbindungspasswort"),
+    ("Default connection password removed", "Standard-Verbindungspasswort entfernt"),
+    ("Default connection password set", "Standard-Verbindungspasswort gesetzt"),
+    ("Forget password", "Passwort vergessen"),
+    ("Password forgotten", "Passwort vergessen"),
+    ("Remember password", "Passwort merken"),
+    ("Set. It's tried first when you connect to a computer whose password isn't remembered.", "Gesetzt. Es wird zuerst versucht, wenn du dich mit einem Computer verbindest, dessen Passwort nicht gespeichert ist."),
+    ("Tried first when you connect to a computer whose password isn't remembered.", "Wird zuerst versucht, wenn du dich mit einem Computer verbindest, dessen Passwort nicht gespeichert ist."),
 ];

@@ -446,4 +446,12 @@ pub const T: &[(&str, &str)] = &[
     ("Use permanent password", "Dùng mật khẩu cố định"),
     ("Wrong PIN", "Sai mã PIN"),
     ("{0} minutes", "{0} phút"),
+    ("Default connection password", "Mật khẩu kết nối mặc định"),
+    ("Default connection password removed", "Đã xóa mật khẩu kết nối mặc định"),
+    ("Default connection password set", "Đã đặt mật khẩu kết nối mặc định"),
+    ("Forget password", "Quên mật khẩu"),
+    ("Password forgotten", "Đã quên mật khẩu"),
+    ("Remember password", "Ghi nhớ mật khẩu"),
+    ("Set. It's tried first when you connect to a computer whose password isn't remembered.", "Đã đặt. Mật khẩu này được thử trước khi bạn kết nối tới máy chưa ghi nhớ mật khẩu."),
+    ("Tried first when you connect to a computer whose password isn't remembered.", "Được thử trước khi bạn kết nối tới máy chưa ghi nhớ mật khẩu."),
 ];

@@ -109,6 +109,7 @@ pub struct MainWindow {
     perm2: Entity<TextField>,
     pin: Entity<TextField>,
     pin2: Entity<TextField>,
+    default_pw: Entity<TextField>,
     /// The PIN typed to unlock the security settings.
     pin_unlock: Entity<TextField>,
     /// The security settings were unlocked with the PIN in this window.
@@ -175,6 +176,7 @@ impl MainWindow {
         let perm2 = cx.new(|cx| TextField::new(n_("Confirm password"), true, cx));
         let pin = cx.new(|cx| TextField::new(n_("PIN"), true, cx));
         let pin2 = cx.new(|cx| TextField::new(n_("Confirm PIN"), true, cx));
+        let default_pw = cx.new(|cx| TextField::new(n_("Password"), true, cx));
         let pin_unlock = cx.new(|cx| TextField::new(n_("PIN"), true, cx));
         cx.subscribe_in(&pin_unlock, window, |this, _, _: &Submit, _, cx| this.unlock(cx)).detach();
         let whitelist = cx.new(|cx| TextField::new("192.168.1.0/24, 10.0.0.5", false, cx).mono());
@@ -212,6 +214,7 @@ impl MainWindow {
             perm2,
             pin,
             pin2,
+            default_pw,
             pin_unlock,
             unlocked: false,
             whitelist,
@@ -1200,6 +1203,7 @@ impl MainWindow {
                                 lan_ip: f.ip.to_string(),
                                 tags: saved.tags,
                                 view: saved.view,
+                                saved_pw: saved.saved_pw,
                             },
                         ))
                     })
@@ -1322,6 +1326,13 @@ impl MainWindow {
             }
         } else if writable && book.entry(&id).is_none() {
             items.insert(5, MenuItem::new(book_label, move |this: &mut Self, window, cx| this.open_add(Some(g.clone()), window, cx)));
+        }
+        if known.saved_pw.is_some() {
+            let id = id.clone();
+            self.menu.as_mut().unwrap().items.push(MenuItem::new(tr("Forget password"), move |this: &mut Self, _, cx| {
+                this.core.update_cfg(|c| if let Some(p) = c.peers.get_mut(&id) { p.saved_pw = None });
+                this.toast(tr("Password forgotten"), cx);
+            }));
         }
         if !known.macs.is_empty() {
             let name = Self::peer_label(&id, &known);
@@ -2291,7 +2302,39 @@ impl MainWindow {
                             }))),
                     )
                 };
-                body = body.child(approve).child(verify).child(pw).child(otp).child(sessions).child(wl).child(pin);
+                let defpw = Self::card(t, tr("Default connection password"))
+                    .child(muted(
+                        if cfg.default_password.is_empty() {
+                            tr("Tried first when you connect to a computer whose password isn't remembered.")
+                        } else {
+                            tr("Set. It's tried first when you connect to a computer whose password isn't remembered.")
+                        }
+                        .into(),
+                    ))
+                    .child(self.default_pw.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .when(!cfg.default_password.is_empty(), |d| {
+                                d.child(button(t, "rm-defpw", tr("Remove"), Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.core.update_cfg(|c| c.default_password.clear());
+                                    this.default_pw.update(cx, |f, cx| f.set("", cx));
+                                    this.toast(tr("Default connection password removed"), cx);
+                                })))
+                            })
+                            .child(button(t, "set-defpw", tr("Set"), Btn::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let p = this.default_pw.read(cx).text.trim().to_string();
+                                if p.is_empty() {
+                                    return;
+                                }
+                                this.default_pw.update(cx, |f, cx| f.set("", cx));
+                                this.core.update_cfg(|c| c.default_password = p);
+                                this.toast(tr("Default connection password set"), cx);
+                            }))),
+                    );
+                body = body.child(approve).child(verify).child(pw).child(otp).child(sessions).child(wl).child(defpw).child(pin);
             }
             Section::Network => {
                 let card = Self::card(t, tr("ID / Relay server"))

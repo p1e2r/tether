@@ -446,4 +446,12 @@ pub const T: &[(&str, &str)] = &[
     ("Use permanent password", "Использовать постоянный пароль"),
     ("Wrong PIN", "Неверный PIN-код"),
     ("{0} minutes", "{0} мин"),
+    ("Default connection password", "Пароль подключения по умолчанию"),
+    ("Default connection password removed", "Пароль подключения по умолчанию удалён"),
+    ("Default connection password set", "Пароль подключения по умолчанию задан"),
+    ("Forget password", "Забыть пароль"),
+    ("Password forgotten", "Пароль забыт"),
+    ("Remember password", "Запомнить пароль"),
+    ("Set. It's tried first when you connect to a computer whose password isn't remembered.", "Задан. Он пробуется первым при подключении к компьютеру, пароль которого не запомнен."),
+    ("Tried first when you connect to a computer whose password isn't remembered.", "Пробуется первым при подключении к компьютеру, пароль которого не запомнен."),
 ];

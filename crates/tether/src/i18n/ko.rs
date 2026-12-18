@@ -446,4 +446,12 @@ pub const T: &[(&str, &str)] = &[
     ("Use permanent password", "고정 비밀번호 사용"),
     ("Wrong PIN", "PIN이 틀렸습니다"),
     ("{0} minutes", "{0}분"),
+    ("Default connection password", "기본 연결 비밀번호"),
+    ("Default connection password removed", "기본 연결 비밀번호를 삭제했습니다"),
+    ("Default connection password set", "기본 연결 비밀번호를 설정했습니다"),
+    ("Forget password", "비밀번호 삭제"),
+    ("Password forgotten", "비밀번호를 삭제했습니다"),
+    ("Remember password", "비밀번호 기억"),
+    ("Set. It's tried first when you connect to a computer whose password isn't remembered.", "설정됨. 비밀번호가 기억되지 않은 컴퓨터에 연결할 때 먼저 시도합니다."),
+    ("Tried first when you connect to a computer whose password isn't remembered.", "비밀번호가 기억되지 않은 컴퓨터에 연결할 때 먼저 시도합니다."),
 ];

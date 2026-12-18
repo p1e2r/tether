@@ -131,6 +131,10 @@ pub struct Config {
     /// Only let people in while this app's window is open.
     #[serde(default)]
     pub only_window_open: bool,
+    /// Tried first when connecting to a computer with no remembered
+    /// password (RustDesk's "Default connection password").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_password: String,
 }
 
 fn six() -> u8 {
@@ -267,6 +271,17 @@ pub struct Peer {
     /// How sessions to this computer look and behave (kept per computer).
     #[serde(default)]
     pub view: ViewOpts,
+    /// Its password, remembered ("Remember password").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_pw: Option<SavedPassword>,
+}
+
+/// A remembered password: the verifier the other computer checks, made
+/// with that computer's salt, so the password itself isn't stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedPassword {
+    pub salt: Vec<u8>,
+    pub verifier: Vec<u8>,
 }
 
 /// How the remote screen is fitted into the window.
@@ -524,6 +539,7 @@ impl Config {
                 settings_pin: None,
                 idle_minutes: 0,
                 only_window_open: false,
+                default_password: String::new(),
             },
         };
         if let Err(e) = apply_provision(&mut cfg, prov) {
@@ -949,6 +965,22 @@ mod book_tests {
         assert!(c.settings_pin.is_none());
         let d = tether_proto::crypto::random_digits(10);
         assert!(d.len() == 10 && d.bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn remembered_password_is_a_verifier() {
+        let mut c = cfg();
+        let salt = vec![7u8; 16];
+        let v = tether_proto::crypto::password_verifier(&salt, "hunter22");
+        c.peers.insert("123456789".into(), Peer { saved_pw: Some(SavedPassword { salt: salt.clone(), verifier: v.to_vec() }), ..Default::default() });
+        c.default_password = "fallback".into();
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("hunter22"), "the password itself is never stored");
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.peers["123456789"].saved_pw, c.peers["123456789"].saved_pw);
+        assert_eq!(back.default_password, "fallback");
+        let plain = serde_json::to_string(&Peer::default()).unwrap();
+        assert!(!plain.contains("saved_pw"), "nothing written for peers without one");
     }
 }
 

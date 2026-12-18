@@ -446,4 +446,12 @@ pub const T: &[(&str, &str)] = &[
     ("Use permanent password", "Utiliser le mot de passe permanent"),
     ("Wrong PIN", "Code PIN incorrect"),
     ("{0} minutes", "{0} minutes"),
+    ("Default connection password", "Mot de passe de connexion par défaut"),
+    ("Default connection password removed", "Mot de passe de connexion par défaut supprimé"),
+    ("Default connection password set", "Mot de passe de connexion par défaut défini"),
+    ("Forget password", "Oublier le mot de passe"),
+    ("Password forgotten", "Mot de passe oublié"),
+    ("Remember password", "Se souvenir du mot de passe"),
+    ("Set. It's tried first when you connect to a computer whose password isn't remembered.", "Défini. Il est essayé en premier quand vous vous connectez à un ordinateur dont le mot de passe n'est pas mémorisé."),
+    ("Tried first when you connect to a computer whose password isn't remembered.", "Essayé en premier quand vous vous connectez à un ordinateur dont le mot de passe n'est pas mémorisé."),
 ];
