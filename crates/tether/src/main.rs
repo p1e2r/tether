@@ -26,7 +26,7 @@
 //! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                [--forward local_port:host:port]... [--record] [--privacy] [--wait seconds]
-//!                [--action lock|restart|log-out|ctrl-alt-del]
+//!                [--action lock|restart|ctrl-alt-del]
 //!                                connect without a window (scripting, tunnels and tests)
 //! tether recordings [export <file.tether-rec> [out.avi] [--fps n]]
 //!                                list session recordings, or turn one into a video
@@ -558,9 +558,8 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
         None => None,
         Some("lock") => Some(RemoteAction::LockScreen),
         Some("restart") => Some(RemoteAction::Restart),
-        Some("log-out") => Some(RemoteAction::LogOut),
         Some("ctrl-alt-del") => Some(RemoteAction::CtrlAltDel),
-        Some(a) => bail!("--action {a}: use lock, restart, log-out or ctrl-alt-del"),
+        Some(a) => bail!("--action {a}: use lock, restart or ctrl-alt-del"),
     };
     let mut pending = 0usize;
     let mut canvas: Option<image::RgbaImage> = None;

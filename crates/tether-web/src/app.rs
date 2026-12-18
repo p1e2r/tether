@@ -842,9 +842,9 @@ fn screens(st: &Shared) {
 
 /// Chat and file buttons follow what the other computer allows.
 fn panel_perms(p: Permissions) {
-    show("w-chat-btn", p.chat);
+    show("w-chat-btn", p.chat());
     show("w-files-btn", p.file_transfer);
-    if !p.chat {
+    if !p.chat() {
         show("w-chat", false);
     }
     if !p.file_transfer {

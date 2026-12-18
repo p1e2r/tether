@@ -846,7 +846,6 @@ pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>)
                     }
                     (tri("always_notify", "Ask on the device every time", "Someone at the device must click Accept even when the password was right.", b.always_notify, "Always ask", "Don't force"))
                     (tri("require_login", "Only logged-in controllers", "Refuse controllers that aren't logged in to this server (also direct LAN connections).", b.require_login, "Required", "Not required"))
-                    (tri("preauthorized", "Let access rules in without the password", "A logged-in controller that access control allowed connects without the device's password. The device still shows the session.", b.preauthorized, "On", "Off"))
                     (tri("allow_direct", "Direct LAN connections", "Off closes the device's LAN listener; sessions go through this server.", b.allow_direct, "Allowed", "Off"))
                 }
                 div.card {
@@ -919,7 +918,6 @@ fn strategy_from_form(f: &HashMap<String, String>) -> Res<(Strategy, bool)> {
         record_incoming: tri("record_incoming"),
         max_quality: num("max_quality")?,
         max_fps: num("max_fps")?,
-        preauthorized: tri("preauthorized"),
         allow_privacy: tri("allow_privacy"),
     };
     Ok((s, !clear))

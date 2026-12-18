@@ -175,8 +175,8 @@ async fn run(
         version: env!("CARGO_PKG_VERSION").into(),
     })
     .await?;
-    let (salt, pw_ok, approval, preauthorized) = match recv(&mut e.rx, 20).await? {
-        Some(Msg::Challenge { salt, password, approval, preauthorized }) => (salt, password, approval, preauthorized),
+    let (salt, pw_ok, approval) = match recv(&mut e.rx, 20).await? {
+        Some(Msg::Challenge { salt, password, approval }) => (salt, password, approval),
         // Refused before any password (its managed settings, say).
         Some(Msg::AuthResult { ok: false, reason, .. }) => bail!("{}", reason.unwrap_or_else(|| "access denied".into())),
         _ => bail!("the other side hung up"),
@@ -184,11 +184,7 @@ async fn run(
     let hash = e.handshake_hash;
     let proof = |pw: &str| Msg::Auth { proof: Some(crypto::password_proof(&crypto::password_verifier(&salt, pw.trim()), &hash).to_vec()), ask_approval: false };
     let pw = password.trim();
-    if preauthorized {
-        // The server's access rules let this account in; the other computer
-        // either admits us now or asks the person there first.
-        emit(Event::Status("Let in by your organization's access rules…".into()));
-    } else if !pw.is_empty() && pw_ok {
+    if !pw.is_empty() && pw_ok {
         e.tx.send(&proof(pw)).await?;
     } else {
         if approval {

@@ -773,7 +773,7 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
     let strategy = st.db.effective_strategy(&target)?;
     let decision =
         access::decide(facts.who.as_ref(), &facts.dev, strategy.require_login == Some(true), strategy.allow_incoming != Some(false), &facts.grants);
-    let (role, granted, why) = match decision {
+    let (role, _granted, why) = match decision {
         Decision::Deny(why) => {
             deny(&why);
             return Ok(());
@@ -791,7 +791,6 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
     if strategy.allow_privacy == Some(false) {
         perms.privacy = false;
     }
-    let preauthorized = granted && facts.dev.managed() && me.account.is_some() && strategy.preauthorized == Some(true);
     let online = st.hub.online.lock().unwrap();
     let Some(host) = online.get(&target) else {
         drop(online);
@@ -814,7 +813,6 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         controller: asker.controller.clone(),
         kind,
         perms,
-        preauthorized,
         controller_pubkey: me.pubkey.clone(),
     });
     drop(online);

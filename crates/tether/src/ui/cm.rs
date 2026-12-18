@@ -375,7 +375,7 @@ impl Render for CmWindow {
             body = body
                 .child(div().px_4().pb_2().text_size(px(12.)).text_color(c(t.muted)).child("Permissions"))
                 .child(self.perm_grid(it, t, cx));
-            if it.allowed.chat {
+            if it.allowed.chat() {
                 body = body.child(self.chat_view(it, t));
             }
             actions = div().flex().child(div().flex_1().child(

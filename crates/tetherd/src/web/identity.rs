@@ -253,7 +253,6 @@ pub async fn account_action(st: &Shared, c: &Console, action: &str, f: &HashMap<
 pub fn user_card(st: &Shared, c: &Console, u: &User) -> Markup {
     let base = format!("/users/{}", u.id);
     let ids = st.db.identities(u.id).unwrap_or_default();
-    let ldap_on = idp::ldap_config(st).enabled;
     html! {
         div.card {
             h3 { "Sign-in" }
@@ -280,26 +279,13 @@ pub fn user_card(st: &Shared, c: &Console, u: &User) -> Markup {
                 label.check { input type="checkbox" name="email_login" value="1" checked[u.email_login]; span { "Emailed code after the password" } }
                 div.row.end { button.btn.tonal type="submit" { "Save" } }
             }
-            @if u.has_password() || u.is_ldap() || ldap_on {
-                form.gap method="post" action={ (base) "/source" } {
-                    (view::csrf(&c.csrf))
-                    div.field {
-                        label for="us" { "Password checked by" }
-                        select #us name="source" {
-                            option value="local" selected[!u.is_ldap()] { "Tether (their own password)" }
-                            option value="ldap" selected[u.is_ldap()] { "LDAP directory" }
-                        }
-                    }
-                    div.row.end { button.btn.tonal type="submit" { "Save" } }
-                }
-            }
         }
     }
 }
 
 /// The admin's forms from `user_card`.
 pub fn admin_user_action(st: &Shared, c: &Console, id: i64, action: &str, f: &HashMap<String, String>) -> Option<Response> {
-    if !matches!(action, "email" | "source") {
+    if action != "email" {
         return None;
     }
     let back = format!("/users/{id}");
@@ -334,22 +320,7 @@ pub fn admin_user_action(st: &Shared, c: &Console, id: i64, action: &str, f: &Ha
             });
             flash_to(st, c, true, "Saved", &back)
         }
-        _ => {
-            let source = if field(f, "source") == "ldap" { "ldap" } else { "local" };
-            if source == "local" && !u.has_password() {
-                return Some(flash_to(st, c, false, "They have no Tether password: reset their password first", &back));
-            }
-            let _ = st.db.set_user_source(u.id, source);
-            st.audit(NewAudit {
-                category: "console",
-                action: "user_sign_in_changed".into(),
-                user: c.user.name.clone(),
-                ip: c.ip.clone(),
-                detail: format!("{}: password checked by {}", u.name, if source == "ldap" { "LDAP" } else { "Tether" }),
-                ..Default::default()
-            });
-            flash_to(st, c, true, "Saved", &back)
-        }
+        _ => return None,
     };
     Some(r)
 }

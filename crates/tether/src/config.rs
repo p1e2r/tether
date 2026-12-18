@@ -481,11 +481,6 @@ impl Config {
         self.managed.always_notify == Some(true)
     }
 
-    /// A controller the server's access control let in may skip the password.
-    pub fn preauth_ok(&self) -> bool {
-        self.managed.preauthorized == Some(true)
-    }
-
     /// What controllers may do at most on this computer.
     pub fn host_perms(&self) -> Permissions {
         let mut p = self.managed.perms.unwrap_or(Permissions::ALL);

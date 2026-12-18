@@ -271,9 +271,6 @@ Bind DN         cn=tether,ou=services,dc=example,dc=com
 Search base     ou=people,dc=example,dc=com
 Filter          (&(objectClass=inetOrgPerson)(uid={username}))
 Name / email    cn / mail
-Group base      ou=groups,dc=example,dc=com
-Admins group    cn=tether-admins,ou=groups,dc=example,dc=com
-Group mapping   cn=support,ou=groups,dc=example,dc=com = Support
 ```
 
 Active Directory example:
@@ -284,14 +281,12 @@ Bind DN         CN=svc-tether,OU=Service Accounts,DC=corp,DC=example,DC=com
 Search base     DC=corp,DC=example,DC=com
 Filter          (&(objectClass=user)(sAMAccountName={username}))
 Name / email    displayName / mail
-Group base      (empty: use the user's memberOf)
-Admins group    CN=Tether Admins,OU=Groups,DC=corp,DC=example,DC=com
 ```
 
-`{username}` is escaped (RFC 4515). The admins group decides the role at
-every login; mapping lines put people in a Tether user group. Nested AD
-groups aren't followed. A local Tether user with the same name keeps their
-Tether password; an admin can switch them to LDAP on their user page.
+`{username}` is escaped (RFC 4515). A Tether user is made at the first LDAP
+login and gets their name and email from the directory. As in RustDesk,
+directory groups aren't used (set roles and groups in Tether), and a local
+Tether user with the same name keeps their Tether password.
 
 ### Email (SMTP)
 
@@ -460,9 +455,9 @@ devices and records).
 | `GET/POST /api/device-groups`, `GET/POST/DELETE /api/device-groups/{id}` | device groups; `name`, `note`, `strategy` (admins) |
 | `POST /api/device-groups/{id}/members` | `{"devices": ["123456789", ...]}` |
 | `POST /api/devices/{id}` | also takes `group` and `strategy` (`null` for none; admins) |
-| `GET/POST /api/roles`, `GET/POST/DELETE /api/roles/{id}` | control roles; `name`, `perms` (`{"view": true, "input": false, ...}`: view, input, clipboard, file_transfer, tunnel, chat, audio, actions, recording, privacy) |
+| `GET/POST /api/roles`, `GET/POST/DELETE /api/roles/{id}` | control roles; `name`, `perms` (`{"view": true, "input": false, ...}`: view, input, clipboard, file_transfer, tunnel, audio, actions, recording, privacy) |
 | `GET/POST /api/rules`, `DELETE /api/rules/{id}` | access rules; `user_group`, then `device_group` or `target_user_group`, and `role` |
-| `GET/POST /api/strategies`, `GET/POST/DELETE /api/strategies/{id}` | strategies; `name`, `settings` (`allow_incoming`, `accept_mode` password/approve/both, `perms`, `permanent_password`, `otp_length` 0 or 4-16, `require_login`, `allow_direct`, `always_notify`, `lock_settings`, `max_quality`, `max_fps`, `preauthorized`, `record_incoming`, `allow_privacy`). Posting settings replaces them all; leave `permanent_password` out to keep it, `null` to clear it. It is never returned. |
+| `GET/POST /api/strategies`, `GET/POST/DELETE /api/strategies/{id}` | strategies; `name`, `settings` (`allow_incoming`, `accept_mode` password/approve/both, `perms`, `permanent_password`, `otp_length` 0 or 4-16, `require_login`, `allow_direct`, `always_notify`, `lock_settings`, `max_quality`, `max_fps`, `record_incoming`, `allow_privacy`). Posting settings replaces them all; leave `permanent_password` out to keep it, `null` to clear it. It is never returned. |
 | `GET/POST /api/strategies/default` | `{"strategy": id or null}`, the server's default |
 | `GET/POST /api/books`, `GET/POST/DELETE /api/books/{id}` | address books you can see; `{"name"}` makes or renames one |
 | `GET/POST /api/books/{id}/entries`, `DELETE /api/books/{id}/entries/{peer}` | entries: `id`, `alias`, `tags`, `note` (needs write access) |
@@ -536,7 +531,7 @@ tether books [<book> [add <id> [--name n] [--tag t] | remove <id>]]   the server
 tether service install [--system [--user <name>]] [--print] | uninstall | start | stop | status
                                start the host with the system (see below)
 tether connect <id> --password <pw> [--record] [--privacy] [--wait seconds]
-               [--action lock|restart|log-out|ctrl-alt-del]
+               [--action lock|restart|ctrl-alt-del]
 tether recordings              list session recordings
 tether recordings export <file.tether-rec> [out.avi] [--fps n]   turn one into a video
 ```
@@ -605,14 +600,14 @@ screen, but on Linux it doesn't block the local keyboard and mouse.
 
 ### Power actions
 
-The power button in the toolbar has Insert Ctrl+Alt+Del, Lock the screen, Log
-out and Restart the computer (with a confirmation). After a restart the
+The power button in the toolbar has Insert Ctrl+Alt+Del, Lock the screen and
+Restart the computer (with a confirmation). After a restart the
 session waits for the computer and connects again on its own, which works
 when Tether runs there as a service. Ctrl+Alt+Del opens the real secure
 screen only when Windows runs Tether as a service; otherwise it sends the
-keys. Restart and log out need the Remote restart permission; lock needs
-that or Keyboard & mouse. `TETHER_TEST_NO_REBOOT=1` makes restart and log out
-only log what they would do (for tests).
+keys. Restart needs the Remote restart permission; lock needs that or
+Keyboard & mouse. `TETHER_TEST_NO_REBOOT=1` makes restart only log what it
+would do (for tests).
 
 ## Security
 

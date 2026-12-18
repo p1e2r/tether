@@ -562,11 +562,11 @@ impl Core {
                         let _ = tx.send(result);
                     }
                 }
-                FromServer::Incoming { session, relay, controller, kind, perms, preauthorized, controller_pubkey } => {
+                FromServer::Incoming { session, relay, controller, kind, perms, controller_pubkey } => {
                     let core = self.clone();
                     let tx = tx.clone();
                     tokio::spawn(async move {
-                        crate::host::run(core, tx, session, relay, controller, kind, perms, preauthorized, controller_pubkey).await;
+                        crate::host::run(core, tx, session, relay, controller, kind, perms, controller_pubkey).await;
                     });
                 }
                 FromServer::StrategyUpdate(s) => self.apply_strategy(s),

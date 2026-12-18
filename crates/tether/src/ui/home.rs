@@ -1788,9 +1788,6 @@ impl MainWindow {
             if let Some(v) = m.always_notify {
                 card = card.child(row("Always ask before letting someone in", yes(v)));
             }
-            if let Some(v) = m.preauthorized {
-                card = card.child(row("Access rules skip the password", yes(v)));
-            }
             if m.max_quality.is_some() || m.max_fps.is_some() {
                 let (q, f) = cfg.quality_cap();
                 card = card.child(row("Image", format!("At most {q}% quality, {f} frames a second")));

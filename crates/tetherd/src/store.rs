@@ -119,7 +119,7 @@ pub fn migrate(c: &Connection) -> Result<()> {
 pub fn builtin_roles() -> [(&'static str, Permissions); 3] {
     [
         ("Full control", Permissions::ALL),
-        ("View only", Permissions { view: true, chat: true, ..Permissions::NONE }),
+        ("View only", Permissions { view: true, ..Permissions::NONE }),
         ("Support without files", Permissions { file_transfer: false, tunnel: false, ..Permissions::ALL }),
     ]
 }

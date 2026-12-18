@@ -6,7 +6,7 @@
 
 use crate::{
     auth::{self, IP_MAX_FAILS, USER_MAX_FAILS},
-    db::{NewAudit, Role, User},
+    db::{NewAudit, User},
     idp, AppState,
 };
 
@@ -93,7 +93,7 @@ pub fn password(st: &AppState, username: &str, password: &str, ip: &str, via: &s
             }
             match ldap_check(st, &cfg, &u.name, password, ip, via) {
                 Ok(dir) => {
-                    ldap_sync(st, &cfg, &u, &dir, ip);
+                    ldap_sync(st, &u, &dir, ip);
                     st.db.user(u.id).ok().flatten().unwrap_or(u)
                 }
                 Err(o) => return o,
@@ -113,7 +113,7 @@ pub fn password(st: &AppState, username: &str, password: &str, ip: &str, via: &s
         }
         None => {
             let cfg = idp::ldap_config(st);
-            if !(cfg.enabled && cfg.auto_create && auth::valid_username(username)) {
+            if !(cfg.enabled && auth::valid_username(username)) {
                 auth::burn_password_check(password);
                 failed(st, username, ip, "wrong password", via);
                 return Outcome::Failed(WRONG);
@@ -122,7 +122,7 @@ pub fn password(st: &AppState, username: &str, password: &str, ip: &str, via: &s
                 Ok(d) => d,
                 Err(o) => return o,
             };
-            match ldap_create(st, &cfg, username, &dir, ip) {
+            match ldap_create(st, username, &dir, ip) {
                 Some(u) => u,
                 None => return Outcome::Failed("Your account couldn't be made in Tether. Ask your admin."),
             }
@@ -183,12 +183,6 @@ fn ldap_check(st: &AppState, cfg: &idp::ldap::Config, username: &str, password: 
     }
 }
 
-/// The Tether user group the directory's groups map to, if any.
-fn ldap_group(st: &AppState, cfg: &idp::ldap::Config, dir: &idp::ldap::DirUser) -> Option<i64> {
-    let groups = st.db.user_groups().ok()?;
-    cfg.mappings().iter().filter(|(dn, _)| dir.in_group(dn)).find_map(|(_, name)| groups.iter().find(|g| g.name.eq_ignore_ascii_case(name)).map(|g| g.id))
-}
-
 /// A usable email from the directory, unless another user has confirmed it.
 fn ldap_email(st: &AppState, user: Option<i64>, dir: &idp::ldap::DirUser) -> Option<String> {
     let e = idp::mail::normalize_email(&dir.email)?;
@@ -197,19 +191,15 @@ fn ldap_email(st: &AppState, user: Option<i64>, dir: &idp::ldap::DirUser) -> Opt
 }
 
 /// Make a user at their first LDAP login.
-fn ldap_create(st: &AppState, cfg: &idp::ldap::Config, username: &str, dir: &idp::ldap::DirUser, ip: &str) -> Option<User> {
+fn ldap_create(st: &AppState, username: &str, dir: &idp::ldap::DirUser, ip: &str) -> Option<User> {
     let email = ldap_email(st, None, dir);
-    let group = ldap_group(st, cfg, dir);
-    let id = match st.db.create_external_user(username, "ldap", email.as_deref().unwrap_or(""), email.is_some(), &dir.name, group) {
+    let id = match st.db.create_external_user(username, "ldap", email.as_deref().unwrap_or(""), email.is_some(), &dir.name, None) {
         Ok(id) => id,
         Err(e) => {
             tracing::warn!("creating LDAP user {username}: {e:#}");
             return None;
         }
     };
-    if !cfg.admin_group.trim().is_empty() && dir.in_group(cfg.admin_group.trim()) {
-        let _ = st.db.set_role(id, Role::Admin);
-    }
     let u = st.db.user(id).ok().flatten()?;
     st.audit(NewAudit {
         category: "console",
@@ -222,8 +212,8 @@ fn ldap_create(st: &AppState, cfg: &idp::ldap::Config, username: &str, dir: &idp
     Some(u)
 }
 
-/// Bring an LDAP user's name, email, role and group up to date.
-fn ldap_sync(st: &AppState, cfg: &idp::ldap::Config, u: &User, dir: &idp::ldap::DirUser, ip: &str) {
+/// Bring an LDAP user's name and email up to date.
+fn ldap_sync(st: &AppState, u: &User, dir: &idp::ldap::DirUser, ip: &str) {
     let mut changes = Vec::new();
     if !dir.name.is_empty() && dir.name != u.display_name {
         let _ = st.db.set_display_name(u.id, &dir.name);
@@ -232,21 +222,6 @@ fn ldap_sync(st: &AppState, cfg: &idp::ldap::Config, u: &User, dir: &idp::ldap::
         if e != u.email || !u.email_verified {
             let _ = st.db.set_user_email(u.id, &e, true);
             changes.push(format!("email {}", idp::mail::mask(&e)));
-        }
-    }
-    if !cfg.admin_group.trim().is_empty() {
-        let role = if dir.in_group(cfg.admin_group.trim()) { Role::Admin } else { Role::User };
-        // The directory can't take away the last admin.
-        let keep = role == Role::User && u.role == Role::Admin && st.db.other_admins(u.id).unwrap_or(0) == 0;
-        if role != u.role && !keep {
-            let _ = st.db.set_role(u.id, role);
-            changes.push(format!("role {}", role.as_str()));
-        }
-    }
-    if let Some(g) = ldap_group(st, cfg, dir) {
-        if Some(g) != u.group {
-            let _ = st.db.set_users_group(&[u.id], Some(g));
-            changes.push("user group from the directory".into());
         }
     }
     if !changes.is_empty() {

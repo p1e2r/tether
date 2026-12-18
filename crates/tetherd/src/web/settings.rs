@@ -486,25 +486,6 @@ pub async fn ldap(State(st): State<Shared>, c: Console) -> Response {
                 div.field { label for="ln" { "Name attribute" } input #ln type="text" name="attr_name" value=(l.attr_name) placeholder="cn" maxlength="64"; }
                 div.field { label for="le" { "Email attribute" } input #le type="text" name="attr_email" value=(l.attr_email) placeholder="mail" maxlength="64"; }
             }
-            label.check { input type="checkbox" name="auto_create" value="1" checked[l.auto_create]; span { "Make a Tether user at the first LDAP login" span.sub { "Off: an admin adds LDAP users first (Users › Add, then set their sign-in to LDAP)." } } }
-            h3.section { "Groups" }
-            div.form-grid {
-                div.field {
-                    label for="lgb" { "Group search base" }
-                    input #lgb type="text" name="group_base" value=(l.group_base) placeholder="ou=groups,dc=example,dc=com" maxlength="500" spellcheck="false";
-                    span.help { "Groups with the user as member, uniqueMember or memberUid. Empty: the user's memberOf only." }
-                }
-                div.field {
-                    label for="lag" { "Admins group DN" }
-                    input #lag type="text" name="admin_group" value=(l.admin_group) placeholder="cn=tether-admins,ou=groups,dc=example,dc=com" maxlength="500" spellcheck="false";
-                    span.help { "Members are Tether admins, others users (checked at every login). Empty: roles are set in Tether." }
-                }
-            }
-            div.field {
-                label for="lgm" { "Group mapping" }
-                textarea.mono #lgm name="group_map" rows="3" spellcheck="false" placeholder="cn=support,ou=groups,dc=example,dc=com = Support" { (l.group_map) }
-                span.help { "One per line: directory group DN = Tether user group name. The first match sets the user group at every login." }
-            }
             div.row.end { button.btn type="submit" { "Save" } }
         }
         form.card.span method="post" action="/settings/ldap/test" {
@@ -541,10 +522,6 @@ pub async fn ldap_save(State(st): State<Shared>, c: Console, axum::Form(f): Form
         filter: field(&f, "filter").trim().to_string(),
         attr_name: field(&f, "attr_name").trim().to_string(),
         attr_email: field(&f, "attr_email").trim().to_string(),
-        group_base: field(&f, "group_base").trim().to_string(),
-        group_map: field(&f, "group_map").trim().to_string(),
-        admin_group: field(&f, "admin_group").trim().to_string(),
-        auto_create: checked(&f, "auto_create"),
         timeout_secs: field(&f, "timeout_secs").parse().unwrap_or(8).clamp(2, 60),
     };
     if l.bind_dn.is_empty() {
@@ -555,15 +532,11 @@ pub async fn ldap_save(State(st): State<Shared>, c: Console, axum::Form(f): Form
             return flash_to(&st, &c, false, p, "/settings/ldap");
         }
     }
-    let groups = st.db.user_groups().unwrap_or_default();
-    if let Some((_, missing)) = l.mappings().into_iter().find(|(_, n)| !groups.iter().any(|g| g.name.eq_ignore_ascii_case(n))) {
-        return flash_to(&st, &c, false, &format!("There's no user group called \"{missing}\""), "/settings/ldap");
-    }
     let new_pw = if l.bind_dn.is_empty() { Some("") } else { (!pw.is_empty()).then_some(pw) };
     if idp::save_ldap(&st, &l, new_pw).is_err() {
         return flash_to(&st, &c, false, "The server couldn't save it", "/settings/ldap");
     }
-    let mut detail = format!("{}: {} base {}, auto-create {}", if l.enabled { "on" } else { "off" }, l.url, l.base_dn, if l.auto_create { "on" } else { "off" });
+    let mut detail = format!("{}: {} base {}", if l.enabled { "on" } else { "off" }, l.url, l.base_dn);
     if !pw.is_empty() {
         detail.push_str(", bind password set");
     }

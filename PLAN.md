@@ -103,3 +103,19 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
       emailed login codes, confirmed email addresses, password reset by email.
 - [x] **Round 6, scale and distribution**: distributed relays, custom client
       generator, web client, recording, audio, privacy mode, service install.
+- [x] **Web client upgrade**: screens, chat, files and clipboard in the
+      browser client.
+- [ ] **Round 7, RustDesk only**: drop what RustDesk doesn't have (LDAP group
+      mapping and admins group, switching users to LDAP, LDAP auto-create
+      switch, preauthorized sessions, a separate chat permission, remote log
+      out). Add RustDesk Pro's smaller pieces: invite by email, force logout,
+      2FA required per user, log retention, API token scopes, strategy on/off
+      and duplicate, incoming-only client, IP/ID whitelist, `--assign`.
+- [ ] **Round 8, admin and session**: admin roles like RustDesk's, GeoIP
+      relay choice, voice call, switch sides, view options, tabs, connection
+      notes.
+- [ ] **Round 9, media and platform**: NAT punching, video codecs, file and
+      image clipboard, terminal, camera, virtual display, Wayland, languages.
+
+The full comparison with RustDesk is in the gap list made for round 7
+(`rustdesk-gap.md` in the project files).
