@@ -8,6 +8,7 @@ use super::{
 };
 use gpui_kit_material::components::ButtonIconPosition;
 use crate::controller;
+use crate::i18n::tr;
 use gpui::{ClickEvent, Context, Div, Entity, FontWeight, div, prelude::*, px};
 use tether_proto::msg::{FileEntry, Msg};
 
@@ -291,7 +292,7 @@ impl RemoteWindow {
                     .items_center()
                     .gap_2()
                     .child(icon("arrow-right-left", 28., t.hint))
-                    .child(div().text_size(px(12.)).text_color(c(t.hint)).child("No transfers yet")),
+                    .child(div().text_size(px(12.)).text_color(c(t.hint)).child(tr("No transfers yet"))),
             );
         }
         for r in f.transfers.iter().rev() {
@@ -299,7 +300,7 @@ impl RemoteWindow {
             let name = r.label.trim_start_matches(['↑', '↓', ' ']).to_string();
             let (color, state) = match (&r.error, r.done) {
                 (Some(e), _) => (t.err, e.clone()),
-                (None, true) => (t.ok, format!("Done, {}", fmt_size(r.bytes))),
+                (None, true) => (t.ok, crate::i18n::trf("Done, {0}", &[&fmt_size(r.bytes)])),
                 (None, false) => (t.muted, format!("{}  {}", fmt_size(r.bytes), r.file)),
             };
             let xfer = r.xfer;
@@ -335,7 +336,7 @@ impl RemoteWindow {
             .flex_none()
             .flex()
             .flex_col()
-            .child(div().h(px(40.)).px_3().flex().items_center().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child("Transfers"))
+            .child(div().h(px(40.)).px_3().flex().items_center().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(tr("Transfers")))
             .child(list)
     }
 
@@ -360,7 +361,7 @@ impl RemoteWindow {
         };
         let has_sel = pane.selected.is_some();
         let title = match side {
-            Side::Local => "Local".to_string(),
+            Side::Local => tr("Local").to_string(),
             Side::Remote => {
                 let s = &self.tabs[idx];
                 s.info.as_ref().map(|i| i.hostname.clone()).unwrap_or_else(|| tether_proto::id::pretty(&s.target))
@@ -376,8 +377,8 @@ impl RemoteWindow {
             .child(div().flex_1().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).child(title));
 
         let send_label = match side {
-            Side::Local => "Send",
-            Side::Remote => "Receive",
+            Side::Local => tr("Send"),
+            Side::Remote => tr("Receive"),
         };
         let header = header
             .child(
@@ -434,7 +435,7 @@ impl RemoteWindow {
                 f.naming = if f.naming == Some(s) { None } else { Some(s) };
             }))
             .child(if f.confirm_delete == Some(side) {
-                button(t, ("del-yes", k), "Delete?", Btn::Danger).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                button(t, ("del-yes", k), tr("Delete?"), Btn::Danger).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(s) = this.tabs.get_mut(idx) {
                         if let Some(f) = s.files.as_mut() {
                             f.delete(&s.handle, side);
@@ -454,7 +455,7 @@ impl RemoteWindow {
 
         let naming = (f.naming == Some(side)).then(|| {
             div().px_2().pb_2().flex().gap_2().child(div().flex_1().child(f.name_input.clone())).child(
-                button(t, ("mk", k), "Create", Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                button(t, ("mk", k), tr("Create"), Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let Some(s) = this.tabs.get_mut(idx) else { return };
                     let Some(f) = s.files.as_mut() else { return };
                     let name = f.name_input.update(cx, |i, cx| i.take(cx));
@@ -474,15 +475,15 @@ impl RemoteWindow {
             .border_color(c(t.border))
             .text_size(px(12.))
             .text_color(c(t.muted))
-            .child(div().flex_1().child("Name"))
-            .child(div().w(px(120.)).child("Modified"))
-            .child(div().w(px(70.)).flex().justify_end().child("Size"));
+            .child(div().flex_1().child(tr("Name")))
+            .child(div().w(px(120.)).child(tr("Modified")))
+            .child(div().w(px(70.)).flex().justify_end().child(tr("Size")));
 
         let mut list = div().id(("list", k)).flex_1().min_h_0().overflow_y_scroll().flex().flex_col();
         if pane.path.is_empty() {
-            list = list.child(div().p_3().text_color(c(t.hint)).child("Loading…"));
+            list = list.child(div().p_3().text_color(c(t.hint)).child(tr("Loading…")));
         } else if pane.entries.is_empty() {
-            list = list.child(div().p_3().text_color(c(t.hint)).child("Empty folder"));
+            list = list.child(div().p_3().text_color(c(t.hint)).child(tr("Empty folder")));
         }
         const MAX_ROWS: usize = 2000;
         for (i, e) in pane.entries.iter().enumerate().take(MAX_ROWS) {
@@ -527,7 +528,7 @@ impl RemoteWindow {
             );
         }
         if pane.entries.len() > MAX_ROWS {
-            list = list.child(div().p_2().text_size(px(12.)).text_color(c(t.muted)).child(format!("…and {} more", pane.entries.len() - MAX_ROWS)));
+            list = list.child(div().p_2().text_size(px(12.)).text_color(c(t.muted)).child(crate::i18n::trf("…and {0} more", &[&(pane.entries.len() - MAX_ROWS)])));
         }
 
         div()

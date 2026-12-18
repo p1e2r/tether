@@ -103,6 +103,10 @@ pub struct Config {
     /// already copied into (once per account).
     #[serde(default)]
     pub book_merged: Vec<String>,
+    /// The app's language (RustDesk's "Language"), as a code such as `de`
+    /// or `zh-CN`; empty follows the system.
+    #[serde(default)]
+    pub language: String,
 }
 
 fn default_direct_port() -> u16 {
@@ -456,6 +460,7 @@ impl Config {
                 managed: Strategy::default(),
                 permanent_managed: false,
                 book_merged: Vec::new(),
+                language: String::new(),
             },
         };
         if let Err(e) = apply_provision(&mut cfg, prov) {

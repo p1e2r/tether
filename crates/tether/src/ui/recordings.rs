@@ -6,6 +6,7 @@ use super::{
     theme::{Theme, c, font, shape, theme},
     widgets::{Btn, button, icon, icon_button, toast},
 };
+use crate::i18n::{tr, trf};
 use crate::recording::{self, Listed, Player};
 use gpui::{
     Bounds, ClickEvent, Context, Corners, Div, FontWeight, MouseButton, MouseDownEvent, Pixels, Render, RenderImage, SharedString, Window,
@@ -217,8 +218,8 @@ impl RecordingsWindow {
             let _ = this.update(cx, |this, cx| {
                 this.export = None;
                 let msg = match r {
-                    Ok(_) => format!("Saved {}", out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
-                    Err(e) => format!("Export failed: {e:#}"),
+                    Ok(_) => trf("Saved {0}", &[&out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()]),
+                    Err(e) => trf("Export failed: {0}", &[&format!("{e:#}")]),
                 };
                 this.show_toast(msg, cx);
             });
@@ -250,7 +251,7 @@ impl RecordingsWindow {
                     .p_3()
                     .text_size(px(font::BODY_MEDIUM))
                     .text_color(c(t.muted))
-                    .child("No recordings yet. Press Record in a session's toolbar to make one."),
+                    .child(tr("No recordings yet. Press Record in a session's toolbar to make one.")),
             );
         }
         for (i, r) in self.rows.iter().enumerate() {
@@ -302,7 +303,7 @@ impl RecordingsWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().text_size(px(font::TITLE_MEDIUM)).font_weight(FontWeight::MEDIUM).child("Recordings"))
+                    .child(div().flex_1().text_size(px(font::TITLE_MEDIUM)).font_weight(FontWeight::MEDIUM).child(tr("Recordings")))
                     .child(icon_button(t, "rec-reload", "refresh-cw", 18.).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.reload();
                         cx.notify();
@@ -331,12 +332,12 @@ impl RecordingsWindow {
 
     fn player_view(&self, t: Theme, cx: &mut Context<Self>) -> Div {
         let Some(p) = &self.player else {
-            let msg = self.error.clone().unwrap_or_else(|| "Pick a recording to play it.".into());
+            let msg = self.error.clone().unwrap_or_else(|| tr("Pick a recording to play it.").into());
             return div().flex_1().flex().items_center().justify_center().text_color(c(t.muted)).child(msg);
         };
         let header = &p.rec.header;
         let title = self.selected.and_then(|i| self.rows.get(i)).map(|r| r.item.name.clone()).unwrap_or_default();
-        let who = if header.incoming { format!("Session from {}, recorded on this computer", header.peer) } else { format!("Session with {}", header.peer) };
+        let who = if header.incoming { trf("Session from {0}, recorded on this computer", &[&header.peer]) } else { trf("Session with {0}", &[&header.peer]) };
         let image = self.image.clone();
         let (w, h) = p.picture.dimensions();
         let screen = canvas(
@@ -387,8 +388,8 @@ impl RecordingsWindow {
             );
         let playing = self.playing.is_some();
         let export_label = match &self.export {
-            Some(p) => format!("Exporting {}%", p.load(Ordering::Relaxed) / 10),
-            None => "Export video".to_string(),
+            Some(p) => trf("Exporting {0}%", &[&(p.load(Ordering::Relaxed) / 10)]),
+            None => tr("Export video").to_string(),
         };
         div()
             .flex_1()

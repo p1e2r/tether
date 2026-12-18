@@ -22,6 +22,7 @@ mod tunnels;
 mod widgets;
 
 use crate::core::CoreRef;
+use crate::i18n::{n_, tr};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{App, AppContext, AssetSource, Bounds, Global, SharedString, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, px, size};
 use std::borrow::Cow;
@@ -65,6 +66,7 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
     gpui_platform::application().with_assets(gpui_kit_material::icons::Assets::with(Assets)).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         gpui_kit_material::init(cx);
+        crate::i18n::set(&core.cfg().language);
         brand::init(&core.cfg().provision);
         cx.set_global(theme::Pref(core.cfg().theme));
         theme::sync(cx);
@@ -127,7 +129,7 @@ pub fn open_recordings(cx: &mut App) {
     let task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("Recordings".into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some(tr("Recordings").into()), ..Default::default() }),
             window_min_size: Some(size(px(720.), px(420.))),
             ..Default::default()
         },
@@ -164,13 +166,13 @@ pub fn open_session(cx: &mut App, target: String, password: String, kind: Sessio
         }
     }
     let title = if files {
-        "File Transfer"
+        n_("File Transfer")
     } else if tunnel {
-        "Port Forward"
+        n_("Port Forward")
     } else if terminal {
-        "Terminal"
+        n_("Terminal")
     } else {
-        "Remote Desktop"
+        n_("Remote Desktop")
     };
     let task = open_remote_window(cx, core, files, title, move |v, window, cx| v.add(target, password, kind, window, cx));
     if own {
@@ -199,7 +201,7 @@ pub fn open_session(cx: &mut App, target: String, password: String, kind: Sessio
 /// "Show displays as individual windows").
 pub fn open_display_window(cx: &mut App, target: String, password: String, kind: SessionKind, display: u8) {
     let core = cx.global::<Windows>().core.clone();
-    open_remote_window(cx, core, false, "Remote Desktop", move |v, window, cx| v.add_display(target, password, kind, display, window, cx)).detach();
+    open_remote_window(cx, core, false, n_("Remote Desktop"), move |v, window, cx| v.add_display(target, password, kind, display, window, cx)).detach();
 }
 
 /// Open a window of sessions and fill it with `fill`.
@@ -220,7 +222,7 @@ fn open_remote_window(
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some(tr(title).into()), ..Default::default() }),
             window_min_size: Some(size(px(560.), px(360.))),
             ..Default::default()
         },

@@ -50,6 +50,7 @@ mod follow;
 mod core;
 mod host;
 mod hostlock;
+mod i18n;
 mod input;
 mod lan;
 mod punch;

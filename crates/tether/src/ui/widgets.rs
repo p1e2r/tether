@@ -210,7 +210,8 @@ impl Render for TextField {
                 .when(!focused, |d| d.border_1().border_color(c(t.hint)).hover(move |s| s.border_color(c(t.text))))
         };
         base.when(empty && focused, |d| d.child(caret()))
-            .when(empty, |d| d.child(div().text_color(c(t.muted)).child(self.placeholder.clone())))
+            // The placeholder is English (marked with `n_`), translated as drawn.
+            .when(empty, |d| d.child(div().text_color(c(t.muted)).child(crate::i18n::tr(&self.placeholder).to_string())))
             .when(!empty, |d| d.child(div().text_color(c(t.text)).when(self.all && focused, |d| d.bg(ca(t.accent, 0x40))).child(shown)))
             .when(!empty && focused, |d| d.child(caret()))
     }

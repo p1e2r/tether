@@ -7,7 +7,11 @@ use super::{
     widgets::{TextField, icon, icon_button},
 };
 use gpui_kit_material::components::IconButtonVariant;
-use crate::{controller::TunnelCmd, tunnel::Forward};
+use crate::{
+    controller::TunnelCmd,
+    i18n::{n_, tr, trf},
+    tunnel::Forward,
+};
 use gpui::{ClickEvent, Context, Div, Entity, FontWeight, div, prelude::*, px};
 
 pub(super) struct FwdRow {
@@ -28,13 +32,13 @@ pub(super) struct TunnelView {
 
 impl TunnelView {
     pub(super) fn new(cx: &mut Context<RemoteWindow>) -> TunnelView {
-        let local = cx.new(|cx| TextField::new("Local port", false, cx));
+        let local = cx.new(|cx| TextField::new(n_("Local port"), false, cx));
         let host = cx.new(|cx| {
-            let mut f = TextField::new("Remote host", false, cx);
+            let mut f = TextField::new(n_("Remote host"), false, cx);
             f.set("localhost", cx);
             f
         });
-        let port = cx.new(|cx| TextField::new("Remote port", false, cx));
+        let port = cx.new(|cx| TextField::new(n_("Remote port"), false, cx));
         TunnelView { rows: vec![], conns: 0, error: None, local, host, port }
     }
 
@@ -44,7 +48,7 @@ impl TunnelView {
                 self.error = None;
                 self.rows.push(FwdRow { fwd, bound });
             }
-            (None, e) => self.error = Some(e.unwrap_or_else(|| "couldn't forward that port".into())),
+            (None, e) => self.error = Some(e.unwrap_or_else(|| tr("couldn't forward that port").into())),
         }
     }
 }
@@ -59,12 +63,12 @@ impl RemoteWindow {
         let port = v.port.read(cx).text.trim().to_string();
         let host = if host.is_empty() { "localhost".to_string() } else { host };
         let (Ok(port), Ok(local_port)) = (port.parse::<u16>(), if local.is_empty() { Ok(0) } else { local.parse::<u16>() }) else {
-            v.error = Some("Ports are numbers from 1 to 65535.".into());
+            v.error = Some(tr("Ports are numbers from 1 to 65535.").into());
             cx.notify();
             return;
         };
         if port == 0 {
-            v.error = Some("Enter the remote port.".into());
+            v.error = Some(tr("Enter the remote port.").into());
             cx.notify();
             return;
         }
@@ -89,9 +93,9 @@ impl RemoteWindow {
             .text_size(px(font::LABEL_LARGE))
             .font_weight(FontWeight::MEDIUM)
             .text_color(c(t.muted))
-            .child(cell(130.).child("Local Port"))
-            .child(div().flex_1().px_3().child("Remote Host"))
-            .child(cell(130.).child("Remote Port"))
+            .child(cell(130.).child(tr("Local Port")))
+            .child(div().flex_1().px_3().child(tr("Remote Host")))
+            .child(cell(130.).child(tr("Remote Port")))
             .child(cell(70.));
         let field = |e: &Entity<TextField>| e.clone();
         let add_row = div()
@@ -151,21 +155,18 @@ impl RemoteWindow {
                     .items_center()
                     .gap_2()
                     .child(icon("cable", 48., t.hint))
-                    .child(div().text_size(px(font::BODY_MEDIUM)).text_color(c(t.muted)).child("No ports forwarded yet")),
+                    .child(div().text_size(px(font::BODY_MEDIUM)).text_color(c(t.muted)).child(tr("No ports forwarded yet"))),
             );
         }
         let hint = match (&v.error, v.rows.first()) {
             (Some(e), _) => div().text_color(c(t.err)).child(e.clone()),
-            (None, Some(r)) => div().child(format!(
-                "Programs on this computer can reach {}:{} on the other computer through localhost:{}.",
-                r.fwd.host, r.fwd.port, r.bound
-            )),
-            (None, None) => div().child("Pick a port on the other computer, then open localhost and the local port here."),
+            (None, Some(r)) => div().child(trf("Programs on this computer can reach {0}:{1} on the other computer through localhost:{2}.", &[&r.fwd.host, &r.fwd.port, &r.bound])),
+            (None, None) => div().child(tr("Pick a port on the other computer, then open localhost and the local port here.")),
         };
         let conns = match v.conns {
-            0 => "No open connections".to_string(),
-            1 => "1 open connection".to_string(),
-            n => format!("{n} open connections"),
+            0 => tr("No open connections").to_string(),
+            1 => tr("1 open connection").to_string(),
+            n => trf("{0} open connections", &[&n]),
         };
         div()
             .flex_1()
