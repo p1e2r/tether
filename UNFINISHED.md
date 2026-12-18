@@ -689,11 +689,16 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
   tested live; Windows (ChangeDisplaySettingsEx, temporary) compiles but
   isn't run; macOS (Core Graphics display modes) only builds in CI. Also
   in the display menu: Custom quality (image quality and fps), Codec
-  (Auto, H.264, JPEG tiles) for this session, and Full screen. Not done
-  yet: custom scale,
-  scroll style, follow remote cursor and window, zoom cursor, keyboard
-  mode, relative mouse, pin toolbar, displays in separate
-  windows. Block user input is in round 12.
+  (Auto, H.264, JPEG tiles) for this session, and Full screen. View
+  options, saved per device: Scale N% (custom scale, 10 to 1000%), scroll
+  with the mouse or with scroll bars, follow remote cursor, follow remote
+  window focus (switches display), zoom cursor, and keyboard Map mode
+  (keys by position) or Translate mode (typed text). The toolbar has a pin;
+  unpinned, it hides when the mouse moves down the screen. Long menus
+  scroll. Follow window focus and display switching on follow aren't
+  tested live (the test machine has one display). Not done: relative
+  mouse mode (GPUI has no pointer lock or cursor warp) and displays in
+  separate windows. Block user input is in round 12.
 
 ## Known gaps
 
