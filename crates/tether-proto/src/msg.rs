@@ -522,6 +522,15 @@ pub enum Msg {
         width: u32,
         height: u32,
     },
+    /// Controller -> host: say when the mouse pointer, or the window in
+    /// front, moves to another display, so the view can follow it.
+    SetFollow {
+        cursor: bool,
+        window: bool,
+    },
+    /// Host -> controller: the pointer or the window in front is now on
+    /// this display (sent once per move, only when asked with `SetFollow`).
+    FollowDisplay(u8),
 }
 
 /// Sound in sessions: Opus at this rate, in frames of this many samples per channel.

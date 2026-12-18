@@ -69,6 +69,8 @@ pub enum Event {
     Privacy { on: bool, error: Option<String> },
     /// The sizes a display of the other computer can switch to, and its size now.
     Resolutions { display: u8, current: (u32, u32), list: Vec<(u32, u32)> },
+    /// The pointer or the window in front moved to this display over there.
+    FollowDisplay(u8),
     /// An action (lock, restart, Ctrl+Alt+Del) ran over there, or why not.
     ActionDone { action: RemoteAction, error: Option<String> },
     Closed(String),
@@ -593,6 +595,7 @@ async fn run(
                     Msg::HostRecording(on) => emit(Event::HostRecording(on)),
                     Msg::PrivacyState { on, error } => emit(Event::Privacy { on, error }),
                     Msg::Resolutions { display, current, list } => emit(Event::Resolutions { display, current, list }),
+                    Msg::FollowDisplay(d) => emit(Event::FollowDisplay(d)),
                     Msg::ActionDone { action, error } => emit(Event::ActionDone { action, error }),
                     Msg::Bye(r) => {
                         if let Some(r) = rec.take() {

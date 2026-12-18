@@ -403,6 +403,10 @@ async fn serve(
         }};
     }
 
+    // Which display the pointer or the window in front is on, when the
+    // controller follows them.
+    let (follow_tx, mut follow_rx) = mpsc::channel::<u8>(4);
+    let follow = (kind == SessionKind::Control && perms.view).then(|| crate::follow::Follow::spawn(follow_tx));
     let mut rx = e.rx;
     // Displays whose size the person connected changed: their size before.
     let mut resized: std::collections::HashMap<u8, (u32, u32)> = std::collections::HashMap::new();
@@ -486,6 +490,7 @@ async fn serve(
                         tx.send(&Msg::Audio { seq: audio_seq, data: p }).await?;
                     }
                 }
+                Some(d) = follow_rx.recv() => tx.send(&Msg::FollowDisplay(d)).await?,
                 Some((action, error)) = act_rx.recv() => {
                     audit(AuditEvent::Action { session: session.to_string(), action: crate::actions::name(action).into(), error: error.clone() });
                     tx.send(&Msg::ActionDone { action, error }).await?;
@@ -527,6 +532,7 @@ async fn serve(
                             ctl.fps.store(fps.min(max_fps) as u32, Ordering::Relaxed);
                         }
                         Msg::Refresh => ctl.force_full.store(true, Ordering::Release),
+                        Msg::SetFollow { cursor, window } => if let Some(f) = &follow { f.set(cursor, window) },
                         Msg::SetResolution { display, width, height } if kind == SessionKind::Control && perms.input => {
                             let i = display as usize;
                             let r = tokio::task::spawn_blocking(move || {

@@ -58,6 +58,9 @@ pub struct Config {
     /// How the other computer sends its screen to this one.
     #[serde(default)]
     pub codec: CodecPref,
+    /// The session toolbar hides itself when the mouse leaves it.
+    #[serde(default)]
+    pub toolbar_unpinned: bool,
     /// Let computers on the local network connect by IP address, without the server.
     #[serde(default)]
     pub direct_access: bool,
@@ -213,6 +216,31 @@ pub enum ViewStyle {
     /// Fit the window, growing small screens too.
     #[default]
     Stretch,
+    /// A size picked by percent (`ViewOpts::scale`); the view follows the mouse.
+    Custom,
+}
+
+/// How a remote screen larger than the window is moved around.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollStyle {
+    /// The view follows the mouse.
+    #[default]
+    Auto,
+    /// Scroll bars move the view.
+    Bars,
+}
+
+/// How keys pressed here reach the other computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyboardMode {
+    /// Each key is pressed and released over there as here, with its
+    /// modifiers (for shortcuts and games).
+    Map,
+    /// What is typed here is typed over there, as characters.
+    #[default]
+    Translate,
 }
 
 /// Display and input options of a session, remembered per computer.
@@ -235,6 +263,29 @@ pub struct ViewOpts {
     pub no_clipboard: bool,
     #[serde(default)]
     pub lock_after: bool,
+    /// Custom scale in percent (10 to 1000; 0 means 100).
+    #[serde(default)]
+    pub scale: u16,
+    #[serde(default)]
+    pub scroll: ScrollStyle,
+    /// Move the view, and switch displays, with the other computer's pointer.
+    #[serde(default)]
+    pub follow_cursor: bool,
+    /// Switch to the display the window in front is on.
+    #[serde(default)]
+    pub follow_window: bool,
+    /// Draw the other computer's pointer at the view's scale.
+    #[serde(default)]
+    pub zoom_cursor: bool,
+    #[serde(default)]
+    pub keyboard: KeyboardMode,
+}
+
+impl ViewOpts {
+    /// Custom scale as a factor (1.0 is 100%).
+    pub fn scale_factor(&self) -> f32 {
+        if self.scale == 0 { 1.0 } else { self.scale.clamp(10, 1000) as f32 / 100.0 }
+    }
 }
 
 /// How an incoming session is let in.
@@ -383,6 +434,7 @@ impl Config {
                 tags: Vec::new(),
                 quality: Quality::default(),
                 codec: CodecPref::default(),
+                toolbar_unpinned: false,
                 last_id: None,
                 provision: ProvisionConfig::default(),
                 provision_key: None,

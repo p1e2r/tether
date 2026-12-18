@@ -17,7 +17,7 @@ use gpui_kit_material::{
     tokens::elevation,
 };
 use crate::{
-    config::{CodecPref, Quality, ViewOpts, ViewStyle},
+    config::{CodecPref, KeyboardMode, Quality, ScrollStyle, ViewOpts, ViewStyle},
     controller::{self, Event},
     core::{ChatLine, CoreRef},
 };
@@ -122,6 +122,16 @@ pub struct Session {
     cursor: Option<(i32, i32)>,
     /// Where the local mouse is over the screen (Original size follows it).
     pointer: Rc<Cell<Option<Point<Pixels>>>>,
+    /// With scroll bars: the part of a large screen shown, as fractions
+    /// across and down (0 is the left or top edge).
+    pan: Rc<Cell<(f32, f32)>>,
+    /// The area the screen is drawn in, as last painted.
+    area: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// A scroll bar is being dragged: down the screen (or across), where the
+    /// mouse went down and the fraction then.
+    bar_drag: Option<(bool, f32, f32)>,
+    /// The custom scale dialog is open with this percent.
+    scale_dialog: Option<u16>,
     /// Quality monitor: frames and bytes this second, and the last results.
     meter: (Instant, u32, usize),
     fps: u32,
@@ -154,8 +164,23 @@ impl Session {
     fn set_opts(&mut self, core: &CoreRef, f: impl FnOnce(&mut ViewOpts)) {
         f(&mut self.opts);
         self.handle.clipboard.store(!self.opts.no_clipboard, std::sync::atomic::Ordering::Relaxed);
+        self.send_follow();
         let (target, opts) = (self.target.clone(), self.opts);
         core.update_cfg(|c| c.peers.entry(target).or_default().view = opts);
+    }
+
+    /// Ask the other computer to say when its pointer or front window moves
+    /// to another display, as the options say.
+    fn send_follow(&self) {
+        if self.connected && self.kind == SessionKind::Control {
+            self.send(Msg::SetFollow { cursor: self.opts.follow_cursor, window: self.opts.follow_window });
+        }
+    }
+
+    /// The view is larger than the window can move around: original size or
+    /// a custom scale.
+    fn movable(&self) -> bool {
+        matches!(self.opts.style, ViewStyle::Original | ViewStyle::Custom)
     }
 
     /// Mouse and keyboard go to the other computer.
@@ -217,6 +242,9 @@ impl Session {
                     let (quality, fps) = self.quality.preset();
                     self.send(Msg::SetQuality { quality, fps });
                 }
+                if self.opts.follow_cursor || self.opts.follow_window {
+                    self.send_follow();
+                }
                 if let Some(f) = self.files.as_mut() {
                     f.sep = if self.info.as_ref().is_some_and(|i| i.os == "windows") { "\\" } else { "/" };
                     let req = f.req();
@@ -262,6 +290,13 @@ impl Session {
                 self.dirty = true;
             }
             Event::Cursor { x, y } => self.cursor = Some((x, y)),
+            Event::FollowDisplay(d) => {
+                if d != self.display && self.displays.iter().any(|x| x.index == d) {
+                    self.display = d;
+                    self.cursor = None;
+                    self.send(Msg::SelectDisplay(d));
+                }
+            }
             Event::Delay(ms) => self.delay = Some(ms),
             Event::Clipboard(_) => {}
             Event::Fs(m) => {
@@ -405,6 +440,9 @@ impl Session {
     // --- input --------------------------------------------------------------
 
     fn mouse_move(&mut self, p: Point<Pixels>) {
+        if self.drag_bar(p) {
+            return;
+        }
         if let Some(r) = self.remote_pos(p) {
             if r != self.last_mouse {
                 self.last_mouse = r;
@@ -414,6 +452,9 @@ impl Session {
     }
 
     fn mouse_button(&mut self, p: Point<Pixels>, b: MouseButton, down: bool) {
+        if !down && self.bar_drag.take().is_some() {
+            return;
+        }
         let swap = self.opts.swap_buttons;
         let button = match b {
             MouseButton::Left if swap => RButton::Right,
@@ -445,6 +486,19 @@ impl Session {
         }
     }
 
+    /// Move a dragged scroll bar. Returns whether one is dragged.
+    fn drag_bar(&mut self, p: Point<Pixels>) -> bool {
+        let Some((down, start, frac)) = self.bar_drag else { return false };
+        let (Some(area), Some((draw, _))) = (self.area.get(), self.view.get()) else { return true };
+        let (len, room) = if down { (f32::from(draw.size.height), f32::from(area.size.height)) } else { (f32::from(draw.size.width), f32::from(area.size.width)) };
+        let (_, travel) = bar_thumb(room, len);
+        let at = f32::from(if down { p.y } else { p.x });
+        let f = if travel > 0.0 { (frac + (at - start) / travel).clamp(0.0, 1.0) } else { 0.0 };
+        let (x, y) = self.pan.get();
+        self.pan.set(if down { (x, f) } else { (f, y) });
+        true
+    }
+
     /// Local "command" key becomes Control when a Mac controls a PC.
     fn platform_key(&self) -> Key {
         let host_mac = self.info.as_ref().is_some_and(|i| i.os == "macos");
@@ -453,7 +507,10 @@ impl Session {
 
     fn sync_mods(&mut self, m: Modifiers) {
         let plat = self.platform_key();
-        let pairs = [(self.mods.control, m.control, Key::Control), (self.mods.alt, m.alt, Key::Alt), (self.mods.platform, m.platform, plat)];
+        let mut pairs = vec![(self.mods.control, m.control, Key::Control), (self.mods.alt, m.alt, Key::Alt), (self.mods.platform, m.platform, plat)];
+        if self.opts.keyboard == KeyboardMode::Map {
+            pairs.push((self.mods.shift, m.shift, Key::Shift));
+        }
         for (was, now, k) in pairs {
             if was != now {
                 self.send(Msg::Key { key: k, down: now });
@@ -466,6 +523,15 @@ impl Session {
         let k = &ev.keystroke;
         let m = k.modifiers;
         self.sync_mods(m);
+        if self.opts.keyboard == KeyboardMode::Map {
+            // Each key down and up over there as here; modifiers are already sent.
+            if let Some(key) = map_key(&k.key).or_else(|| char_key(&k.key)) {
+                if self.down.insert(k.key.clone()) || ev.is_held {
+                    self.send(Msg::Key { key, down: true });
+                }
+            }
+            return;
+        }
         let chord = m.control || m.platform || (m.alt && !MAC);
         if !chord {
             if let Some(t) = &k.key_char {
@@ -489,10 +555,19 @@ impl Session {
 
     fn key_up(&mut self, ev: &KeyUpEvent) {
         if self.down.remove(&ev.keystroke.key) {
-            if let Some(key) = map_key(&ev.keystroke.key) {
+            if let Some(key) = map_key(&ev.keystroke.key).or_else(|| char_key(&ev.keystroke.key)) {
                 self.send(Msg::Key { key, down: false });
             }
         }
+    }
+}
+
+/// A key that types one character, as itself (lower case).
+fn char_key(name: &str) -> Option<Key> {
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_control() => Some(Key::Char(c.to_lowercase().next().unwrap_or(c))),
+        _ => None,
     }
 }
 
@@ -541,6 +616,8 @@ pub struct RemoteWindow {
     active: usize,
     next_sid: u64,
     toolbar_open: bool,
+    /// The toolbar hides when the mouse goes down the screen.
+    toolbar_unpinned: bool,
     menu: Option<Menu<Self>>,
     toast: Option<(SharedString, Instant)>,
     /// "Keep this window on top" is on.
@@ -580,7 +657,8 @@ impl RemoteWindow {
             }
         })
         .detach();
-        RemoteWindow { core, files_mode, wake, tabs: vec![], active: 0, next_sid: 0, toolbar_open: true, menu: None, toast: None, on_top: false }
+        let toolbar_unpinned = core.cfg().toolbar_unpinned;
+        RemoteWindow { core, files_mode, wake, tabs: vec![], active: 0, next_sid: 0, toolbar_open: true, toolbar_unpinned, menu: None, toast: None, on_top: false }
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
@@ -763,6 +841,10 @@ impl RemoteWindow {
             opts: Default::default(),
             cursor: None,
             pointer: Rc::new(Cell::new(None)),
+            pan: Rc::new(Cell::new((0.0, 0.0))),
+            area: Rc::new(Cell::new(None)),
+            bar_drag: None,
+            scale_dialog: None,
             meter: (Instant::now(), 0, 0),
             fps: 0,
             bytes_per_sec: 0,
@@ -1140,6 +1222,26 @@ impl RemoteWindow {
                 .checked(opts.style == v)
             })
             .collect();
+            items.push(
+                MenuItem::new(format!("Scale {}%…", (opts.scale_factor() * 100.).round()), move |this: &mut Self, _, _| {
+                    if let Some(t) = this.tabs.get_mut(idx) {
+                        t.scale_dialog = Some((t.opts.scale_factor() * 100.).round() as u16);
+                    }
+                })
+                .checked(opts.style == ViewStyle::Custom),
+            );
+            if matches!(opts.style, ViewStyle::Original | ViewStyle::Custom) {
+                for (n, (v, label)) in [(ScrollStyle::Auto, "Scroll with the mouse"), (ScrollStyle::Bars, "Scroll bars")].into_iter().enumerate() {
+                    let item = MenuItem::new(label, move |this: &mut Self, _, _| {
+                        let core = this.core.clone();
+                        if let Some(t) = this.tabs.get_mut(idx) {
+                            t.set_opts(&core, |o| o.scroll = v);
+                        }
+                    })
+                    .checked(opts.scroll == v);
+                    items.push(if n == 0 { item.divider() } else { item });
+                }
+            }
             for (n, q) in Quality::ALL.into_iter().enumerate() {
                 let item = MenuItem::new(q.label(), move |this: &mut Self, _, _| {
                     if let Some(t) = this.tabs.get_mut(idx) {
@@ -1182,6 +1284,15 @@ impl RemoteWindow {
                 .checked(on)
             };
             items.push(toggle("Show remote cursor", opts.show_remote_cursor, |o| o.show_remote_cursor ^= true).divider());
+            if opts.show_remote_cursor {
+                items.push(toggle("Zoom cursor", opts.zoom_cursor, |o| o.zoom_cursor ^= true));
+            }
+            if s.kind == SessionKind::Control {
+                items.push(toggle("Follow remote cursor", opts.follow_cursor, |o| o.follow_cursor ^= true));
+                if s.displays.len() > 1 {
+                    items.push(toggle("Follow remote window focus", opts.follow_window, |o| o.follow_window ^= true));
+                }
+            }
             items.push(toggle("Show quality monitor", opts.quality_monitor, |o| o.quality_monitor ^= true));
             items.push(
                 MenuItem::new("Refresh", move |this: &mut Self, _, _| {
@@ -1225,7 +1336,18 @@ impl RemoteWindow {
                 };
                 let mut items = Vec::new();
                 if perms.input {
-                    items.push(toggle("View only", opts.view_only, |o| o.view_only ^= true));
+                    for (v, label) in [(KeyboardMode::Map, "Map mode"), (KeyboardMode::Translate, "Translate mode")] {
+                        items.push(
+                            MenuItem::new(label, move |this: &mut Self, _, _| {
+                                let core = this.core.clone();
+                                if let Some(t) = this.tabs.get_mut(idx) {
+                                    t.set_opts(&core, |o| o.keyboard = v);
+                                }
+                            })
+                            .checked(opts.keyboard == v),
+                        );
+                    }
+                    items.push(toggle("View only", opts.view_only, |o| o.view_only ^= true).divider());
                     items.push(toggle("Swap left and right mouse buttons", opts.swap_buttons, |o| o.swap_buttons ^= true));
                     items.push(toggle("Reverse mouse wheel", opts.reverse_wheel, |o| o.reverse_wheel ^= true));
                     items.push(toggle("Lock the computer when the session ends", opts.lock_after, |o| o.lock_after ^= true));
@@ -1403,6 +1525,13 @@ impl RemoteWindow {
                 }
             })));
         }
+        // Pinned: the toolbar stays; otherwise it hides when the mouse leaves it.
+        let pinned = !self.toolbar_unpinned;
+        bar = bar.child(Self::tool_on("tb-pin", if pinned { "pin" } else { "pin-off" }, pinned, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.toolbar_unpinned = pinned;
+            this.core.update_cfg(|c| c.toolbar_unpinned = pinned);
+            cx.notify();
+        })));
         bar = bar.child(Self::tool("tb-close", "x", true).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.close_tab(idx, window, cx))));
 
         div().absolute().top_0().left_0().right_0().flex().flex_col().items_center().child(
@@ -1559,6 +1688,19 @@ impl RemoteWindow {
         }))
     }
 
+    /// A − or + button in the custom scale dialog: steps of 10 up to 200%,
+    /// then 50.
+    fn scale_step(cx: &mut Context<Self>, sid: u64, d: i32) -> Step {
+        Box::new(cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+            if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                if let Some(p) = t.scale_dialog.as_mut() {
+                    *p = scale_stepped(*p, d);
+                }
+            }
+            cx.notify();
+        }))
+    }
+
     fn tab_dialog(&mut self, idx: usize, t: Theme, cx: &mut Context<Self>) -> Option<Div> {
         let s = &self.tabs[idx];
         let sid = s.sid;
@@ -1615,6 +1757,48 @@ impl RemoteWindow {
                             if let Some((quality, fps)) = t.quality_dialog.take() {
                                 t.custom_quality = Some((quality, fps));
                                 t.send(Msg::SetQuality { quality, fps });
+                            }
+                        }
+                        cx.notify();
+                    }))),
+            ));
+        }
+        if let Some(pct) = s.scale_dialog.filter(|_| s.connected) {
+            return Some(dialog(
+                t,
+                "Custom scale",
+                Some("tv-minimal"),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child("Scale"))
+                            .child(icon_button(t, ("sc", 0usize), "minus", 18.).on_click(Self::scale_step(cx, sid, -10)))
+                            .child(div().w(px(64.)).flex().justify_center().child(format!("{pct}%")))
+                            .child(icon_button(t, ("sc", 1usize), "plus", 18.).on_click(Self::scale_step(cx, sid, 10))),
+                    )
+                    .child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child("100% shows one pixel over there as one pixel here. A larger screen moves with the mouse or scroll bars.")),
+                div()
+                    .flex()
+                    .child(button(t, "sc-cancel", "Cancel", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                            t.scale_dialog = None;
+                        }
+                        cx.notify();
+                    })))
+                    .child(button(t, "sc-ok", "OK", Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let core = this.core.clone();
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                            if let Some(p) = t.scale_dialog.take() {
+                                t.set_opts(&core, |o| {
+                                    o.style = ViewStyle::Custom;
+                                    o.scale = p;
+                                });
                             }
                         }
                         cx.notify();
@@ -1786,20 +1970,41 @@ impl RemoteWindow {
         let (w, h) = t.size;
         let view = t.view.clone();
         let style = t.opts.style;
+        let scale = t.opts.scale_factor();
         let pointer = t.pointer.clone();
+        let (pan, area_cell) = (t.pan.clone(), t.area.clone());
+        let bars = t.movable() && t.opts.scroll == ScrollStyle::Bars;
+        // Following the pointer over there: the view keeps it in sight.
+        let follow_remote = t.opts.follow_cursor && t.movable();
+        let remote_at = t.cursor;
         let cursor = t.opts.show_remote_cursor.then_some(t.cursor).flatten();
+        let zoom_cursor = t.opts.zoom_cursor;
         let screen = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
+                area_cell.set(Some(bounds));
                 let Some(image) = image else {
                     view.set(None);
                     return;
                 };
-                let (draw, s) = fit(bounds, (w, h), style, window.scale_factor(), pointer.get());
+                let focus = match remote_at.filter(|_| follow_remote) {
+                    Some((x, y)) => {
+                        let f = ((x as f32 / w.max(1) as f32).clamp(0.0, 1.0), (y as f32 / h.max(1) as f32).clamp(0.0, 1.0));
+                        if bars {
+                            pan.set(f);
+                        }
+                        Focus::Frac(f)
+                    }
+                    None if bars => Focus::Frac(pan.get()),
+                    None => Focus::Mouse(pointer.get()),
+                };
+                let (draw, s) = fit(bounds, (w, h), style, scale, window.scale_factor(), focus);
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                     let _ = window.paint_image(draw, draw, Corners::default(), image, 0, false);
                     if let Some((cx_, cy_)) = cursor {
-                        paint_cursor(window, point(draw.origin.x + px(cx_ as f32 * s), draw.origin.y + px(cy_ as f32 * s)));
+                        // Zoomed: as big as the pointer is over there.
+                        let size = if zoom_cursor { (s * window.scale_factor()).clamp(0.25, 8.0) } else { 1.0 };
+                        paint_cursor(window, point(draw.origin.x + px(cx_ as f32 * s), draw.origin.y + px(cy_ as f32 * s)), size);
                     }
                 });
                 view.set(Some((draw, s)));
@@ -1807,16 +2012,81 @@ impl RemoteWindow {
         )
         .size_full();
         let input = t.input_on();
-        let follow = style == ViewStyle::Original;
-        let mut area = div().id(("screen", idx)).size_full().bg(gpui::black()).track_focus(&t.focus).child(screen);
+        let follow = t.movable() && t.opts.scroll == ScrollStyle::Auto;
+        let mut area = div().id(("screen", idx)).relative().size_full().bg(gpui::black()).track_focus(&t.focus).child(screen);
         if follow {
-            // In original size the view follows the mouse, input or not.
+            // The view follows the mouse, input or not.
             area = area.on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 if let Some(t) = this.tabs.get_mut(idx) {
                     t.pointer.set(Some(ev.position));
                     cx.notify();
                 }
             }));
+        }
+        // Not pinned: the toolbar hides once the mouse goes down the screen.
+        area = area.on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+            if this.toolbar_open && this.toolbar_unpinned && this.menu.is_none() {
+                let top = this.tabs.get(idx).and_then(|t| t.area.get()).map(|a| a.origin.y).unwrap_or_default();
+                if ev.position.y > top + px(TOOLBAR_ROOM) {
+                    this.toolbar_open = false;
+                    cx.notify();
+                }
+            }
+        }));
+        if bars {
+            // Dragging works with input off too.
+            area = area
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                    if let Some(t) = this.tabs.get_mut(idx) {
+                        if t.bar_drag.is_some() && !t.input_on() {
+                            t.drag_bar(ev.position);
+                        }
+                        if t.bar_drag.is_some() {
+                            cx.notify();
+                        }
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseUpEvent, _, _| {
+                        if let Some(t) = this.tabs.get_mut(idx) {
+                            if !t.input_on() {
+                                t.bar_drag = None;
+                            }
+                        }
+                    }),
+                );
+            if let (Some(a), Some((draw, _))) = (t.area.get(), t.view.get()) {
+                let (x, y) = t.pan.get();
+                for down in [false, true] {
+                    let (room, len, f) = if down { (f32::from(a.size.height), f32::from(draw.size.height), y) } else { (f32::from(a.size.width), f32::from(draw.size.width), x) };
+                    if len <= room + 0.5 {
+                        continue;
+                    }
+                    let (thumb, travel) = bar_thumb(room, len);
+                    let track = div().id(("bar", down as usize)).absolute().bg(gpui::hsla(0., 0., 0., 0.35)).cursor_pointer();
+                    let track = if down { track.top_0().right_0().bottom(px(BAR)).w(px(BAR)) } else { track.left_0().bottom_0().right(px(BAR)).h(px(BAR)) };
+                    let knob = div().absolute().rounded_full().bg(gpui::hsla(0., 0., 1., 0.55));
+                    let knob = if down { knob.left(px(2.)).w(px(BAR - 4.)).top(px(f * travel)).h(px(thumb)) } else { knob.top(px(2.)).h(px(BAR - 4.)).left(px(f * travel)).w(px(thumb)) };
+                    let origin = if down { f32::from(a.origin.y) } else { f32::from(a.origin.x) };
+                    area = area.child(track.child(knob).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let Some(t) = this.tabs.get_mut(idx) else { return };
+                            let at = f32::from(if down { ev.position.y } else { ev.position.x });
+                            let (px_, py_) = t.pan.get();
+                            let cur = if down { py_ } else { px_ };
+                            // On the track outside the knob: jump there.
+                            let start = origin + cur * travel;
+                            let f = if at < start || at > start + thumb { ((at - origin - thumb / 2.) / travel.max(1.)).clamp(0.0, 1.0) } else { cur };
+                            t.pan.set(if down { (px_, f) } else { (f, py_) });
+                            t.bar_drag = Some((down, at, f));
+                            cx.notify();
+                        }),
+                    ));
+                }
+            }
         }
         if input {
             area = area
@@ -1877,40 +2147,76 @@ impl RemoteWindow {
     }
 }
 
+fn scale_stepped(p: u16, d: i32) -> u16 {
+    let p = p as i32;
+    let by = if p + d > 200 || (p > 200 && d < 0) { d * 5 } else { d };
+    (p + by).clamp(10, 1000) as u16
+}
+
+/// How far down the screen the toolbar reaches, with its hide button.
+const TOOLBAR_ROOM: f32 = 140.;
+
+/// Scroll bar thickness.
+const BAR: f32 = 10.;
+
+/// A scroll bar's knob length and how far it can move, for a view `len`
+/// long in a window `room` long.
+fn bar_thumb(room: f32, len: f32) -> (f32, f32) {
+    let track = (room - BAR).max(1.);
+    let thumb = (track * room / len.max(1.)).clamp(24.0_f32.min(track), track);
+    (thumb, track - thumb)
+}
+
+/// What decides the part of a large screen shown.
+#[derive(Clone, Copy)]
+enum Focus {
+    /// The local mouse's place across the window.
+    Mouse(Option<Point<Pixels>>),
+    /// Fractions across and down.
+    Frac((f32, f32)),
+}
+
 /// Where to draw a remote screen of `img` pixels inside `bounds`, and the
-/// scale (window px per remote px). In original size a screen larger than
-/// the window moves with the mouse so every part can be reached.
-fn fit(bounds: Bounds<Pixels>, img: (usize, usize), style: ViewStyle, scale_factor: f32, mouse: Option<Point<Pixels>>) -> (Bounds<Pixels>, f32) {
+/// scale (window px per remote px). In original size or a custom scale a
+/// screen larger than the window moves with `focus`, so every part can be
+/// reached.
+fn fit(bounds: Bounds<Pixels>, img: (usize, usize), style: ViewStyle, custom: f32, scale_factor: f32, focus: Focus) -> (Bounds<Pixels>, f32) {
     let (w, h) = (img.0.max(1) as f32, img.1.max(1) as f32);
     let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     let fit = (bw / w).min(bh / h);
+    let one = 1.0 / scale_factor.max(0.1);
     let s = match style {
         ViewStyle::Stretch => fit,
-        ViewStyle::Shrink => fit.min(1.0 / scale_factor.max(0.1)),
-        ViewStyle::Original => 1.0 / scale_factor.max(0.1),
+        ViewStyle::Shrink => fit.min(one),
+        ViewStyle::Original => one,
+        ViewStyle::Custom => one * custom,
     };
     let (dw, dh) = (w * s, h * s);
-    let place = |len: f32, area: f32, origin: f32, m: Option<f32>| {
+    let place = |len: f32, area: f32, origin: f32, f: f32| {
         if len <= area {
             return origin + (area - len) / 2.0;
         }
-        // Larger than the window: the mouse's place across the window picks
-        // the part shown.
-        let f = m.map(|m| ((m - origin) / area).clamp(0.0, 1.0)).unwrap_or(0.0);
-        origin - (len - area) * f
+        origin - (len - area) * f.clamp(0.0, 1.0)
     };
-    let x = place(dw, bw, f32::from(bounds.origin.x), mouse.map(|m| f32::from(m.x)));
-    let y = place(dh, bh, f32::from(bounds.origin.y), mouse.map(|m| f32::from(m.y)));
+    let (fx, fy) = match focus {
+        Focus::Frac(f) => f,
+        Focus::Mouse(m) => m
+            .map(|m| (f32::from(m.x - bounds.origin.x) / bw.max(1.), f32::from(m.y - bounds.origin.y) / bh.max(1.)))
+            .unwrap_or((0.0, 0.0)),
+    };
+    let x = place(dw, bw, f32::from(bounds.origin.x), fx);
+    let y = place(dh, bh, f32::from(bounds.origin.y), fy);
     (Bounds::new(point(px(x), px(y)), size(px(dw), px(dh))), s)
 }
 
 /// The other computer's mouse pointer: a small white arrow with a dark edge.
-fn paint_cursor(window: &mut Window, at: Point<Pixels>) {
+/// `size` 1 is its usual size.
+fn paint_cursor(window: &mut Window, at: Point<Pixels>, size: f32) {
     let pts = [(0., 0.), (0., 16.), (4.5, 12.), (7.5, 18.5), (10., 17.5), (7., 11.), (12., 11.)];
     let path = |mut b: gpui::PathBuilder| {
-        b.move_to(point(at.x + px(pts[0].0), at.y + px(pts[0].1)));
+        b.move_to(point(at.x + px(pts[0].0 * size), at.y + px(pts[0].1 * size)));
         for (x, y) in &pts[1..] {
-            b.line_to(point(at.x + px(*x), at.y + px(*y)));
+            b.line_to(point(at.x + px(*x * size), at.y + px(*y * size)));
         }
         b.close();
         b.build().ok()
@@ -1989,7 +2295,35 @@ impl Render for RemoteWindow {
             .text_size(px(14.))
             .child(self.tab_bar(t, cx))
             .child(body)
-            .when_some(menu_layer(self, cx), |d, m| d.child(m))
+            .when_some(menu_layer(self, window, cx), |d, m| d.child(m))
             .when_some(toast_text, |d, s| d.child(toast(t, s)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_steps() {
+        assert_eq!(scale_stepped(100, 10), 110);
+        assert_eq!(scale_stepped(200, 10), 250);
+        assert_eq!(scale_stepped(250, -10), 200);
+        assert_eq!(scale_stepped(10, -10), 10);
+        assert_eq!(scale_stepped(1000, 10), 1000);
+    }
+
+    #[test]
+    fn custom_scale_and_focus() {
+        let b = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+        // 200% of a 1000x500 screen on a 1x display: 2000x1000, scrolled to the end.
+        let (d, s) = fit(b, (1000, 500), ViewStyle::Custom, 2.0, 1.0, Focus::Frac((1.0, 1.0)));
+        assert_eq!(s, 2.0);
+        assert_eq!((f32::from(d.origin.x), f32::from(d.origin.y)), (-1200., -400.));
+        // Fits: centred whatever the focus.
+        let (d, _) = fit(b, (400, 300), ViewStyle::Custom, 1.0, 1.0, Focus::Frac((1.0, 1.0)));
+        assert_eq!((f32::from(d.origin.x), f32::from(d.origin.y)), (200., 150.));
+        let (thumb, travel) = bar_thumb(600., 1000.);
+        assert!(thumb > 24. && travel > 0. && (thumb + travel - 590.).abs() < 0.01);
     }
 }

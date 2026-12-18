@@ -2519,7 +2519,7 @@ fn muted_text(t: Theme, s: &'static str) -> Div {
 }
 
 impl Render for MainWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
         let body = match self.page {
             Page::Home => self.home(t, cx),
@@ -2537,7 +2537,7 @@ impl Render for MainWindow {
             .child(self.tab_bar(t, cx))
             .child(body)
             .when_some(self.dialog_layer(t, cx), |d, l| d.child(l))
-            .when_some(menu_layer(self, cx), |d, m| d.child(m))
+            .when_some(menu_layer(self, window, cx), |d, m| d.child(m))
             .when_some(toast_text, |d, s| d.child(toast(t, s)))
     }
 }

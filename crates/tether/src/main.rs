@@ -46,6 +46,7 @@ mod clipboard;
 mod config;
 mod controller;
 mod files;
+mod follow;
 mod core;
 mod host;
 mod hostlock;
@@ -743,7 +744,7 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 // changing would otherwise never let the session end.
                 finish_at.get_or_insert(tokio::time::Instant::now() + Duration::from_millis(1500 + wait * 1000));
             }
-            controller::Event::Cursor { .. } | controller::Event::Delay(_) => {}
+            controller::Event::Cursor { .. } | controller::Event::Delay(_) | controller::Event::FollowDisplay(_) => {}
             controller::Event::Resolutions { display, current, list } => {
                 let l: Vec<String> = list.iter().map(|(w, h)| format!("{w}x{h}")).collect();
                 println!("display {} is {}x{}; can switch to {}", display + 1, current.0, current.1, l.join(", "));
