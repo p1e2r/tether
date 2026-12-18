@@ -80,7 +80,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p tether -p tetherd
       - name: Web client
-        run: sh packaging/web/build.sh "$PWD/target/web"
+        run: cargo xtask web "$PWD/target/web"
         env:
           CARGO_LOCKED: --locked
       - name: Package
@@ -96,7 +96,7 @@ jobs:
           cp -r target/web $srv/web
           tar czf dist/$srv.tar.gz $srv
       - name: Debian package
-        run: sh packaging/linux/build-deb.sh "$VERSION" target/release/tether dist
+        run: cargo xtask deb "$VERSION" target/release/tether dist
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -163,13 +163,18 @@ jobs:
       - name: Installer
         shell: pwsh
         run: |
-          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
-            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-            if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-            $env:PATH += ";${env:ProgramFiles(x86)}\Inno Setup 6"
-          }
-          New-Item -ItemType Directory -Force dist | Out-Null
-          iscc /DAppVersion=$env:VERSION /DSourceExe="$PWD\target\release\tether.exe" /DOutputDir="$PWD\dist" packaging\windows\tether.iss
+          cargo xtask windows-installer $env:VERSION target\release\tether.exe dist
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # Try it: install for this user without asking, check, then remove it.
+          $setup = "dist\tether-$env:VERSION-windows-x86_64-setup.exe"
+          $p = Start-Process $setup -ArgumentList "/S", "/CURRENTUSER", "/NORUN" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { "setup exited with $($p.ExitCode)"; exit 1 }
+          $dir = Join-Path $env:LOCALAPPDATA "Programs\Tether"
+          if (-not (Test-Path "$dir\tether.exe")) { "tether.exe wasn't installed in $dir"; exit 1 }
+          $p = Start-Process "$dir\uninstall.exe" -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { "uninstall exited with $($p.ExitCode)"; exit 1 }
+          Start-Sleep -Seconds 5
+          if (Test-Path "$dir\tether.exe") { "tether.exe is still in $dir"; exit 1 }
           $zip = "tether-$env:VERSION-windows-x86_64"
           New-Item -ItemType Directory -Force $zip | Out-Null
           Copy-Item target\release\tether.exe, LICENSE, README.md $zip

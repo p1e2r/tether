@@ -142,9 +142,24 @@ fn pinned(id: &str) -> Option<Vec<u8>> {
         .and_then(|h| hex::decode(h).ok())
 }
 
-/// Called by the page's loader.
-#[wasm_bindgen]
-pub fn start() -> Result<(), JsValue> {
+/// Runs as soon as the module loads. If the client can't start, the page
+/// says why instead of loading forever.
+#[wasm_bindgen(start)]
+pub fn main() {
+    if let Err(e) = start() {
+        let why = e.as_string().unwrap_or_else(|| format!("{e:?}"));
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if let Some(m) = doc.get_element_by_id("w-msg") {
+                m.set_text_content(Some(&format!("The web client didn't start: {why}")));
+            }
+            if let Some(l) = doc.get_element_by_id("w-loading") {
+                let _ = l.set_attribute("hidden", "");
+            }
+        }
+    }
+}
+
+fn start() -> Result<(), JsValue> {
     let win = web_sys::window().ok_or("no window")?;
     let doc = win.document().ok_or("no document")?;
     let root = doc.get_element_by_id("web").ok_or("no #web")?;

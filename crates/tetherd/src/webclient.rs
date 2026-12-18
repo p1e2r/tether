@@ -20,7 +20,17 @@ const ANON_TTL: u64 = 3600;
 const MAX_TICKETS: usize = 20_000;
 
 /// The files `wasm-bindgen --target web` makes.
-pub const ASSETS: [(&str, &str); 2] = [("tether_web.js", "text/javascript; charset=utf-8"), ("tether_web_bg.wasm", "application/wasm")];
+/// The files `cargo xtask web` makes: the web client and the
+/// console's behaviours (Rust, built to WebAssembly), wasm-bindgen's code
+/// that loads each, and the one-line module that starts each one.
+pub const ASSETS: [(&str, &str); 6] = [
+    ("tether_web.js", "text/javascript; charset=utf-8"),
+    ("tether_web_bg.wasm", "application/wasm"),
+    ("tether_console.js", "text/javascript; charset=utf-8"),
+    ("tether_console_bg.wasm", "application/wasm"),
+    ("web-client.js", "text/javascript; charset=utf-8"),
+    ("console.js", "text/javascript; charset=utf-8"),
+];
 
 struct Ticket {
     /// Console user and the hash of their console session.
