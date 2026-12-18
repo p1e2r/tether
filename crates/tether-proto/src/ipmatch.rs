@@ -46,7 +46,8 @@ pub fn allowed(list: &[String], ip: &str) -> bool {
     list.iter().filter_map(|e| parse_entry(e).ok()).any(|(net, bits)| contains(net, bits, ip))
 }
 
-fn parse_ip(s: &str) -> Option<IpAddr> {
+/// An address as text (maybe with a port), IPv4-mapped IPv6 turned into IPv4.
+pub fn parse_ip(s: &str) -> Option<IpAddr> {
     let s = s.trim();
     if let Ok(ip) = s.parse::<IpAddr>() {
         return Some(canonical(ip));
@@ -62,7 +63,8 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn contains(net: IpAddr, bits: u8, ip: IpAddr) -> bool {
+/// `ip` is in the range `net/bits` (both from `parse_entry` / `parse_ip`).
+pub fn contains(net: IpAddr, bits: u8, ip: IpAddr) -> bool {
     match (net, ip) {
         (IpAddr::V4(n), IpAddr::V4(i)) => {
             let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits as u32) };

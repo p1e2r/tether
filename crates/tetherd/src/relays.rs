@@ -75,6 +75,9 @@ pub fn migrate(c: &Connection) -> Result<()> {
     if !has_geo {
         c.execute_batch("ALTER TABLE relays ADD COLUMN geo TEXT NOT NULL DEFAULT '';")?;
     }
+    // Round 11: bandwidth limits, Mbit/s (0: none).
+    crate::db::add_column(c, "relays", "total_mbps", "INTEGER NOT NULL DEFAULT 0")?;
+    crate::db::add_column(c, "relays", "session_mbps", "INTEGER NOT NULL DEFAULT 0")?;
     Ok(())
 }
 
@@ -92,6 +95,9 @@ pub struct RelayNode {
     pub secret: String,
     pub enabled: bool,
     pub created: i64,
+    /// Bandwidth limits it is told to keep, Mbit/s (0: none).
+    pub total_mbps: u32,
+    pub session_mbps: u32,
 }
 
 impl RelayNode {
@@ -115,10 +121,12 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<RelayNode> {
         secret: r.get(5)?,
         enabled: r.get::<_, i64>(6)? != 0,
         created: r.get(7)?,
+        total_mbps: r.get(8)?,
+        session_mbps: r.get(9)?,
     })
 }
 
-const COLS: &str = "id, name, url, region, geo, secret, enabled, created";
+const COLS: &str = "id, name, url, region, geo, secret, enabled, created, total_mbps, session_mbps";
 
 /// What an admin fills in.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -132,6 +140,11 @@ pub struct RelayInput {
     pub geo: String,
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Bandwidth limits, Mbit/s (0: none; not given: unchanged, 0 for a new relay).
+    #[serde(default)]
+    pub total_mbps: Option<u32>,
+    #[serde(default)]
+    pub session_mbps: Option<u32>,
 }
 
 impl RelayInput {
@@ -147,12 +160,17 @@ impl RelayInput {
             return Err("The region is up to 64 characters".into());
         }
         let geo = crate::geo::parse_point(&self.geo)?;
+        if [self.total_mbps, self.session_mbps].iter().flatten().any(|m| *m > crate::limits::MAX_MBPS) {
+            return Err(format!("Bandwidth limits are up to {} Mbit/s (0: no limit)", crate::limits::MAX_MBPS));
+        }
         Ok(RelayInput {
             name: name.into(),
             url,
             region: region.into(),
             geo: geo.map(crate::geo::format_point).unwrap_or_default(),
             enabled: self.enabled,
+            total_mbps: self.total_mbps,
+            session_mbps: self.session_mbps,
         })
     }
 }
@@ -198,8 +216,18 @@ impl Db {
                 bail!("There is a relay called {} already", i.name);
             }
             c.execute(
-                "INSERT INTO relays (name, url, region, geo, secret, enabled, created) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![i.name, i.url, i.region, i.geo, tether_proto::crypto::random_token(), i.enabled.unwrap_or(true), crate::now() as i64],
+                "INSERT INTO relays (name, url, region, geo, secret, enabled, created, total_mbps, session_mbps) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    i.name,
+                    i.url,
+                    i.region,
+                    i.geo,
+                    tether_proto::crypto::random_token(),
+                    i.enabled.unwrap_or(true),
+                    crate::now() as i64,
+                    i.total_mbps.unwrap_or(0),
+                    i.session_mbps.unwrap_or(0)
+                ],
             )?;
             c.last_insert_rowid()
         };
@@ -213,8 +241,8 @@ impl Db {
             bail!("There is a relay called {} already", i.name);
         }
         let n = c.execute(
-            "UPDATE relays SET name=?2, url=?3, region=?4, geo=?5, enabled=COALESCE(?6, enabled) WHERE id=?1",
-            params![id, i.name, i.url, i.region, i.geo, i.enabled],
+            "UPDATE relays SET name=?2, url=?3, region=?4, geo=?5, enabled=COALESCE(?6, enabled), total_mbps=COALESCE(?7, total_mbps), session_mbps=COALESCE(?8, session_mbps) WHERE id=?1",
+            params![id, i.name, i.url, i.region, i.geo, i.enabled, i.total_mbps, i.session_mbps],
         )?;
         if n == 0 {
             bail!("No such relay");
@@ -318,6 +346,11 @@ pub struct Health {
     pub stopping: bool,
     /// Where the heartbeat came from.
     pub ip: String,
+    /// The bandwidth limits it keeps now (Mbit/s, 0: none) and whether its
+    /// environment sets them (then the console's don't apply).
+    pub total_mbps: u32,
+    pub session_mbps: u32,
+    pub limits_env: (bool, bool),
     /// Sessions handed to it since that heartbeat.
     #[serde(skip)]
     pub handed: u64,
@@ -415,6 +448,14 @@ pub struct Heartbeat {
     /// The node is shutting down: send no new sessions.
     #[serde(default)]
     pub stopping: bool,
+    /// The bandwidth limits it keeps now (Mbit/s, 0: none).
+    #[serde(default)]
+    pub total_mbps: u32,
+    #[serde(default)]
+    pub session_mbps: u32,
+    /// Its environment sets the total / per-session limit.
+    #[serde(default)]
+    pub limits_env: (bool, bool),
 }
 
 fn sign(secret: &str, body: &[u8]) -> String {
@@ -470,10 +511,13 @@ pub async fn heartbeat(State(st): State<Shared>, ConnectInfo(peer): ConnectInfo<
             version: hb.version.chars().take(32).collect(),
             stopping: hb.stopping,
             ip,
+            total_mbps: hb.total_mbps,
+            session_mbps: hb.session_mbps,
+            limits_env: hb.limits_env,
             handed: 0,
         },
     );
-    Json(serde_json::json!({ "ok": true, "name": node.name, "enabled": node.enabled })).into_response()
+    Json(serde_json::json!({ "ok": true, "name": node.name, "enabled": node.enabled, "total_mbps": node.total_mbps, "session_mbps": node.session_mbps })).into_response()
 }
 
 // --- relay node mode -------------------------------------------------------------
@@ -482,6 +526,28 @@ struct Node {
     relay: Arc<crate::relay::Relay>,
     id: String,
     secret: String,
+    blocklist: Arc<crate::limits::Blocklist>,
+}
+
+/// The limits in the main server's answer to a heartbeat.
+#[derive(Deserialize)]
+struct HeartbeatAnswer {
+    total_mbps: Option<u32>,
+    session_mbps: Option<u32>,
+}
+
+/// Apply the main server's limits (an older main server sends none: no limit
+/// from the console).
+fn apply_answer(relay: &crate::relay::Relay, body: &str) {
+    if let Ok(a) = serde_json::from_str::<HeartbeatAnswer>(body) {
+        let (t, s) = (a.total_mbps.unwrap_or(0).min(crate::limits::MAX_MBPS), a.session_mbps.unwrap_or(0).min(crate::limits::MAX_MBPS));
+        let before = (relay.limits.total_mbps(), relay.limits.session_mbps());
+        relay.limits.set_configured(t, s);
+        let after = (relay.limits.total_mbps(), relay.limits.session_mbps());
+        if before != after {
+            info!("bandwidth limits: total {}, per session {}", crate::limits::show(after.0), crate::limits::show(after.1));
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -510,12 +576,21 @@ pub async fn run_node() -> Result<()> {
     }
     let bind: SocketAddr =
         std::env::var("TETHER_BIND").unwrap_or_else(|_| format!("0.0.0.0:{}", tether_proto::DEFAULT_HTTP_PORT)).parse()?;
-    let node = Arc::new(Node { relay: Arc::new(crate::relay::Relay::default()), id: format!("r{id}"), secret: secret.to_string() });
+    let node = Arc::new(Node {
+        relay: Arc::new(crate::relay::Relay::from_env()),
+        id: format!("r{id}"),
+        secret: secret.to_string(),
+        blocklist: Arc::new(crate::limits::Blocklist::from_env()),
+    });
+    tokio::spawn(node.blocklist.clone().watch());
     let app = Router::new()
         .route("/api/health", get(|| async { "ok" }))
         .route(
             "/ws/relay",
-            get(|ws: WebSocketUpgrade, State(n): State<Arc<Node>>, Query(q): Query<Tok>| async move {
+            get(|ws: WebSocketUpgrade, State(n): State<Arc<Node>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<Tok>| async move {
+                if n.blocklist.blocked(&crate::client_ip(&headers, peer)) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
                 crate::relay::upgrade(ws, n.relay.clone(), &n.secret, &n.id, &q.t)
             }),
         )
@@ -539,6 +614,9 @@ pub async fn run_node() -> Result<()> {
                 started: r.started,
                 version: env!("CARGO_PKG_VERSION").into(),
                 stopping,
+                total_mbps: r.limits.total_mbps(),
+                session_mbps: r.limits.session_mbps(),
+                limits_env: r.limits.env_set(),
             };
             let body = serde_json::to_vec(&hb).expect("json");
             let mac = sign(&secret_s, &body);
@@ -551,12 +629,16 @@ pub async fn run_node() -> Result<()> {
         }
     };
     let send2 = send.clone();
+    let relay2 = node.relay.clone();
     tokio::spawn(async move {
         let mut ok = None::<bool>;
         loop {
             let res = send2(false).await;
             let good = match res {
-                Ok(r) if r.status().is_success() => true,
+                Ok(r) if r.status().is_success() => {
+                    apply_answer(&relay2, &r.text().await.unwrap_or_default());
+                    true
+                }
                 Ok(r) => {
                     let code = r.status();
                     let text = r.text().await.unwrap_or_default();
@@ -676,6 +758,38 @@ pub fn set_pool(st: &Shared, a: &crate::actions::Actor, on: bool) -> Result<(), 
     Ok(())
 }
 
+pub const SETTING_MAIN_TOTAL_MBPS: &str = "relay_main_total_mbps";
+pub const SETTING_MAIN_SESSION_MBPS: &str = "relay_main_session_mbps";
+
+/// The console's bandwidth limits for this server's own relay (total, per session).
+pub fn main_limits(st: &Shared) -> (u32, u32) {
+    let get = |k| st.db.setting(k).ok().flatten().and_then(|v| crate::limits::parse_mbps(&v)).unwrap_or(0);
+    (get(SETTING_MAIN_TOTAL_MBPS), get(SETTING_MAIN_SESSION_MBPS))
+}
+
+/// Give this server's own relay the console's limits (the environment wins).
+pub fn apply_main_limits(st: &Shared) {
+    let (t, s) = main_limits(st);
+    st.relay.limits.set_configured(t, s);
+}
+
+/// Set this server's own relay's bandwidth limits (Mbit/s, 0: none).
+pub fn set_main_limits(st: &Shared, a: &crate::actions::Actor, total: u32, session: u32) -> Result<(), String> {
+    admin(a)?;
+    if total > crate::limits::MAX_MBPS || session > crate::limits::MAX_MBPS {
+        return Err(format!("Bandwidth limits are up to {} Mbit/s (0: no limit)", crate::limits::MAX_MBPS));
+    }
+    if (total, session) == main_limits(st) {
+        return Ok(());
+    }
+    let v = |m: u32| (m > 0).then(|| m.to_string());
+    st.db.set_setting(SETTING_MAIN_TOTAL_MBPS, v(total).as_deref()).map_err(|e| e.to_string())?;
+    st.db.set_setting(SETTING_MAIN_SESSION_MBPS, v(session).as_deref()).map_err(|e| e.to_string())?;
+    apply_main_limits(st);
+    a.audit(st, "settings_changed", "", format!("this server's relay bandwidth: total {}, per session {}", crate::limits::show(total), crate::limits::show(session)));
+    Ok(())
+}
+
 /// The environment a node needs, for the console and the API.
 /// Set where this server's own relay is (`lat, lon`; empty: unknown).
 pub fn set_main_geo(st: &Shared, a: &crate::actions::Actor, geo: &str) -> Result<(), String> {
@@ -713,6 +827,9 @@ pub fn builtin_status(st: &Shared) -> serde_json::Value {
         "started": st.relay.started,
         "in_pool": builtin_in_pool(st),
         "geo": main_geo(st).map(crate::geo::format_point).unwrap_or_default(),
+        "total_mbps": st.relay.limits.total_mbps(),
+        "session_mbps": st.relay.limits.session_mbps(),
+        "limits_from_env": st.relay.limits.env_set(),
     })
 }
 
@@ -740,6 +857,10 @@ pub fn node_json(st: &Shared, r: &RelayNode) -> serde_json::Value {
         "started": h.started,
         "version": h.version,
         "ip": h.ip,
+        "total_mbps": r.total_mbps,
+        "session_mbps": r.session_mbps,
+        "keeps_total_mbps": h.total_mbps,
+        "keeps_session_mbps": h.session_mbps,
     })
 }
 
@@ -844,9 +965,36 @@ mod tests {
     }
 
     #[test]
+    fn node_takes_limits_from_the_answer() {
+        let r = crate::relay::Relay::with_limits(crate::limits::Limits::new(None, Some(7)));
+        apply_answer(&r, r#"{"ok":true,"name":"eu","enabled":true,"total_mbps":300,"session_mbps":50}"#);
+        assert_eq!((r.limits.total_mbps(), r.limits.session_mbps()), (300, 7), "its environment wins");
+        apply_answer(&r, r#"{"ok":true,"name":"eu","enabled":true}"#);
+        assert_eq!(r.limits.total_mbps(), 0, "an older main server: no limit");
+        // Older nodes' heartbeats (no limits) still read.
+        let hb: Heartbeat = serde_json::from_str(r#"{"ts":1,"active":0,"total":0,"bytes":0,"started":1}"#).unwrap();
+        assert_eq!((hb.total_mbps, hb.limits_env), (0, (false, false)));
+    }
+
+    #[test]
+    fn main_relay_limits() {
+        let st = crate::test_state();
+        let admin = st.db.create_user("boss", "x", crate::db::Role::Admin, false).unwrap();
+        let admin = st.db.user(admin).unwrap().unwrap();
+        let a = crate::actions::Actor { user: &admin, ip: "127.0.0.1", via: "test" };
+        assert_eq!(main_limits(&st), (0, 0));
+        set_main_limits(&st, &a, 1000, 25).unwrap();
+        assert_eq!(main_limits(&st), (1000, 25));
+        assert_eq!((st.relay.limits.total_mbps(), st.relay.limits.session_mbps()), (1000, 25), "applied at once");
+        assert!(set_main_limits(&st, &a, crate::limits::MAX_MBPS + 1, 0).is_err());
+        set_main_limits(&st, &a, 0, 0).unwrap();
+        assert_eq!(st.relay.limits.total_mbps(), 0);
+    }
+
+    #[test]
     fn store() {
         let db = Db::memory();
-        let i = RelayInput { name: "eu-1".into(), url: "wss://eu1.example.com".into(), region: "Europe".into(), geo: " 48.85661 2.35222".into(), enabled: None };
+        let i = RelayInput { name: "eu-1".into(), url: "wss://eu1.example.com".into(), region: "Europe".into(), geo: " 48.85661 2.35222".into(), enabled: None, total_mbps: Some(500), session_mbps: None };
         let r = db.create_relay(&i.clean().unwrap()).unwrap();
         assert!(r.enabled && r.secret.len() >= 32);
         assert_eq!(r.geo, "48.8566, 2.3522");
@@ -857,6 +1005,12 @@ mod tests {
         assert_ne!(r2.key(), key);
         assert!(db.set_relay_enabled(r.id, false).unwrap());
         assert!(!db.relay(r.id).unwrap().unwrap().enabled);
+        // Bandwidth limits: set at creation, kept when an edit doesn't name them.
+        assert_eq!((r.total_mbps, r.session_mbps), (500, 0));
+        db.update_relay(r.id, &RelayInput { session_mbps: Some(20), total_mbps: None, ..i.clone() }).unwrap();
+        let r3 = db.relay(r.id).unwrap().unwrap();
+        assert_eq!((r3.total_mbps, r3.session_mbps), (500, 20));
+        assert!(RelayInput { total_mbps: Some(crate::limits::MAX_MBPS + 1), ..i.clone() }.clean().is_err());
         assert!(db.delete_relay(r.id).unwrap());
         assert!(db.relays().unwrap().is_empty());
     }

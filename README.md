@@ -145,6 +145,13 @@ download have them, see [Web client](#web-client)). A relay node takes
 `TETHER_MODE=relay` (or the `relay` argument), `TETHER_SERVER` and
 `TETHER_RELAY_KEY`, see [Relay servers](#relay-servers).
 
+| Variable | What it does |
+| --- | --- |
+| `TETHER_RELAY_TOTAL_MBPS` | Bandwidth limit for everything this relay carries, in Mbit/s (main server or relay node; 0 or unset: none). Wins over Settings › Relays. |
+| `TETHER_RELAY_SESSION_MBPS` | Bandwidth limit per relayed session (both directions together), in Mbit/s. Wins over Settings › Relays. |
+| `TETHER_BLOCKLIST` | A text file of IP addresses and ranges to refuse (`203.0.113.7`, `198.51.100.0/24`, `2001:db8::/32`, one a line, `#` comments). The rendezvous, the relay and the STUN port drop them. Read again within 10 seconds of a change. Works on relay nodes too. |
+| `TETHER_ALWAYS_USE_RELAY` | `Y`: never help two devices connect directly (no STUN port, no addresses, no hole punching), so every session goes through a relay. Direct LAN connections the apps make on their own are a strategy setting ("direct LAN"). |
+
 Direct connections: the server also answers on UDP port 21800 so two devices
 behind home routers can find a direct path to each other (NAT hole punching).
 When that works, the picture and input skip the relay; when it doesn't, the
@@ -441,6 +448,14 @@ minutes), so a relay is never open to anyone else.
    key). Settings › Relays shows each one online or offline, its sessions now
    and in total, the bytes passed and its version.
 
+Bandwidth limits, as RustDesk's relay has them: Settings › Relays sets a
+total limit (everything the relay carries) and a per-session limit (each
+session, both directions together), in Mbit/s, for this server's relay and
+for each node (a node gets its limits with the answer to its heartbeat,
+within 10 seconds). `TETHER_RELAY_TOTAL_MBPS` and `TETHER_RELAY_SESSION_MBPS`
+on a machine win over the console there. A relay over its limit holds frames
+back (it doesn't drop them), so the picture gets choppier rather than broken.
+
 How a relay is chosen for a session, as in RustDesk Server Pro: a custom
 client's preferred relay first; else, with a location database, the relays
 nearest the two computers (within 200 km of the nearest); else all of them;
@@ -572,11 +587,11 @@ says "admins", an admin role with the matching permission works too.
 | `GET/POST /api/books/{id}/entries`, `DELETE /api/books/{id}/entries/{peer}` | entries: `id`, `alias`, `tags`, `note` (needs write access) |
 | `GET/POST /api/books/{id}/shares`, `DELETE /api/books/{id}/shares/{share}` | `{"user": name}` or `{"group": id}`, and `"write": true/false` (owner or admin) |
 | `POST /api/login` | `{"username", "password", "code"}` gives a device-login token (`tthd_`), the kind the app keeps after `tether login`; answers 401 with `"need_code": true` and `"method": "totp"` or `"email"` (with `"to"`, the masked address the code went to) when a code is missing, 503 if the email couldn't be sent. LDAP users log in here too |
-| `GET/POST /api/relays`, `GET/POST/DELETE /api/relays/{id}` | relay nodes (admins); `name`, `url`, `region`, `geo` (`lat, lon`), `enabled`; each node also has its resolved `location`. Adding one answers with its `key` (once) and the environment to run it with; each node has its health (`online`, `stopping`, `last_heartbeat`, sessions and bytes) |
+| `GET/POST /api/relays`, `GET/POST/DELETE /api/relays/{id}` | relay nodes (admins); `name`, `url`, `region`, `geo` (`lat, lon`), `enabled`, `total_mbps`, `session_mbps` (bandwidth limits, 0: none); each node also has its resolved `location`. Adding one answers with its `key` (once) and the environment to run it with; each node has its health (`online`, `stopping`, `last_heartbeat`, sessions and bytes) |
 | `POST /api/relays/{id}/key` | a new key for the node; the old one stops working |
 | `GET/POST /api/admin-roles`, `GET/POST/DELETE /api/admin-roles/{id}` | admin roles (admins); `name`, `type` (`global`, `individual` or `group`, fixed once made), `note`, `permissions` (names like `"users.view"` or RustDesk's numbers like `257`), `user_groups`, `device_groups`, `unassigned` (group roles: devices in no group) |
 | `POST /api/admin-roles/{id}/members` | `{"add": [id or name, ...], "remove": [...]}` |
-| `POST /api/relays/builtin` | `{"in_pool": true}` lets the main server's own relay take sessions next to the nodes |
+| `POST /api/relays/builtin` | `{"in_pool": true}` lets the main server's own relay take sessions next to the nodes; `total_mbps` and `session_mbps` set its bandwidth limits (each field optional) |
 | `GET/POST /api/custom-clients`, `GET/POST/DELETE /api/custom-clients/{id}` | custom clients (admins); `name`, `app_name`, `server`, `accent` (`#rrggbb`), `logo_base64` (PNG), `password`, `strategy`, `device_group`, `relay`, `settings` (`open`, `locked`, `hidden`), `direction` (`both`, `incoming`, `outgoing`). The list also gives the signing key's fingerprint |
 | `GET /api/custom-clients/{id}/provision` | the signed `tether.cfg` |
 | `GET /api/custom-clients/{id}/download/{os}` | the package; `os` is `windows`, `macos-aarch64`, `macos-x86_64` or `linux` |

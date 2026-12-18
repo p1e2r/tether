@@ -21,6 +21,7 @@ mod db;
 mod geo;
 mod stun;
 mod idp;
+mod limits;
 mod login;
 mod policy;
 mod relay;
@@ -55,6 +56,8 @@ pub struct Config {
     /// What devices are told about the STUN port: `host:port`, or `:port`
     /// for the host they reached the server at.
     pub stun_public: Option<String>,
+    /// `TETHER_ALWAYS_USE_RELAY`: never help devices connect directly.
+    pub always_relay: bool,
 }
 
 pub struct AppState {
@@ -76,6 +79,8 @@ pub struct AppState {
     pub provision_key: ed25519_dalek::SigningKey,
     /// Tickets for the browser client at `/web/`.
     pub web: webclient::Tickets,
+    /// `TETHER_BLOCKLIST`: addresses refused by the rendezvous, relay and STUN.
+    pub blocklist: Arc<limits::Blocklist>,
 }
 
 impl AppState {
@@ -114,9 +119,17 @@ pub type Shared = Arc<AppState>;
 /// A server state for unit tests: an in-memory database, a scratch data folder.
 #[cfg(test)]
 pub fn test_state() -> Shared {
+    test_state_with(|_| {})
+}
+
+/// [`test_state`] with some settings changed.
+#[cfg(test)]
+pub fn test_state_with(change: impl FnOnce(&mut Config)) -> Shared {
     let data_dir = std::env::temp_dir().join(format!("tetherd-test-{}", tether_proto::crypto::random_token()));
+    let mut cfg = Config { bind: SocketAddr::from(([127, 0, 0, 1], 0)), data_dir, public_url: None, relay_secret: "test".into(), stun_bind: None, stun_public: None, always_relay: false };
+    change(&mut cfg);
     Arc::new(AppState {
-        cfg: Config { bind: SocketAddr::from(([127, 0, 0, 1], 0)), data_dir, public_url: None, relay_secret: "test".into(), stun_bind: None, stun_public: None },
+        cfg,
         db: db::Db::open(std::path::Path::new(":memory:")).unwrap(),
         hub: rendezvous::Hub::default(),
         relay: Arc::new(relay::Relay::default()),
@@ -127,6 +140,7 @@ pub fn test_state() -> Shared {
         idp: idp::Runtime::default(),
         provision_key: ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
         web: webclient::Tickets::default(),
+        blocklist: Arc::new(limits::Blocklist::default()),
     })
 }
 
@@ -166,6 +180,7 @@ fn load_config() -> anyhow::Result<Config> {
         relay_secret,
         stun_bind,
         stun_public,
+        always_relay: limits::always_use_relay_env(),
     })
 }
 
@@ -269,7 +284,7 @@ async fn main() -> anyhow::Result<()> {
         cfg,
         db,
         hub: rendezvous::Hub::default(),
-        relay: Arc::new(relay::Relay::default()),
+        relay: Arc::new(relay::Relay::from_env()),
         relays: relays::Registry::default(),
         geo,
         limiter: auth::Limiter::default(),
@@ -277,8 +292,14 @@ async fn main() -> anyhow::Result<()> {
         idp: idp::Runtime::default(),
         provision_key,
         web: webclient::Tickets::default(),
+        blocklist: Arc::new(limits::Blocklist::from_env()),
     });
     first_admin(&st)?;
+    relays::apply_main_limits(&st);
+    if st.cfg.always_relay {
+        info!("TETHER_ALWAYS_USE_RELAY: every session goes through a relay (no direct or hole-punched connections)");
+    }
+    tokio::spawn(st.blocklist.clone().watch());
     let pruner = st.clone();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -304,7 +325,7 @@ async fn main() -> anyhow::Result<()> {
         }
     });
     if let Some(b) = st.cfg.stun_bind {
-        tokio::spawn(stun::serve(b));
+        tokio::spawn(stun::serve(b, st.blocklist.clone()));
     }
     let app = Router::new()
         .route("/api/health", get(|| async { "ok" }))

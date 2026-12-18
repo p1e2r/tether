@@ -97,8 +97,34 @@ fn form_fields(r: Option<&RelayNode>) -> Markup {
                 input #rw type="text" name="geo" maxlength="64" spellcheck="false" value=[r.map(|r| r.geo.as_str())] placeholder="48.8566, 2.3522";
                 span.help { "Latitude, longitude. Empty: looked up from its address in the location database." }
             }
+            (limit_fields("rb", r.map(|r| (r.total_mbps, r.session_mbps)).unwrap_or((0, 0)), (false, false)))
         }
     }
+}
+
+/// Bandwidth limit boxes (Mbit/s, 0: none). `env`: the relay's environment
+/// sets that one, so the box doesn't count.
+fn limit_fields(id: &str, (total, session): (u32, u32), env: (bool, bool)) -> Markup {
+    let (t, ss) = (format!("{id}t"), format!("{id}s"));
+    html! {
+        div.field {
+            label for=(t) { "Bandwidth limit, total (Mbit/s)" }
+            input id=(t) type="number" name="total_mbps" min="0" max=(crate::limits::MAX_MBPS) value=(total);
+            span.help { @if env.0 { "TETHER_RELAY_TOTAL_MBPS is set there and wins." } @else { "Everything it relays together. 0: no limit." } }
+        }
+        div.field {
+            label for=(ss) { "Bandwidth limit per session (Mbit/s)" }
+            input id=(ss) type="number" name="session_mbps" min="0" max=(crate::limits::MAX_MBPS) value=(session);
+            span.help { @if env.1 { "TETHER_RELAY_SESSION_MBPS is set there and wins." } @else { "Each session, both directions together. 0: no limit." } }
+        }
+    }
+}
+
+/// A Mbit/s box: empty is 0; anything else wrong is out of range, so the
+/// form is refused with the reason.
+fn mbps(f: &std::collections::HashMap<String, String>, k: &str) -> u32 {
+    let v = field(f, k).trim();
+    if v.is_empty() { 0 } else { crate::limits::parse_mbps(v).unwrap_or(u32::MAX) }
 }
 
 /// The key and the commands to start a node, shown once.
@@ -197,6 +223,7 @@ fn list_body(st: &Shared, c: &Console, headers: &HeaderMap, shown: Option<Markup
                     dt { "Status" } dd { span.chip.ok { span.dot.on {} "Online" } }
                     dt { "Sessions now" } dd { (b.active.load(Ordering::Relaxed)) }
                     dt { "Since it started" } dd { (b.total.load(Ordering::Relaxed)) " sessions, " (size(b.bytes.load(Ordering::Relaxed) as i64)) ", up " (uptime(b.started)) }
+                    dt { "Bandwidth" } dd { "total " (crate::limits::show(b.limits.total_mbps())) ", per session " (crate::limits::show(b.limits.session_mbps())) }
                 }
                 form method="post" action="/settings/relays/builtin" {
                     (view::csrf(&c.csrf))
@@ -205,6 +232,7 @@ fn list_body(st: &Shared, c: &Console, headers: &HeaderMap, shown: Option<Markup
                         input #mg type="text" name="geo" maxlength="64" spellcheck="false" value=(relays::main_geo(st).map(crate::geo::format_point).unwrap_or_default()) placeholder="48.8566, 2.3522";
                         span.help { "Latitude, longitude, so it can be the nearest relay too. Empty: it's chosen by load only." }
                     }
+                    div.form-grid { (limit_fields("mb", relays::main_limits(st), b.limits.env_set())) }
                     label.check {
                         input type="checkbox" name="pool" value="1" checked[pool];
                         span { "Also take sessions while relay nodes are online"
@@ -235,7 +263,15 @@ pub async fn list(State(st): State<Shared>, c: Console, headers: HeaderMap) -> R
 }
 
 fn input(f: &std::collections::HashMap<String, String>, enabled: Option<bool>) -> RelayInput {
-    RelayInput { name: field(f, "name").into(), url: field(f, "url").into(), region: field(f, "region").into(), geo: field(f, "geo").into(), enabled }
+    RelayInput {
+        name: field(f, "name").into(),
+        url: field(f, "url").into(),
+        region: field(f, "region").into(),
+        geo: field(f, "geo").into(),
+        enabled,
+        total_mbps: Some(mbps(f, "total_mbps")),
+        session_mbps: Some(mbps(f, "session_mbps")),
+    }
 }
 
 pub async fn create(State(st): State<Shared>, c: Console, headers: HeaderMap, axum::Form(f): Form) -> Response {
@@ -261,7 +297,11 @@ pub async fn builtin(State(st): State<Shared>, c: Console, axum::Form(f): Form) 
     if let Err(r) = check_csrf(&c, &f) {
         return r;
     }
-    match relays::set_pool(&st, &c.actor(), checked(&f, "pool")).and_then(|_| relays::set_main_geo(&st, &c.actor(), field(&f, "geo"))) {
+    let a = c.actor();
+    let r = relays::set_pool(&st, &a, checked(&f, "pool"))
+        .and_then(|_| relays::set_main_geo(&st, &a, field(&f, "geo")))
+        .and_then(|_| relays::set_main_limits(&st, &a, mbps(&f, "total_mbps"), mbps(&f, "session_mbps")));
+    match r {
         Ok(()) => flash_to(&st, &c, true, "Saved", "/settings/relays"),
         Err(e) => flash_to(&st, &c, false, &e, "/settings/relays"),
     }
@@ -310,6 +350,10 @@ pub async fn edit(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                     dt { "Version" } dd { @if h.version.is_empty() { "-" } @else { (h.version) } }
                     dt { "Sessions now" } dd { (h.active) }
                     dt { "Since it started" } dd { (h.total) " sessions, " (size(h.bytes as i64)) ", up " (uptime(h.started)) }
+                    dt { "Bandwidth it keeps" } dd {
+                        @if h.last == 0 { "-" } @else { "total " (crate::limits::show(h.total_mbps)) ", per session " (crate::limits::show(h.session_mbps)) }
+                        @if h.limits_env.0 || h.limits_env.1 { span.sub { "Partly set by its environment." } }
+                    }
                     dt { "Added" } dd { (datetime(r.created)) }
                 }
             }

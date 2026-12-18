@@ -967,6 +967,9 @@ struct RelayPatch {
     /// Geo override, `lat, lon` (empty: look the address up).
     geo: Option<String>,
     enabled: Option<bool>,
+    /// Bandwidth limits, Mbit/s (0: none).
+    total_mbps: Option<u32>,
+    session_mbps: Option<u32>,
 }
 
 async fn relay_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<RelayPatch>) -> Response {
@@ -981,6 +984,8 @@ async fn relay_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>,
         region: b.region.unwrap_or(old.region),
         geo: b.geo.unwrap_or(old.geo),
         enabled: b.enabled,
+        total_mbps: b.total_mbps,
+        session_mbps: b.session_mbps,
     };
     match crate::relays::edit(&st, &u.actor(), id, &i) {
         Ok(()) => relay_get(State(st), u, Path(id)).await,
@@ -1004,11 +1009,26 @@ async fn relay_key(State(st): State<Shared>, u: ApiUser, headers: HeaderMap, Pat
 
 #[derive(Deserialize)]
 struct PoolBody {
-    in_pool: bool,
+    in_pool: Option<bool>,
+    /// Bandwidth limits of this server's own relay, Mbit/s (0: none).
+    total_mbps: Option<u32>,
+    session_mbps: Option<u32>,
 }
 
 async fn relay_builtin(State(st): State<Shared>, u: ApiUser, Json(b): Json<PoolBody>) -> Response {
-    match crate::relays::set_pool(&st, &u.actor(), b.in_pool) {
+    let a = u.actor();
+    let pool = match b.in_pool {
+        Some(p) => crate::relays::set_pool(&st, &a, p),
+        None => Ok(()),
+    };
+    let limits = || {
+        let (t, s) = crate::relays::main_limits(&st);
+        if b.total_mbps.is_none() && b.session_mbps.is_none() {
+            return Ok(());
+        }
+        crate::relays::set_main_limits(&st, &a, b.total_mbps.unwrap_or(t), b.session_mbps.unwrap_or(s))
+    };
+    match pool.and_then(|_| limits()) {
         Ok(()) => Json(crate::relays::builtin_status(&st)).into_response(),
         Err(m) => refused(m),
     }

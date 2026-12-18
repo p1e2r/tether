@@ -18,7 +18,7 @@ use axum::{
         ConnectInfo, State,
     },
     http::HeaderMap,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -259,6 +259,10 @@ pub async fn ws_handler(
     headers: HeaderMap,
 ) -> Response {
     let ip = crate::client_ip(&headers, peer);
+    if st.blocklist.blocked(&ip) {
+        debug!("rendezvous: refused {ip} (blocklist)");
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
     let base = crate::base_url(&st, &headers);
     ws.max_message_size(1 << 20).on_upgrade(move |sock| async move {
         if let Err(e) = handle(st, sock, ip, base).await {
@@ -499,6 +503,8 @@ fn on_message(
             let Some(p) = take_pending(st, &session, me) else { return Ok(Flow::Continue) };
             let online = st.hub.online.lock().unwrap();
             let (pubkey, direct_addrs, host_ip) = match online.get(&p.host_id) {
+                // TETHER_ALWAYS_USE_RELAY: no addresses for a direct path.
+                Some(h) if st.cfg.always_relay => (h.pubkey.clone(), vec![], None),
                 Some(h) => (h.pubkey.clone(), h.direct_addrs.clone(), Some(h.ip.clone())),
                 None => return Ok(Flow::Continue),
             };
@@ -515,7 +521,15 @@ fn on_message(
                 let now = crate::now();
                 let mut punch = st.hub.punch.lock().unwrap();
                 punch.retain(|_, p| now.saturating_sub(p.at) < PUNCH_WINDOW);
-                if me.punch && p.ctl_punch {
+                if st.cfg.always_relay {
+                    // TETHER_ALWAYS_USE_RELAY: tell both sides not to wait for addresses.
+                    if me.punch {
+                        let _ = tx.send(FromServer::Punch { session: session.clone(), addrs: vec![] });
+                    }
+                    if p.ctl_punch {
+                        let _ = p.ctl.send(FromServer::Punch { session: session.clone(), addrs: vec![] });
+                    }
+                } else if me.punch && p.ctl_punch {
                     punch.insert(session.clone(), PunchPair { host: tx.clone(), ctl: p.ctl.clone(), host_punch: true, ctl_punch: true, host_sent: false, ctl_sent: false, at: now });
                 } else if me.punch {
                     // An older controller: tell the host not to wait for it.
@@ -532,7 +546,8 @@ fn on_message(
         }
         ToServer::PunchInfo { req } => {
             me.punch = true;
-            let _ = tx.send(FromServer::PunchInfo { req, stun: st.cfg.stun_public.clone() });
+            let stun = if st.cfg.always_relay { None } else { st.cfg.stun_public.clone() };
+            let _ = tx.send(FromServer::PunchInfo { req, stun });
         }
         ToServer::Punch { session, addrs } => pass_punch(st, tx, session, addrs),
         ToServer::Rejected { session, reason } => {
@@ -1106,5 +1121,67 @@ fn take_pending(st: &Shared, session: &str, me: &Me) -> Option<Pending> {
     match pending.get(session) {
         Some(p) if me.id.as_deref() == Some(p.host_id.as_str()) => pending.remove(session),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tether_proto::{msg::SessionKind, rendezvous::Controller};
+
+    /// A host asks for the STUN port, then accepts a session from a
+    /// controller that punches too: what each side hears.
+    fn accept(always_relay: bool) -> (Vec<FromServer>, Vec<FromServer>) {
+        let st = crate::test_state_with(|c| {
+            c.always_relay = always_relay;
+            c.stun_public = Some(":21800".into());
+        });
+        let (htx, mut hrx) = mpsc::unbounded_channel();
+        let (hctl, _hctl_rx) = mpsc::unbounded_channel();
+        let (ctx, mut crx) = mpsc::unbounded_channel();
+        st.hub.online.lock().unwrap().insert(
+            "111".into(),
+            Online { conn: 1, tx: htx.clone(), ctl: hctl.clone(), pubkey: vec![1; 32], direct_addrs: vec!["192.168.1.5:21801".into()], ip: "203.0.113.5".into(), account: None, strategy: Strategy::default() },
+        );
+        let asker = Asker { controller: Controller { id: Some("222".into()), name: "ctl".into(), user: None, ip: "198.51.100.2".into() }, kind: SessionKind::Control, why: String::new(), relay: "This server".into() };
+        st.hub.pending.lock().unwrap().insert("s1".into(), Pending { ctl: ctx, req: 7, relay: RelayInfo { url: "ws://x".into(), token: "t".into() }, host_id: "111".into(), asker, ctl_punch: true });
+        let mut me = Me { id: Some("111".into()), pubkey: None, name: "host".into(), account: None, web: false, punch: false };
+        on_message(&st, 1, &htx, &hctl, &mut me, "203.0.113.5", "ws://x", ToServer::PunchInfo { req: 1 }).unwrap();
+        on_message(&st, 1, &htx, &hctl, &mut me, "203.0.113.5", "ws://x", ToServer::Accepted { session: "s1".into() }).unwrap();
+        let (mut h, mut c) = (vec![], vec![]);
+        while let Ok(m) = hrx.try_recv() {
+            h.push(m);
+        }
+        while let Ok(m) = crx.try_recv() {
+            c.push(m);
+        }
+        (h, c)
+    }
+
+    #[test]
+    fn always_use_relay() {
+        // Normally: the STUN port, the host's addresses, and a punch pair.
+        let (h, c) = accept(false);
+        assert!(matches!(&h[0], FromServer::PunchInfo { stun: Some(s), .. } if s == ":21800"));
+        assert_eq!(h.len(), 1, "the host waits for the controller's addresses");
+        match &c[..] {
+            [FromServer::ConnectResult { result: ConnectResult::Ok { direct_addrs, host_public_ip, .. }, .. }] => {
+                assert_eq!(direct_addrs, &vec!["192.168.1.5:21801".to_string()]);
+                assert_eq!(host_public_ip.as_deref(), Some("203.0.113.5"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // TETHER_ALWAYS_USE_RELAY: no STUN port, no addresses, and both sides told not to wait.
+        let (h, c) = accept(true);
+        assert!(matches!(&h[0], FromServer::PunchInfo { stun: None, .. }));
+        assert!(matches!(&h[1], FromServer::Punch { addrs, .. } if addrs.is_empty()));
+        assert!(matches!(&c[0], FromServer::Punch { addrs, .. } if addrs.is_empty()));
+        match &c[1] {
+            FromServer::ConnectResult { result: ConnectResult::Ok { direct_addrs, host_public_ip, relay, .. }, .. } => {
+                assert!(direct_addrs.is_empty() && host_public_ip.is_none());
+                assert_eq!(relay.url, "ws://x", "the relay is still there");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
