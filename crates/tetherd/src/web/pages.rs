@@ -618,7 +618,11 @@ pub async fn users(State(st): State<Shared>, c: Console) -> Response {
                     div.field { label { "\u{00a0}" } button.btn type="submit" { (icon("mail")) "Send invite" } }
                 }
             } @else {
-                p.muted { "To invite people by email, an admin sets up email and the server's public address on Settings." }
+                @if g.admin() {
+                    p.muted { "To invite people by email, set up email and the server's public address on " a href="/settings" { "Settings" } "." }
+                } @else {
+                    p.muted { "To invite people by email, an admin sets up email and the server's public address first." }
+                }
             }
         } }
         @if move_group { (super::control::users_bulk_bar(&st, &c.csrf)) }

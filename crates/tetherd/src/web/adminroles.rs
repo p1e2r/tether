@@ -288,3 +288,62 @@ pub async fn action(State(st): State<Shared>, c: Console, Path((id, action)): Pa
         Err(e) => flash_to(&st, &c, false, &e, &back),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{auth, db::Role};
+    use axum::body::to_bytes;
+
+    fn console(st: &Shared, id: i64) -> Console {
+        Console { user: st.db.user(id).unwrap().unwrap(), sess: String::new(), csrf: "c".into(), flash: None, ip: "127.0.0.1".into(), https: false }
+    }
+
+    async fn text(r: Response) -> (u16, String) {
+        let code = r.status().as_u16();
+        let b = to_bytes(r.into_body(), 1 << 22).await.unwrap();
+        (code, String::from_utf8_lossy(&b).into_owned())
+    }
+
+    #[tokio::test]
+    async fn pages_follow_roles() {
+        let st = crate::test_state();
+        let mk = |name: &str, role: Role| st.db.create_user(name, &auth::hash_password(&auth::random_password()), role, false).unwrap();
+        let (boss, ana) = (mk("boss", Role::Admin), mk("ana", Role::User));
+
+        // Ana sees no Users page and no Admin roles page.
+        let (code, _) = text(crate::web::pages::users(State(st.clone()), console(&st, ana)).await).await;
+        assert_eq!(code, 404);
+        let (code, _) = text(list(State(st.clone()), console(&st, ana)).await).await;
+        assert_eq!(code, 404);
+
+        // The admin makes a global role through the form and gives it to her.
+        let form = vec![
+            ("csrf".to_string(), "c".to_string()),
+            ("name".into(), "Viewers".into()),
+            ("kind".into(), "global".into()),
+            ("perm".into(), "257".into()),
+            ("perm".into(), "1537".into()),
+        ];
+        let r = create(State(st.clone()), console(&st, boss), axum::Form(form)).await;
+        assert!(r.status().is_redirection());
+        let id = st.db.admin_roles().unwrap()[0].id;
+        let form = vec![("csrf".to_string(), "c".to_string()), ("user".into(), ana.to_string())];
+        action(State(st.clone()), console(&st, boss), Path((id, "add".into())), axum::Form(form)).await;
+        assert_eq!(st.db.admin_role(id).unwrap().unwrap().members, [ana]);
+        let (code, body) = text(edit(State(st.clone()), console(&st, boss), Path(id)).await).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("users.view") && body.contains("ana"));
+
+        // Now the rail and the Users page are hers, read-only.
+        let (code, body) = text(crate::web::pages::users(State(st.clone()), console(&st, ana)).await).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("href=\"/users\"") && body.contains("href=\"/strategies\""));
+        assert!(!body.contains("Add a user") && !body.contains("href=\"/admin-roles\""));
+        // A wrong CSRF token is refused.
+        let form = vec![("csrf".to_string(), "nope".to_string()), ("user".into(), ana.to_string())];
+        let r = action(State(st.clone()), console(&st, boss), Path((id, "remove".into())), axum::Form(form)).await;
+        assert_eq!(r.status().as_u16(), 403);
+        assert_eq!(st.db.admin_role(id).unwrap().unwrap().members, [ana]);
+    }
+}

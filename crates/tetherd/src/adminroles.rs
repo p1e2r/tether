@@ -473,9 +473,11 @@ impl Grants {
         match on {
             On::Any => roles.next().is_some(),
             On::User(t) => {
-                // Role holders never manage full admins or other role holders,
-                // so a role can't be used to take over a stronger account.
-                if p != Perm::UsersView && t.id != self.me && (t.is_admin() || self.holders.contains(&t.id)) {
+                // Role holders never manage full admins or role holders
+                // (themselves included: their own account is on My account),
+                // so a role can't be used to take over a stronger account or
+                // undo what an admin set on theirs.
+                if p != Perm::UsersView && (t.is_admin() || t.id == self.me || self.holders.contains(&t.id)) {
                     return false;
                 }
                 let g = t.group.unwrap_or(self.default_ug);
@@ -773,6 +775,9 @@ mod tests {
         set_member(&st, &a, g, bob.id, true).unwrap();
         assert!(!can(&st, &ana, Perm::UsersEditPassword, On::User(&bob)), "bob holds a role now");
         set_member(&st, &a, g, bob.id, false).unwrap();
+        st.db.set_users_group(&[ana.id], Some(sales)).unwrap();
+        let ana2 = st.db.user(ana.id).unwrap().unwrap();
+        assert!(!can(&st, &ana, Perm::UsersEditPassword, On::User(&ana2)), "not on herself either");
 
         // Individual: only her own devices.
         let i = create(&st, &a, &RoleInput { name: "Own".into(), kind: Some(Kind::Individual), permissions: vec![Perm::DevicesDelete, Perm::AuditsView], ..Default::default() }).unwrap();
