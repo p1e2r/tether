@@ -20,7 +20,7 @@ const ANON_TTL: u64 = 3600;
 const MAX_TICKETS: usize = 20_000;
 
 /// The files `wasm-bindgen --target web` makes.
-/// The files `packaging/web/build.sh` makes: the web client and the
+/// The files `cargo xtask web` makes: the web client and the
 /// console's behaviours (Rust, built to WebAssembly), wasm-bindgen's code
 /// that loads each, and the one-line module that starts each one.
 pub const ASSETS: [(&str, &str); 6] = [

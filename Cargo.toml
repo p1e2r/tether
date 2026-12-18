@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tether-proto", "crates/tetherd", "crates/tether", "crates/tether-web", "crates/tether-console"]
+members = ["crates/tether-proto", "crates/tetherd", "crates/tether", "crates/tether-web", "crates/tether-console", "crates/tether-setup", "crates/xtask"]
 
 [workspace.package]
 version = "0.1.0"

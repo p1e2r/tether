@@ -13,9 +13,8 @@ FROM rust:1-bookworm AS web
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY packaging/web ./packaging/web
-RUN sed -i 's#members = .*#members = ["crates/tether-proto", "crates/tether-web", "crates/tether-console"]#' Cargo.toml \
- && sh packaging/web/build.sh /web
+RUN sed -i 's#members = .*#members = ["crates/tether-proto", "crates/tether-web", "crates/tether-console", "crates/xtask"]#' Cargo.toml \
+ && cargo run -q -p xtask -- web /web
 
 FROM debian:bookworm-slim
 # CA roots for outbound TLS (sign-in providers later), taken from the build image.
