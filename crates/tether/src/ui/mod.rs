@@ -13,6 +13,7 @@ mod cm;
 mod files;
 mod home;
 mod icons;
+mod ontop;
 mod recordings;
 mod remote;
 mod theme;
@@ -146,8 +147,10 @@ pub fn open_session(cx: &mut App, target: String, password: String, kind: Sessio
     let tunnel = kind == SessionKind::Tunnel;
     let w = cx.global::<Windows>();
     let core = w.core.clone();
+    // "Open each session in a new window" (RustDesk's tabs off).
+    let own = !files && !tunnel && core.cfg().new_window;
     let existing = if files { w.files } else if tunnel { w.tunnels } else { w.remote };
-    if let Some(h) = existing {
+    if let Some(h) = existing.filter(|_| !own) {
         let (t, p) = (target.clone(), password.clone());
         let ok = h.update(cx, move |view, window, cx| {
             view.add(t, p, kind, window, cx);
@@ -157,29 +160,18 @@ pub fn open_session(cx: &mut App, target: String, password: String, kind: Sessio
             return;
         }
     }
-    let (wd, ht, title) = if files {
-        (1000., 640., "File Transfer")
+    let title = if files {
+        "File Transfer"
     } else if tunnel {
-        (760., 480., "Port Forward")
+        "Port Forward"
     } else {
-        (1200., 760., "Remote Desktop")
+        "Remote Desktop"
     };
-    let bounds = Bounds::centered(None, size(px(wd), px(ht)), cx);
-    let task = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
-            window_min_size: Some(size(px(560.), px(360.))),
-            ..Default::default()
-        },
-        move |window, cx| {
-            cx.new(|cx| {
-                let mut v = remote::RemoteWindow::new(core, files, window, cx);
-                v.add(target, password, kind, window, cx);
-                v
-            })
-        },
-    );
+    let task = open_remote_window(cx, core, files, title, move |v, window, cx| v.add(target, password, kind, window, cx));
+    if own {
+        task.detach();
+        return;
+    }
     cx.spawn(async move |cx| {
         if let Ok(h) = task.await {
             let _ = cx.update_global::<Windows, _>(|w, _| {
@@ -194,4 +186,35 @@ pub fn open_session(cx: &mut App, target: String, password: String, kind: Sessio
         }
     })
     .detach();
+}
+
+/// Open a window of sessions and fill it with `fill`.
+fn open_remote_window(
+    cx: &mut App,
+    core: CoreRef,
+    files: bool,
+    title: &'static str,
+    fill: impl FnOnce(&mut remote::RemoteWindow, &mut gpui::Window, &mut gpui::Context<remote::RemoteWindow>) + 'static,
+) -> gpui::Task<anyhow::Result<WindowHandle<remote::RemoteWindow>>> {
+    let (wd, ht) = match title {
+        "File Transfer" => (1000., 640.),
+        "Port Forward" => (760., 480.),
+        _ => (1200., 760.),
+    };
+    let bounds = Bounds::centered(None, size(px(wd), px(ht)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
+            window_min_size: Some(size(px(560.), px(360.))),
+            ..Default::default()
+        },
+        move |window, cx| {
+            cx.new(|cx| {
+                let mut v = remote::RemoteWindow::new(core, files, window, cx);
+                fill(&mut v, window, cx);
+                v
+            })
+        },
+    )
 }

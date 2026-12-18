@@ -66,6 +66,9 @@ pub struct Config {
     /// Ask for a note on each session this app ran, when it ends.
     #[serde(default)]
     pub ask_for_note: bool,
+    /// Open each remote session in a window of its own instead of a tab.
+    #[serde(default)]
+    pub new_window: bool,
     /// Answer "who's there?" from other tether apps on the local network.
     #[serde(default = "yes")]
     pub lan_discovery: bool,
@@ -353,6 +356,7 @@ impl Config {
                 direct_port: tether_proto::DEFAULT_DIRECT_PORT,
                 ip_whitelist: Vec::new(),
                 ask_for_note: false,
+                new_window: false,
                 lan_discovery: true,
                 account_token: None,
                 account: None,

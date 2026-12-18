@@ -6,6 +6,7 @@ use super::{
     files::FilesView,
     tunnels::TunnelView,
     theme::{Theme, c, font, shape, theme},
+    open_remote_window,
     widgets::{
         Btn, HasMenu, MAC, Menu, MenuItem, Submit, TextField, button, close_button, dialog, icon, icon_button, icon_filled, kit_icon_filled, kit_icon, menu_layer, tab,
         toast,
@@ -30,7 +31,7 @@ use std::{
     cell::Cell,
     collections::HashSet,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tether_proto::msg::{DisplayInfo, HostInfo, Key, MouseButton as RButton, Msg, Permissions, RemoteAction, SessionKind};
@@ -116,6 +117,9 @@ pub struct Session {
     switching: Option<(String, Instant)>,
     /// Voice call: none, calling (waiting for an answer) or on.
     call: CallUi,
+    /// Where the session's events wake: the window it is in (it changes
+    /// when the tab moves to a window of its own).
+    wake: Arc<Mutex<mpsc::UnboundedSender<()>>>,
 }
 
 impl Drop for Session {
@@ -519,6 +523,8 @@ pub struct RemoteWindow {
     toolbar_open: bool,
     menu: Option<Menu<Self>>,
     toast: Option<(SharedString, Instant)>,
+    /// "Keep this window on top" is on.
+    on_top: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -554,7 +560,7 @@ impl RemoteWindow {
             }
         })
         .detach();
-        RemoteWindow { core, files_mode, wake, tabs: vec![], active: 0, next_sid: 0, toolbar_open: true, menu: None, toast: None }
+        RemoteWindow { core, files_mode, wake, tabs: vec![], active: 0, next_sid: 0, toolbar_open: true, menu: None, toast: None, on_top: false }
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
@@ -600,11 +606,11 @@ impl RemoteWindow {
 
     /// Start the tab's session again in place (after a restart).
     fn redial(&mut self, i: usize) {
-        let wake = self.wake.clone();
         let t = &mut self.tabs[i];
         let _ = t.handle.to_host.send(Msg::Bye("closed".into()));
+        let w = t.wake.clone();
         t.handle = controller::start(self.core.clone(), t.target.clone(), t.password.clone(), t.kind, true, move || {
-            let _ = wake.unbounded_send(());
+            let _ = w.lock().unwrap().unbounded_send(());
         });
         t.handle.clipboard.store(!t.opts.no_clipboard, std::sync::atomic::Ordering::Relaxed);
         t.closed = None;
@@ -633,29 +639,14 @@ impl RemoteWindow {
     }
 
     fn add_at(&mut self, target: String, password: String, kind: SessionKind, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let wake = self.wake.clone();
+        let wake = Arc::new(Mutex::new(self.wake.clone()));
+        let w = wake.clone();
         let handle = controller::start(self.core.clone(), target.clone(), password.clone(), kind, true, move || {
-            let _ = wake.unbounded_send(());
+            let _ = w.lock().unwrap().unbounded_send(());
         });
         self.next_sid += 1;
         let sid = self.next_sid;
-        let chat_input = cx.new(|cx| TextField::new("Type a message", false, cx));
-        cx.subscribe_in(&chat_input, window, move |this, field, _: &Submit, _, cx| {
-            let text = field.update(cx, |f, cx| f.take(cx)).trim().to_string();
-            if text.is_empty() {
-                return;
-            }
-            if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
-                t.send(Msg::Chat(text.clone()));
-                t.chat.push(ChatLine { mine: true, text });
-                cx.notify();
-            }
-        })
-        .detach();
-        let note_field = cx.new(|cx| TextField::new("What was done in this session", false, cx));
-        cx.subscribe_in(&note_field, window, move |this, _, _: &Submit, window, cx| this.save_note(sid, true, window, cx)).detach();
-        let pw_field = cx.new(|cx| TextField::new("Password", true, cx));
-        cx.subscribe_in(&pw_field, window, move |this, _, _: &Submit, _, cx| this.submit_password(sid, cx)).detach();
+        let (chat_input, note_field, pw_field) = self.session_fields(sid, window, cx);
         let files = (kind == SessionKind::FileTransfer).then(|| {
             let input = cx.new(|cx| TextField::new("Folder name", false, cx));
             cx.subscribe_in(&input, window, move |this, field, _: &Submit, _, cx| {
@@ -727,6 +718,7 @@ impl RemoteWindow {
             delay: None,
             switching: None,
             call: CallUi::None,
+            wake,
         };
         let mut s = s;
         s.opts = self.core.cfg().peers.get(&s.target).map(|p| p.view).unwrap_or_default();
@@ -744,6 +736,66 @@ impl RemoteWindow {
         };
         self.active = idx;
         window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// A session's text fields, answering in this window.
+    fn session_fields(&mut self, sid: u64, window: &mut Window, cx: &mut Context<Self>) -> (Entity<TextField>, Entity<TextField>, Entity<TextField>) {
+        let chat_input = cx.new(|cx| TextField::new("Type a message", false, cx));
+        cx.subscribe_in(&chat_input, window, move |this, field, _: &Submit, _, cx| {
+            let text = field.update(cx, |f, cx| f.take(cx)).trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                t.send(Msg::Chat(text.clone()));
+                t.chat.push(ChatLine { mine: true, text });
+                cx.notify();
+            }
+        })
+        .detach();
+        let note_field = cx.new(|cx| TextField::new("What was done in this session", false, cx));
+        cx.subscribe_in(&note_field, window, move |this, _, _: &Submit, window, cx| this.save_note(sid, true, window, cx)).detach();
+        let pw_field = cx.new(|cx| TextField::new("Password", true, cx));
+        cx.subscribe_in(&pw_field, window, move |this, _, _: &Submit, _, cx| this.submit_password(sid, cx)).detach();
+        (chat_input, note_field, pw_field)
+    }
+
+    /// Take over a live session moved here from another window.
+    fn adopt(&mut self, mut s: Session, window: &mut Window, cx: &mut Context<Self>) {
+        self.next_sid += 1;
+        let sid = self.next_sid;
+        let (chat_input, note_field, pw_field) = self.session_fields(sid, window, cx);
+        s.sid = sid;
+        s.chat_input = chat_input;
+        s.note_field = note_field;
+        s.pw_field = pw_field;
+        s.focus = cx.focus_handle();
+        s.image = None;
+        s.dirty = true;
+        *s.wake.lock().unwrap() = self.wake.clone();
+        let focus = s.focus.clone();
+        self.tabs.push(s);
+        self.active = self.tabs.len() - 1;
+        window.focus(&focus, cx);
+        let _ = self.wake.unbounded_send(());
+        cx.notify();
+    }
+
+    /// Move tab `i`, still connected, to a window of its own (as dragging a
+    /// tab out of RustDesk's window).
+    fn move_to_window(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.tabs.len() || self.tabs.len() < 2 {
+            return;
+        }
+        let s = self.tabs.remove(i);
+        if let Some(img) = s.image.clone() {
+            cx.drop_image(img, Some(window));
+        }
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        open_remote_window(cx, self.core.clone(), self.files_mode, "Remote Desktop", move |v, window, cx| v.adopt(s, window, cx)).detach();
         cx.notify();
     }
 
@@ -1033,6 +1085,20 @@ impl RemoteWindow {
                 })
                 .divider(),
             );
+            items.push(
+                MenuItem::new("Keep this window on top", move |this: &mut Self, window, cx| {
+                    let on = !this.on_top;
+                    match super::ontop::set(window, on) {
+                        Ok(()) => this.on_top = on,
+                        Err(e) => this.toast(format!("Can't keep the window on top: {e}"), cx),
+                    }
+                })
+                .checked(this.on_top)
+                .divider(),
+            );
+            if this.tabs.len() > 1 {
+                items.push(MenuItem::new("Move to a new window", move |this: &mut Self, window, cx| this.move_to_window(idx, window, cx)));
+            }
             this.menu = Some(Menu { at: ev.position(), items });
             cx.notify();
         })));

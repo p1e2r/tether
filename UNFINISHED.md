@@ -605,6 +605,15 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
       ways). Not tried with real microphones, on Windows or on macOS (macOS
       will ask for microphone access). No echo cancellation yet, so
       headphones work best.
+- [x] Tabs as windows: "Move to a new window" in the screen menu moves a
+      tab to its own window without reconnecting, and Settings › General can
+      open every session in a new window. "Keep this window on top" (the
+      screen menu) uses the system directly, since GPUI has no switch for it:
+      _NET_WM_STATE_ABOVE on X11, HWND_TOPMOST on Windows, a floating window
+      level on macOS. Tested on Linux (X11 with Openbox); the Windows and
+      macOS code builds but wasn't run. Not possible on Wayland, which
+      doesn't let apps do it. Dragging a tab out of the window isn't done
+      (GPUI 0.3 can't drag between windows), and a moved tab can't go back.
 
 ## Known gaps
 

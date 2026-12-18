@@ -1887,6 +1887,17 @@ impl MainWindow {
                     })
                     .when(cfg.permanent.is_none(), |d| d.child(muted("Set a permanent password (Security) to connect when nobody is here.".into())));
                 body = body.child(svc);
+                body = body.child(
+                    Self::card(t, "Remote windows").child(
+                        checkbox(t, "new-window", "Open each session in a new window instead of a tab", cfg.new_window)
+                            .disabled(locked)
+                            .on_change(cx.listener(|this, on: &CheckboxState, _, cx| {
+                                let on = *on == CheckboxState::Checked;
+                                this.core.update_cfg(|c| c.new_window = on);
+                                cx.notify();
+                            })),
+                    ),
+                );
                 let note_managed = cfg.managed.ask_for_note.is_some();
                 body = body.child(
                     Self::card(t, "Session notes")
