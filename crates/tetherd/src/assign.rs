@@ -59,7 +59,7 @@ pub fn assign(st: &AppState, ip: &str, id: &str, req: &Assign) -> Result<String,
             id: id.to_string(),
             alias: req.book_alias.clone().unwrap_or_default(),
             tags: req.book_tag.iter().filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_string()).collect(),
-            note: String::new(),
+            ..Default::default()
         };
         policy::edit_book(st, &a, b.id, &[BookOp::Upsert(entry)])?;
         done.push(format!("address book {}", b.name));

@@ -119,9 +119,9 @@ fn pong(core: &CoreRef, nonce: u64) -> LanMsg {
     LanMsg::Pong {
         nonce,
         id,
-        hostname: whoami::fallible::hostname().unwrap_or_default(),
+        hostname: cfg.device_name(),
         os: std::env::consts::OS.into(),
-        username: whoami::username(),
+        username: cfg.device_username(),
         macs: own_macs(),
         direct_port: cfg.direct_access.then_some(cfg.direct_port),
         pubkey: cfg.keypair.public.clone(),

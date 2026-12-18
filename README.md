@@ -100,13 +100,21 @@ Releases are on the [Releases page](https://github.com/p1e2r/tether/releases):
   Install just for you, or for everyone with the service for unattended
   access. `/S` installs without a window; add `/ALLUSERS`, `/DESKTOP` or
   `/SERVICE` (as administrator) and `/D=folder` as needed.
+  For deploying to many computers there is also
+  `tether-<version>-windows-x86_64.msi`, which installs for everyone with the
+  service (`msiexec /i tether-<version>-windows-x86_64.msi /qn`; add
+  `SERVICE=0` to leave the service out, `DESKTOPSHORTCUT=1` for a desktop
+  shortcut).
 - macOS: `tether-<version>-macos-aarch64.dmg` (Apple silicon) or
   `-x86_64.dmg` (Intel); open it and drag Tether to Applications. The same
   app also comes as a `.zip`. Builds are not notarized yet, so the first
   time, right-click Tether.app and choose Open.
 - Linux: `tether_<version>_amd64.deb` for Debian and Ubuntu
   (`sudo apt install ./tether_<version>_amd64.deb`, which also installs what
-  it needs), or `tether-<version>-linux-x86_64.tar.gz`.
+  it needs), `tether-<version>-1.x86_64.rpm` for Fedora, RHEL and openSUSE
+  (`sudo dnf install ./tether-<version>-1.x86_64.rpm`),
+  `tether-<version>-linux-x86_64.AppImage` for any distribution (make it
+  executable and run it), or `tether-<version>-linux-x86_64.tar.gz`.
 - Server: `docker pull ghcr.io/p1e2r/tetherd:latest`, or the
   `tetherd-<version>-linux-x86_64.tar.gz` binary.
 
@@ -136,6 +144,42 @@ Server settings (environment): `TETHER_BIND` (default `0.0.0.0:21800`),
 download have them, see [Web client](#web-client)). A relay node takes
 `TETHER_MODE=relay` (or the `relay` argument), `TETHER_SERVER` and
 `TETHER_RELAY_KEY`, see [Relay servers](#relay-servers).
+
+| Variable | What it does |
+| --- | --- |
+| `TETHER_RELAY_TOTAL_MBPS` | Bandwidth limit for everything this relay carries, in Mbit/s (main server or relay node; 0 or unset: none). Wins over Settings › Relays. |
+| `TETHER_RELAY_SESSION_MBPS` | Bandwidth limit per relayed session (both directions together), in Mbit/s. Wins over Settings › Relays. |
+| `TETHER_BLOCKLIST` | A text file of IP addresses and ranges to refuse (`203.0.113.7`, `198.51.100.0/24`, `2001:db8::/32`, one a line, `#` comments). The rendezvous, the relay and the STUN port drop them. Read again within 10 seconds of a change. Works on relay nodes too. |
+| `TETHER_ALWAYS_USE_RELAY` | `Y`: never help two devices connect directly (no STUN port, no addresses, no hole punching), so every session goes through a relay. Direct LAN connections the apps make on their own are a strategy setting ("direct LAN"). |
+
+Server commands (like RustDesk's `rustdesk-utils`). They work on the data
+folder (`TETHER_DATA`) without starting the server, and can run while it
+runs; in Docker, `docker compose exec tetherd tetherd doctor`. Each change
+goes in the audit log.
+
+- `tetherd set-password <user> [password]`: set a user's password and end
+  their console sessions. Without a password, a random one is made and
+  printed, and they choose their own at the next login; `-` reads it from
+  stdin (a password typed on the command line stays in the shell history).
+  Not for LDAP users.
+- `tetherd reset-2fa <user>`: turn off the user's authenticator and its
+  recovery codes (if two-step verification is required for them, they set
+  it up again at the next login).
+- `tetherd reset-email-verification <user>`: turn off the user's emailed
+  login codes (says so when the server requires them for everyone).
+- `tetherd genkeypair`: print a new key pair for signing custom clients'
+  settings (put the secret in `<data>/provision_key` before the first start
+  to use it). `tetherd validatekeypair [secret [public]]` checks the stored
+  `provision_key` (or the given pair) and prints its public key and
+  fingerprint.
+- `tetherd doctor`: checks the data folder is writable, the database opens
+  and passes SQLite's integrity check, there's an admin, the keys are valid,
+  the TCP and UDP ports are free (or in use by the running server), the
+  public address is set and HTTPS, and email is set up; one line each, exit
+  code 1 if something is broken.
+- `tetherd health`: exit code 0 if the server on this machine answers on
+  its port; the Docker image's health check (the image has no shell).
+- `tetherd help`: the list.
 
 Direct connections: the server also answers on UDP port 21800 so two devices
 behind home routers can find a direct path to each other (NAT hole punching).
@@ -235,6 +279,14 @@ The app logs in under Settings › Account (or `tether login`). The computer is
 then managed by that user: it shows up under their devices, and the people it
 connects to see the account name in their accept prompt.
 
+Two-step verification expiry (as in RustDesk Pro): an app stays logged in,
+but for a user with two-step verification (an authenticator, or emailed
+codes), the app's login ends after 180 days and the app has to log in again,
+code included. Settings › General › Two-step verification expiry changes the
+number of days (0: never). The server checks every hour and whenever an app
+connects; each ended login is in the audit log (`device_login_expired`).
+Console sessions end within 7 days anyway.
+
 ## Sign-in options
 
 Besides Tether's own usernames and passwords, the console (Settings, admins)
@@ -294,8 +346,12 @@ password in the normal login form, the app and the CLI; Tether's two-step
 verification still applies. Tether searches for the user as a service (bind)
 account and then checks the password by binding as the user. Use `ldaps://`
 or StartTLS so passwords aren't sent in the clear; paste your CA certificate
-if the directory's isn't publicly trusted. "Test connection" checks the
-settings without a password.
+if the directory's isn't publicly trusted. The search scope is Subtree (the
+search base and everything under it, the default) or One level (only the
+entries directly under the search base). Saving with LDAP on tries the new
+settings (connect, bind account, search base) and says if that fails; they
+are saved either way. "Test connection" checks the saved settings, and looks
+a user up when you give a username, without a password.
 
 OpenLDAP example:
 
@@ -326,7 +382,22 @@ Tether user with the same name keeps their Tether password.
 
 Settings › Email: server, port, security (STARTTLS on 587, TLS on 465, or
 none for a local relay), username and password, and the From address. "Send
-a test email" checks them. With email working:
+a test email" checks them.
+
+Microsoft 365 (which is turning off passwords for SMTP): pick Login ›
+Microsoft 365 (OAuth 2.0). In the Entra admin center, register an app, give
+it the Office 365 Exchange Online application permission `SMTP.SendAsApp`
+(with admin consent) and a client secret, register its service principal in
+Exchange Online and give it rights on the sending mailbox
+(`New-ServicePrincipal`, `Add-MailboxPermission`), and make sure SMTP AUTH is
+allowed for that mailbox. In Tether, set the username to that mailbox, the
+tenant ID, client ID and client secret (stored, never shown again); the
+server is `smtp.office365.com`, port 587, STARTTLS. Tether gets an access
+token from `login.microsoftonline.com` with the client-credentials grant
+(scope `https://outlook.office365.com/.default`), keeps it until 5 minutes
+before it expires, and logs in with XOAUTH2.
+
+With email working:
 
 - Users set an email address under My account and confirm it with a code.
 - Users can turn on a 6-digit code emailed after their password (10 minutes,
@@ -405,6 +476,14 @@ minutes), so a relay is never open to anyone else.
 3. The node reports to the main server every 10 seconds (signed with its
    key). Settings › Relays shows each one online or offline, its sessions now
    and in total, the bytes passed and its version.
+
+Bandwidth limits, as RustDesk's relay has them: Settings › Relays sets a
+total limit (everything the relay carries) and a per-session limit (each
+session, both directions together), in Mbit/s, for this server's relay and
+for each node (a node gets its limits with the answer to its heartbeat,
+within 10 seconds). `TETHER_RELAY_TOTAL_MBPS` and `TETHER_RELAY_SESSION_MBPS`
+on a machine win over the console there. A relay over its limit holds frames
+back (it doesn't drop them), so the picture gets choppier rather than broken.
 
 How a relay is chosen for a session, as in RustDesk Server Pro: a custom
 client's preferred relay first; else, with a location database, the relays
@@ -515,8 +594,8 @@ says "admins", an admin role with the matching permission works too.
 | `GET /api/me` | the token's user |
 | `GET /api/devices` | devices, with `online` and the logged-in `account` |
 | `GET /api/devices/{id}` | one device |
-| `POST /api/devices/{id}` | change it; JSON with any of `alias`, `note`, `owner` (username, `""` for none; admins), `disabled` (true/false), `new_id` |
-| `DELETE /api/devices/{id}` | delete it (admins) |
+| `POST /api/devices/{id}` | change it; JSON with any of `alias`, `note`, `owner` (username, `""` for none; admins), `disabled` (true/false), `new_id`, `username` and `hostname` (`""` shows the reported one again) |
+| `DELETE /api/devices/{id}` | delete it (admins; disable it first) |
 | `GET /api/users` | users (admins) |
 | `GET /api/sessions` | sessions running now |
 | `POST /api/sessions/{session}/kill` | disconnect one |
@@ -535,13 +614,15 @@ says "admins", an admin role with the matching permission works too.
 | `GET/POST /api/strategies/default` | `{"strategy": id or null}`, the server's default |
 | `GET/POST /api/books`, `GET/POST/DELETE /api/books/{id}` | address books you can see; `{"name"}` makes or renames one |
 | `GET/POST /api/books/{id}/entries`, `DELETE /api/books/{id}/entries/{peer}` | entries: `id`, `alias`, `tags`, `note` (needs write access) |
-| `GET/POST /api/books/{id}/shares`, `DELETE /api/books/{id}/shares/{share}` | `{"user": name}` or `{"group": id}`, and `"write": true/false` (owner or admin) |
+| `GET/POST /api/books/{id}/shares`, `DELETE /api/books/{id}/shares/{share}` | `{"user": name}`, `{"group": id}` or `{"everyone": true}`, and `"level"`: `read`, `write` or `full` (owner or admin) |
+| `POST /api/books/{id}/password` | `{"password"}` sets the book's password, `""` clears it (full control) |
+| `GET/DELETE /api/books/{id}/bin`, `POST/DELETE /api/books/{id}/bin/{peer}` | the recycle bin: list or empty it, restore or delete one entry; entries stay 30 days |
 | `POST /api/login` | `{"username", "password", "code"}` gives a device-login token (`tthd_`), the kind the app keeps after `tether login`; answers 401 with `"need_code": true` and `"method": "totp"` or `"email"` (with `"to"`, the masked address the code went to) when a code is missing, 503 if the email couldn't be sent. LDAP users log in here too |
-| `GET/POST /api/relays`, `GET/POST/DELETE /api/relays/{id}` | relay nodes (admins); `name`, `url`, `region`, `geo` (`lat, lon`), `enabled`; each node also has its resolved `location`. Adding one answers with its `key` (once) and the environment to run it with; each node has its health (`online`, `stopping`, `last_heartbeat`, sessions and bytes) |
+| `GET/POST /api/relays`, `GET/POST/DELETE /api/relays/{id}` | relay nodes (admins); `name`, `url`, `region`, `geo` (`lat, lon`), `enabled`, `total_mbps`, `session_mbps` (bandwidth limits, 0: none); each node also has its resolved `location`. Adding one answers with its `key` (once) and the environment to run it with; each node has its health (`online`, `stopping`, `last_heartbeat`, sessions and bytes) |
 | `POST /api/relays/{id}/key` | a new key for the node; the old one stops working |
 | `GET/POST /api/admin-roles`, `GET/POST/DELETE /api/admin-roles/{id}` | admin roles (admins); `name`, `type` (`global`, `individual` or `group`, fixed once made), `note`, `permissions` (names like `"users.view"` or RustDesk's numbers like `257`), `user_groups`, `device_groups`, `unassigned` (group roles: devices in no group) |
 | `POST /api/admin-roles/{id}/members` | `{"add": [id or name, ...], "remove": [...]}` |
-| `POST /api/relays/builtin` | `{"in_pool": true}` lets the main server's own relay take sessions next to the nodes |
+| `POST /api/relays/builtin` | `{"in_pool": true}` lets the main server's own relay take sessions next to the nodes; `total_mbps` and `session_mbps` set its bandwidth limits (each field optional) |
 | `GET/POST /api/custom-clients`, `GET/POST/DELETE /api/custom-clients/{id}` | custom clients (admins); `name`, `app_name`, `server`, `accent` (`#rrggbb`), `logo_base64` (PNG), `password`, `strategy`, `device_group`, `relay`, `settings` (`open`, `locked`, `hidden`), `direction` (`both`, `incoming`, `outgoing`). The list also gives the signing key's fingerprint |
 | `GET /api/custom-clients/{id}/provision` | the signed `tether.cfg` |
 | `GET /api/custom-clients/{id}/download/{os}` | the package; `os` is `windows`, `macos-aarch64`, `macos-x86_64` or `linux` |
@@ -620,8 +701,10 @@ tether change-id <new id>      pick a new ID
 tether books [<book> [add <id> [--name n] [--tag t] | remove <id>]]   the server's address books
 tether service install [--system [--user <name>]] [--print] | uninstall | start | stop | status
                                start the host with the system (see below)
+tether printer install | uninstall   add the remote printer (Windows, as administrator)
 tether connect <id> --password <pw> [--record] [--privacy] [--wait seconds]
-               [--action lock|restart|ctrl-alt-del]
+               [--action lock|restart|ctrl-alt-del|block-input|elevate]
+               [--linux-user name]   sign in on a Linux host with no desktop (password in TETHER_LINUX_PASSWORD)
 tether recordings              list session recordings
 tether recordings export <file.tether-rec> [out.avi] [--fps n]   turn one into a video
 ```

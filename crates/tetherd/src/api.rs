@@ -5,7 +5,7 @@
 //! user can: admins see everything, other users their own devices and records.
 
 use crate::{
-    access::{ShareTo, Target},
+    access::{BookRight, ShareTo, Target},
     actions::{self, Actor},
     adminroles::{self, On, Perm},
     policy,
@@ -34,6 +34,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{session}/kill", post(kill))
         .route("/api/audit", get(audit))
+        .route("/api/audit/{id}/note", post(audit_note))
         .route("/api/devices/{id}/strategy", get(device_strategy))
         .route("/api/users/{id}", post(update_user))
         .route("/api/users/{id}/logout", post(force_logout))
@@ -57,6 +58,9 @@ pub fn routes() -> Router<Shared> {
         .route("/api/books/{id}/entries/{peer}", axum::routing::delete(delete_entry))
         .route("/api/books/{id}/shares", get(book_shares).post(share_book))
         .route("/api/books/{id}/shares/{share}", axum::routing::delete(unshare_book))
+        .route("/api/books/{id}/password", post(book_password))
+        .route("/api/books/{id}/bin", get(book_bin).delete(empty_bin))
+        .route("/api/books/{id}/bin/{peer}", post(restore_entry).delete(purge_entry))
         .route("/api/relays", get(relays_list).post(relay_create))
         .route("/api/relays/heartbeat", post(crate::relays::heartbeat))
         .route("/api/relays/builtin", post(relay_builtin))
@@ -218,6 +222,9 @@ struct DeviceUpdate {
     owner: Option<String>,
     disabled: Option<bool>,
     new_id: Option<String>,
+    /// Shown username and hostname; `""` goes back to what the device reports.
+    username: Option<String>,
+    hostname: Option<String>,
     /// Device group id (admins only).
     group: Option<i64>,
     /// The device's own strategy id; `null` takes it off (admins only).
@@ -237,6 +244,9 @@ async fn update_device(State(st): State<Shared>, u: ApiUser, Path(id): Path<Stri
         let d = actions::device(&st, &a, &id)?;
         if b.alias.is_some() || b.note.is_some() {
             actions::device_info(&st, &a, &id, b.alias.as_deref().unwrap_or(&d.alias), b.note.as_deref().unwrap_or(&d.note))?;
+        }
+        if b.username.is_some() || b.hostname.is_some() {
+            actions::device_names(&st, &a, &id, b.username.as_deref(), b.hostname.as_deref())?;
         }
         if let Some(o) = &b.owner {
             actions::device_owner(&st, &a, &id, Some(o.as_str()).filter(|o| !o.is_empty()))?;
@@ -313,6 +323,10 @@ struct AuditQuery {
     device: Option<String>,
     since: Option<i64>,
     until: Option<i64>,
+    /// Session type, or `not_logged_in`.
+    kind: Option<String>,
+    /// Only the last this many days.
+    days: Option<i64>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -322,14 +336,30 @@ async fn audit(State(st): State<Shared>, u: ApiUser, Query(q): Query<AuditQuery>
         category: q.category.filter(|c| !c.is_empty()),
         q: q.q,
         device: q.device,
-        since: q.since,
+        since: match (q.since, q.days.filter(|d| *d > 0)) {
+            (s, Some(d)) => Some(s.unwrap_or(0).max(crate::now() as i64 - d.min(36_500) * 86_400)),
+            (s, None) => s,
+        },
         until: q.until,
+        kind: q.kind.filter(|k| !k.is_empty()),
         limit: q.limit.unwrap_or(100).min(1000),
         offset: q.offset.unwrap_or(0),
     };
     match st.db.audit_rows(&adminroles::audit_scope(&st, &u.user), &f) {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct NoteBody {
+    note: String,
+}
+
+async fn audit_note(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<NoteBody>) -> Response {
+    match actions::set_audit_note(&st, &u.actor(), id, &b.note) {
+        Ok(()) => Json(json!({ "id": id, "note": b.note.trim() })).into_response(),
+        Err(m) => refused(m),
     }
 }
 
@@ -382,6 +412,12 @@ struct UserUpdate {
     group: Option<i64>,
     /// Require two-step verification.
     require_2fa: Option<bool>,
+    /// Control role id (null: Default).
+    #[serde(default, deserialize_with = "some")]
+    control_role: Option<Option<i64>>,
+    /// Strategy for the devices they own (null: none).
+    #[serde(default, deserialize_with = "some")]
+    strategy: Option<Option<i64>>,
 }
 
 async fn force_logout(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
@@ -402,6 +438,16 @@ async fn update_user(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, 
             return refused(m);
         }
     }
+    if let Some(r) = b.control_role {
+        if let Err(m) = policy::set_users_role(&st, &u.actor(), &[id], r) {
+            return refused(m);
+        }
+    }
+    if let Some(s) = b.strategy {
+        if let Err(m) = policy::user_strategy(&st, &u.actor(), &[id], s) {
+            return refused(m);
+        }
+    }
     match actions::target_for(&st, &u.actor(), id, Perm::UsersView) {
         Ok(x) => Json(x).into_response(),
         Err(m) => refused(m),
@@ -414,7 +460,7 @@ struct GroupBody {
     note: Option<String>,
     /// User groups: members reach each other's devices.
     same_group: Option<bool>,
-    /// User groups: their role then (`null`: full control).
+    /// Ignored since round 11 (each user's control role decides).
     #[serde(default, deserialize_with = "some")]
     member_role: Option<Option<i64>>,
     /// Strategy for the group's devices (`null`: none).
@@ -595,20 +641,30 @@ async fn device_group_members(State(st): State<Shared>, u: ApiUser, Path(id): Pa
 #[derive(Deserialize)]
 struct RoleBody {
     name: Option<String>,
-    /// Permission names to true or false; unnamed ones keep their value
-    /// (off for a new role).
+    /// Permission names to "client" (use the connected computer's setting),
+    /// "enable" or "disable"; unnamed ones keep their state ("client" for a
+    /// new role).
     #[serde(default)]
-    perms: std::collections::BTreeMap<String, bool>,
+    states: std::collections::BTreeMap<String, String>,
+    enabled: Option<bool>,
 }
 
-fn perms_from(base: tether_proto::msg::Permissions, m: &std::collections::BTreeMap<String, bool>) -> actions::Res<tether_proto::msg::Permissions> {
-    let mut p = base;
-    for (k, v) in m {
-        if !p.set(k, *v) {
-            return Err(format!("Unknown permission \"{k}\" (known: {})", p.fields().iter().map(|f| f.0).collect::<Vec<_>>().join(", ")));
+fn states_from(base: Option<&crate::store::Role>, m: &std::collections::BTreeMap<String, String>) -> actions::Res<(tether_proto::msg::Permissions, tether_proto::msg::Permissions)> {
+    use crate::store::RoleState;
+    let mut all = std::collections::BTreeMap::new();
+    for (name, _, _) in tether_proto::msg::Permissions::ALL.fields() {
+        if name != "view" {
+            all.insert(name.to_string(), base.map(|r| r.state(name)).unwrap_or(RoleState::Client));
         }
     }
-    Ok(p)
+    for (k, v) in m {
+        let st = RoleState::parse(v).ok_or_else(|| format!("\"{k}\" is client, enable or disable"))?;
+        if !all.contains_key(k) {
+            return Err(format!("Unknown permission \"{k}\" (known: {})", all.keys().cloned().collect::<Vec<_>>().join(", ")));
+        }
+        all.insert(k.clone(), st);
+    }
+    crate::store::Role::from_states(&all)
 }
 
 const ROLES_READ: &[Perm] = &[Perm::ControlRolesView, Perm::ControlRolesEdit];
@@ -628,7 +684,7 @@ async fn role(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Resp
 }
 
 async fn create_role(State(st): State<Shared>, u: ApiUser, Json(b): Json<RoleBody>) -> Response {
-    let r = perms_from(tether_proto::msg::Permissions::NONE, &b.perms).and_then(|p| policy::create_role(&st, &u.actor(), b.name.as_deref().unwrap_or(""), p));
+    let r = states_from(None, &b.states).and_then(|(p, force)| policy::create_role(&st, &u.actor(), b.name.as_deref().unwrap_or(""), p, force, b.enabled.unwrap_or(true)));
     match r {
         Ok(id) => done(policy::role(&st, id)),
         Err(m) => refused(m),
@@ -639,8 +695,8 @@ async fn update_role(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, 
     let r = (|| {
         adminroles::need(&st, &u.user, Perm::ControlRolesEdit, On::Any)?;
         let old = policy::role(&st, id)?;
-        let p = perms_from(old.perms, &b.perms)?;
-        policy::update_role(&st, &u.actor(), id, b.name.as_deref().unwrap_or(&old.name), p)
+        let (p, force) = states_from(Some(&old), &b.states)?;
+        policy::update_role(&st, &u.actor(), id, b.name.as_deref().unwrap_or(&old.name), p, force, b.enabled.unwrap_or(old.enabled))
     })();
     match r {
         Ok(()) => done(policy::role(&st, id)),
@@ -670,7 +726,9 @@ struct RuleBody {
     device_group: Option<i64>,
     /// ...or the devices owned by this user group's members.
     target_user_group: Option<i64>,
-    role: i64,
+    /// Ignored since round 11 (the user's control role decides).
+    #[serde(default)]
+    role: Option<i64>,
 }
 
 async fn create_rule(State(st): State<Shared>, u: ApiUser, Json(b): Json<RuleBody>) -> Response {
@@ -679,7 +737,8 @@ async fn create_rule(State(st): State<Shared>, u: ApiUser, Json(b): Json<RuleBod
         (None, Some(g)) => Target::UserGroup(g),
         _ => return err(StatusCode::BAD_REQUEST, "give device_group or target_user_group"),
     };
-    match policy::put_rule(&st, &u.actor(), b.user_group, target, b.role) {
+    let role = b.role.or_else(|| st.db.reserved_role("default").ok().flatten().map(|r| r.id)).unwrap_or(0);
+    match policy::put_rule(&st, &u.actor(), b.user_group, target, role) {
         Ok(id) => match st.db.rule(id) {
             Ok(Some(r)) => Json(r).into_response(),
             _ => Json(json!({ "id": id })).into_response(),
@@ -893,23 +952,77 @@ async fn book_shares(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) 
 struct ShareBody {
     /// A username...
     user: Option<String>,
-    /// ...or a user group id.
+    /// ...or a user group id...
     group: Option<i64>,
+    /// ...or true for everyone.
+    #[serde(default)]
+    everyone: bool,
     #[serde(default)]
     write: bool,
+    /// "read", "write" or "full" (wins over `write`).
+    level: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BookPassword {
+    password: String,
+}
+
+async fn book_password(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<BookPassword>) -> Response {
+    match policy::set_book_password(&st, &u.actor(), id, &b.password) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn book_bin(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match policy::book_bin(&st, &u.user, id) {
+        Ok(v) => Json(v).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn restore_entry(State(st): State<Shared>, u: ApiUser, Path((id, peer)): Path<(i64, String)>) -> Response {
+    match policy::restore_entry(&st, &u.actor(), id, &peer) {
+        Ok(()) => Json(json!({ "restored": peer })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn purge_entry(State(st): State<Shared>, u: ApiUser, Path((id, peer)): Path<(i64, String)>) -> Response {
+    match policy::purge_bin(&st, &u.actor(), id, Some(&peer)) {
+        Ok(n) => Json(json!({ "deleted": n })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn empty_bin(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match policy::purge_bin(&st, &u.actor(), id, None) {
+        Ok(n) => Json(json!({ "deleted": n })).into_response(),
+        Err(m) => refused(m),
+    }
 }
 
 async fn share_book(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<ShareBody>) -> Response {
     let to = match (&b.user, b.group) {
+        (None, None) if b.everyone => ShareTo::Everyone,
         (Some(name), None) => match st.db.user_by_name(name) {
             Ok(Some(x)) => ShareTo::User(x.id),
             Ok(None) => return err(StatusCode::NOT_FOUND, format!("No user named {name}")),
             Err(e) => return internal_err(e),
         },
         (None, Some(g)) => ShareTo::Group(g),
-        _ => return err(StatusCode::BAD_REQUEST, "give user or group"),
+        _ => return err(StatusCode::BAD_REQUEST, "give user, group or everyone"),
     };
-    match policy::share_book(&st, &u.actor(), id, to, b.write) {
+    let level = match b.level.as_deref() {
+        Some("read") => BookRight::Read,
+        Some("write") => BookRight::Write,
+        Some("full") => BookRight::Manage,
+        Some(_) => return err(StatusCode::BAD_REQUEST, "level is read, write or full"),
+        None if b.write => BookRight::Write,
+        None => BookRight::Read,
+    };
+    match policy::share_book(&st, &u.actor(), id, to, level) {
         Ok(()) => book_shares(State(st), u, Path(id)).await,
         Err(m) => refused(m),
     }
@@ -967,6 +1080,9 @@ struct RelayPatch {
     /// Geo override, `lat, lon` (empty: look the address up).
     geo: Option<String>,
     enabled: Option<bool>,
+    /// Bandwidth limits, Mbit/s (0: none).
+    total_mbps: Option<u32>,
+    session_mbps: Option<u32>,
 }
 
 async fn relay_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<RelayPatch>) -> Response {
@@ -981,6 +1097,8 @@ async fn relay_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>,
         region: b.region.unwrap_or(old.region),
         geo: b.geo.unwrap_or(old.geo),
         enabled: b.enabled,
+        total_mbps: b.total_mbps,
+        session_mbps: b.session_mbps,
     };
     match crate::relays::edit(&st, &u.actor(), id, &i) {
         Ok(()) => relay_get(State(st), u, Path(id)).await,
@@ -1004,11 +1122,26 @@ async fn relay_key(State(st): State<Shared>, u: ApiUser, headers: HeaderMap, Pat
 
 #[derive(Deserialize)]
 struct PoolBody {
-    in_pool: bool,
+    in_pool: Option<bool>,
+    /// Bandwidth limits of this server's own relay, Mbit/s (0: none).
+    total_mbps: Option<u32>,
+    session_mbps: Option<u32>,
 }
 
 async fn relay_builtin(State(st): State<Shared>, u: ApiUser, Json(b): Json<PoolBody>) -> Response {
-    match crate::relays::set_pool(&st, &u.actor(), b.in_pool) {
+    let a = u.actor();
+    let pool = match b.in_pool {
+        Some(p) => crate::relays::set_pool(&st, &a, p),
+        None => Ok(()),
+    };
+    let limits = || {
+        let (t, s) = crate::relays::main_limits(&st);
+        if b.total_mbps.is_none() && b.session_mbps.is_none() {
+            return Ok(());
+        }
+        crate::relays::set_main_limits(&st, &a, b.total_mbps.unwrap_or(t), b.session_mbps.unwrap_or(s))
+    };
+    match pool.and_then(|_| limits()) {
         Ok(()) => Json(crate::relays::builtin_status(&st)).into_response(),
         Err(m) => refused(m),
     }

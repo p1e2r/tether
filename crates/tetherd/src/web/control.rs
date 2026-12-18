@@ -14,11 +14,11 @@ use crate::{
     adminroles::{self, Grants, On, Perm},
     db::Scope,
     policy,
-    store::{Role, StrategyRow},
+    store::{Role, RoleState, StrategyRow},
     Shared,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     response::Response,
 };
 use maud::{html, Markup};
@@ -65,13 +65,6 @@ fn id_of(s: &str) -> Option<i64> {
     s.trim().parse().ok()
 }
 
-fn role_name(roles: &[Role], id: Option<i64>) -> String {
-    match id {
-        None => "Full control".into(),
-        Some(id) => roles.iter().find(|r| r.id == id).map(|r| r.name.clone()).unwrap_or_else(|| "?".into()),
-    }
-}
-
 fn strategy_name(list: &[StrategyRow], id: Option<i64>) -> Markup {
     match id.and_then(|id| list.iter().find(|s| s.id == id)) {
         Some(s) => html! { a.chip.primary href={ "/strategies/" (s.id) } { (icon_small("tune")) (s.name) } },
@@ -99,7 +92,6 @@ pub async fn groups(State(st): State<Shared>, c: Console) -> Response {
     let (edit_u, edit_d) = (gr.can(Perm::UserGroupsEdit, On::Any), gr.can(Perm::DeviceGroupsEdit, On::Any));
     let ugs = st.db.user_groups().unwrap_or_default();
     let dgs = st.db.device_groups().unwrap_or_default();
-    let roles = st.db.roles().unwrap_or_default();
     let strategies = st.db.strategies().unwrap_or_default();
     let body = html! {
         p.muted.narrow {
@@ -143,7 +135,7 @@ pub async fn groups(State(st): State<Shared>, c: Console) -> Response {
                                 @if !g.note.is_empty() { span.sub { (g.note) } }
                             }
                             td { (g.members) }
-                            td { @if g.same_group { span.chip.ok { (role_name(&roles, g.member_role)) } } @else { span.muted { "No" } } }
+                            td { @if g.same_group { span.chip.ok { "Yes" } } @else { span.muted { "No" } } }
                             td { (strategy_name(&strategies, g.strategy)) }
                             td.actions { a.btn.text.small href={ "/groups/user/" (g.id) } { "Manage" } }
                         }
@@ -200,7 +192,6 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
     let edit = gr.can(if device { Perm::DeviceGroupsEdit } else { Perm::UserGroupsEdit }, On::Any);
     let set_strategy = gr.can(if device { Perm::DeviceGroupsChangeStrategy } else { Perm::UserGroupsEdit }, On::Any);
     let strategies = st.db.strategies().unwrap_or_default();
-    let roles = st.db.roles().unwrap_or_default();
     let base = format!("/groups/{kind}/{id}");
     let (name, note, builtin, strategy, count) = if device {
         match st.db.device_group(id).ok().flatten() {
@@ -236,7 +227,7 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
                 dl.kv {
                     dt { (if device { "Devices" } else { "Members" }) } dd { (count) }
                     dt { "Strategy" } dd { (strategy_name(&strategies, strategy)) }
-                    @if let Some(g) = &ug { dt { "Each other's devices" } dd { @if g.same_group { (role_name(&roles, g.member_role)) } @else { "No" } } }
+                    @if let Some(g) = &ug { dt { "Each other's devices" } dd { @if g.same_group { "Yes" } @else { "No" } } }
                     @if !note.is_empty() { dt { "Note" } dd { (note) } }
                 }
             }
@@ -252,17 +243,10 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
             @if let (true, Some(g)) = (edit, &ug) {
                 div.card {
                     h3 { "Members reach each other's devices" }
-                    p.muted { "When on, every member may connect to the devices the other members own, with the role below." }
+                    p.muted { "When on, every member may connect to the devices the other members own, with their own control role." }
                     form method="post" action={ (base) "/options" } {
                         (view::csrf(&c.csrf))
                         label.check { input type="checkbox" name="same_group" value="1" checked[g.same_group]; span { "On" } }
-                        div.field {
-                            label for="mr" { "Control role" }
-                            select #mr name="member_role" {
-                                option value="" selected[g.member_role.is_none()] { "Full control" }
-                                @for r in &roles { @if r.name != "Full control" { option value=(r.id) selected[g.member_role == Some(r.id)] { (r.name) } } }
-                            }
-                        }
                         div.row.end { button.btn.tonal type="submit" { "Save" } }
                     }
                 }
@@ -291,7 +275,6 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
                                     Target::DeviceGroup(_) => { "this group's devices" }
                                     Target::UserGroup(t) => { "the devices of \"" (ug_name(t)) "\"" }
                                 }
-                                " as \"" (role_name(&roles, Some(r.role))) "\""
                             }
                         }
                     }
@@ -366,7 +349,7 @@ pub async fn group_action(State(st): State<Shared>, c: Console, Path((kind, id, 
     let action2 = action.clone();
     let r = run(&st, &c, move |st, a| match action2.as_str() {
         "info" => policy::update_group(st, a, device, id, field(&f2, "name"), field(&f2, "note")).map(|_| "Saved"),
-        "options" => policy::user_group_options(st, a, id, field(&f2, "same_group") == "1", id_of(field(&f2, "member_role"))).map(|_| "Saved"),
+        "options" => policy::user_group_options(st, a, id, field(&f2, "same_group") == "1", None).map(|_| "Saved"),
         "strategy" => policy::group_strategy(st, a, device, id, id_of(field(&f2, "strategy"))).map(|_| "Strategy assigned; online devices have it now"),
         "delete" => policy::delete_group(st, a, device, id).map(|_| "Group deleted"),
         _ => Err("Unknown action".into()),
@@ -389,10 +372,24 @@ pub async fn users_bulk(State(st): State<Shared>, c: Console, axum::Form(f): Mul
     if ids.is_empty() {
         return flash_to(&st, &c, false, "Tick the users to move first", &back);
     }
-    let Some(group) = id_of(field(&one, "group")) else { return flash_to(&st, &c, false, "Pick a group", &back) };
-    let r = run(&st, &c, move |st, a| policy::move_users(st, a, &ids, group)).await;
+    let n = ids.len();
+    let s = if n == 1 { "" } else { "s" };
+    let r = match field(&one, "do") {
+        "role" => {
+            let role = id_of(field(&one, "control_role"));
+            run(&st, &c, move |st, a| policy::set_users_role(st, a, &ids, role)).await.map(|_| format!("Control role set for {n} user{s}"))
+        }
+        "strategy" => {
+            let strategy = id_of(field(&one, "strategy"));
+            run(&st, &c, move |st, a| policy::user_strategy(st, a, &ids, strategy)).await.map(|_| format!("Strategy set for {n} user{s}"))
+        }
+        _ => match id_of(field(&one, "group")) {
+            Some(group) => run(&st, &c, move |st, a| policy::move_users(st, a, &ids, group)).await.map(|_| format!("Moved {n} user{s}")),
+            None => Err("Pick a group".into()),
+        },
+    };
     match r {
-        Ok(n) => flash_to(&st, &c, true, &format!("Moved {n} user{}", if n == 1 { "" } else { "s" }), &back),
+        Ok(m) => flash_to(&st, &c, true, &m, &back),
         Err(e) => flash_to(&st, &c, false, &e, &back),
     }
 }
@@ -430,13 +427,26 @@ pub async fn devices_bulk(State(st): State<Shared>, c: Console, axum::Form(f): M
 /// The bulk bar above the Users list.
 pub fn users_bulk_bar(st: &Shared, csrf: &str) -> Markup {
     let ugs = st.db.user_groups().unwrap_or_default();
+    let roles = st.db.roles().unwrap_or_default();
+    let strategies = st.db.strategies().unwrap_or_default();
     html! {
         form #bulk .bulk method="post" action="/users/bulk" {
             (view::csrf(csrf))
             span.lbl { "Ticked users:" }
             label.sr for="bg" { "User group" }
             select #bg name="group" { @for g in &ugs { option value=(g.id) { (g.name) } } }
-            button.btn.tonal.small type="submit" { (icon("group")) "Move to group" }
+            button.btn.tonal.small type="submit" name="do" value="group" { (icon("group")) "Move to group" }
+            label.sr for="br" { "Control role" }
+            select #br name="control_role" {
+                @for r in &roles {
+                    @if r.reserved.as_deref() == Some("default") { option value="" { (r.name) } }
+                    @else if r.reserved.is_none() { option value=(r.id) { (r.name) } }
+                }
+            }
+            button.btn.tonal.small type="submit" name="do" value="role" { "Set control role" }
+            label.sr for="strategy" { "Strategy" }
+            (strategy_select("strategy", &strategies, None, "No strategy"))
+            button.btn.tonal.small type="submit" name="do" value="strategy" { "Set strategy" }
         }
     }
 }
@@ -481,6 +491,54 @@ pub fn user_group_card(st: &Shared, csrf: &str, user_id: i64, group: Option<i64>
                     select #ug name="group" { @for g in &ugs { option value=(g.id) selected[current == Some(g.id)] { (g.name) } } }
                 }
                 div.row.end { button.btn.tonal type="submit" { "Save group" } }
+            }
+        }
+    }
+}
+
+/// The control role card on a user's page.
+pub fn user_role_card(st: &Shared, csrf: &str, user_id: i64) -> Markup {
+    let roles = st.db.roles().unwrap_or_default();
+    let current = st.db.user_role(user_id).ok().flatten();
+    html! {
+        div.card {
+            h3 { "Control role" }
+            p.muted { "What they may do in a session on someone else's computer. Default is used when they have none, or theirs is off." }
+            form method="post" action="/users/bulk" {
+                (view::csrf(csrf))
+                input type="hidden" name="sel" value=(user_id);
+                input type="hidden" name="back" value={ "/users/" (user_id) };
+                input type="hidden" name="do" value="role";
+                div.field {
+                    label for="ucr" { "Role" }
+                    select #ucr name="control_role" {
+                        @for r in &roles {
+                            @if r.reserved.as_deref() == Some("default") { option value="" selected[current.is_none()] { (r.name) } }
+                            @else if r.reserved.is_none() { option value=(r.id) selected[current == Some(r.id)] { (r.name) @if !r.enabled { " (off)" } } }
+                        }
+                    }
+                }
+                div.row.end { button.btn.tonal type="submit" { "Save role" } }
+            }
+        }
+    }
+}
+
+/// The strategy card on a user's page: settings for the devices they own.
+pub fn user_strategy_card(st: &Shared, csrf: &str, user_id: i64) -> Markup {
+    let strategies = st.db.strategies().unwrap_or_default();
+    let current = st.db.user_strategy(user_id).ok().flatten();
+    html! {
+        div.card {
+            h3 { "Strategy" }
+            p.muted { "Settings for the devices they own. A device's own strategy wins over this; this wins over the device group's, the user group's and the server default." }
+            form method="post" action="/users/bulk" {
+                (view::csrf(csrf))
+                input type="hidden" name="sel" value=(user_id);
+                input type="hidden" name="back" value={ "/users/" (user_id) };
+                input type="hidden" name="do" value="strategy";
+                div.field { label for="strategy" { "Strategy" } (strategy_select("strategy", &strategies, current, "None")) }
+                div.row.end { button.btn.tonal type="submit" { "Assign" } }
             }
         }
     }
@@ -546,9 +604,40 @@ fn perm_checks(prefix: &str, p: &Permissions) -> Markup {
 }
 
 /// A control role's permissions as one line (read-only view).
-fn perms_line(p: &Permissions) -> String {
-    let on: Vec<&str> = p.fields().into_iter().filter(|f| f.2).map(|f| f.1).collect();
-    if on.is_empty() { "Nothing".into() } else { on.join(", ") }
+fn role_line(r: &Role) -> String {
+    let pick = |want: RoleState| -> Vec<&'static str> {
+        r.perms.fields().into_iter().filter(|f| f.0 != "view" && r.state(f.0) == want).map(|f| f.1).collect()
+    };
+    let (on, off) = (pick(RoleState::Enable), pick(RoleState::Disable));
+    let mut parts = Vec::new();
+    if !on.is_empty() {
+        parts.push(format!("Enable: {}", on.join(", ")));
+    }
+    if !off.is_empty() {
+        parts.push(format!("Disable: {}", off.join(", ")));
+    }
+    if parts.is_empty() { "Everything follows the client's settings".into() } else { parts.join(". ") }
+}
+
+/// One select per permission: use client settings, enable or disable.
+fn role_states(r: Option<&Role>) -> Markup {
+    html! {
+        div.states {
+            @for (name, label, _) in Permissions::ALL.fields() {
+                @if name != "view" {
+                    @let now = r.map(|r| r.state(name)).unwrap_or(RoleState::Client);
+                    div.field.inline {
+                        label { (label) }
+                        select name={ "s_" (name) } {
+                            @for st in [RoleState::Client, RoleState::Enable, RoleState::Disable] {
+                                option value=(format!("{st:?}").to_lowercase()) selected[st == now] { (st.label()) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn perms_from_form(prefix: &str, f: &HashMap<String, String>) -> Permissions {
@@ -557,6 +646,19 @@ fn perms_from_form(prefix: &str, f: &HashMap<String, String>) -> Permissions {
         p.set(name, field(f, &format!("{prefix}{name}")) == "1");
     }
     p
+}
+
+fn states_from_form(f: &HashMap<String, String>) -> Result<(Permissions, Permissions), String> {
+    let mut states = std::collections::BTreeMap::new();
+    for (name, _, _) in Permissions::NONE.fields() {
+        if name == "view" {
+            continue;
+        }
+        if let Some(st) = RoleState::parse(field(f, &format!("s_{name}"))) {
+            states.insert(name.to_string(), st);
+        }
+    }
+    Role::from_states(&states)
 }
 
 pub async fn access(State(st): State<Shared>, c: Console) -> Response {
@@ -579,11 +681,11 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
             ol.explain {
                 li { "Admins may reach every device, with full control. Owners have full control of their own devices." }
                 li { "A user group can let its members reach each other's devices (on the group's page)." }
-                li { "The rules below let a user group reach a device group, or the devices of another user group, with a control role. Several matching rules add up." }
+                li { "The rules below let a user group reach a device group, or the devices of another user group. Several matching rules add up." }
                 li { "Anyone else logged in is refused on managed devices (ones with an owner or in a device group other than Default)." }
                 li { "Someone not logged in is let through to the device's password unless its strategy requires a login." }
             }
-            p.muted { "The device then allows only what both the role and its own settings allow." }
+            p.muted { "What a session may do then comes from the controller's control role (below): each permission follows the connected computer's own setting, or is turned on or off whatever it says." }
         }
         @if see_rules {
         h3.section { "Access rules" }
@@ -602,10 +704,6 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
                         optgroup label="User groups" { @for g in &ugs { option value={ "u" (g.id) } { "Devices owned by " (g.name) } } }
                     }
                 }
-                div.field {
-                    label for="rr" { "As" }
-                    select #rr name="role" { @for r in &roles { option value=(r.id) { (r.name) } } }
-                }
                 div.field { label { "\u{00a0}" } button.btn type="submit" { (icon("add")) "Add rule" } }
             }
         } }
@@ -613,7 +711,7 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
             @if rules.is_empty() { div.empty { "No access rules yet: only admins, owners and same-group members reach managed devices." } }
             @else {
                 table {
-                    thead { tr { th { "Members of" } th { "May reach" } th { "Control role" } th { "Added" } th {} } }
+                    thead { tr { th { "Members of" } th { "May reach" } th { "Added" } th {} } }
                     tbody {
                         @for r in &rules {
                             tr {
@@ -624,7 +722,6 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
                                         Target::UserGroup(g) => { "Devices owned by " a href={ "/groups/user/" (g) } { (ug_name(g)) } }
                                     }
                                 }
-                                td { (role_name(&roles, Some(r.role))) }
                                 td { (when(r.created)) }
                                 td.actions {
                                     @if edit_rules {
@@ -642,23 +739,32 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
         }
         @if see_roles {
         h3.section { "Control roles" }
-        p.muted { "What a controller may do once connected. Roles are used by access rules and by user groups whose members reach each other's devices." }
+        p.muted {
+            "What a controller may do once connected, as in RustDesk. Each user has one (on their page); \"Default\" is for everyone without one, "
+            "or whose role is off, and \"Not Logged\" for people not logged in to this server. A role that is off leaves everything to the connected computer."
+        }
         @if !edit_roles { (read_only("the control roles")) }
         div.cards {
             @for r in &roles {
                 @if !edit_roles {
                     div.card {
-                        h3 { (r.name) }
-                        p { (perms_line(&r.perms)) }
+                        h3 { (r.name) @if !r.enabled { " " span.chip { "Off" } } }
+                        p { (role_line(r)) }
                     }
                 } @else { div.card {
                     form method="post" action={ "/access/roles/" (r.id) "/save" } {
                         (view::csrf(&c.csrf))
-                        div.field { label for={ "rn" (r.id) } { "Name" } input id={ "rn" (r.id) } type="text" name="name" value=(r.name) required maxlength="64"; }
-                        (perm_checks("p_", &r.perms))
+                        @if r.reserved.is_some() {
+                            h3 { (r.name) }
+                            input type="hidden" name="name" value=(r.name);
+                        } @else {
+                            div.field { label for={ "rn" (r.id) } { "Name" } input id={ "rn" (r.id) } type="text" name="name" value=(r.name) required maxlength="64"; }
+                        }
+                        label.check { input type="checkbox" name="enabled" value="1" checked[r.enabled]; span { "On" } }
+                        (role_states(Some(r)))
                         div.row.end { button.btn.tonal type="submit" { "Save" } }
                     }
-                    @if !r.builtin {
+                    @if r.reserved.is_none() {
                         form.row.end method="post" action={ "/access/roles/" (r.id) "/delete" } data-confirm="Delete this role?" {
                             (view::csrf(&c.csrf)) button.btn.danger-text.small type="submit" { (icon("delete")) "Delete role" }
                         }
@@ -670,7 +776,8 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
                 form method="post" action="/access/roles" {
                     (view::csrf(&c.csrf))
                     div.field { label for="nrn" { "Name" } input #nrn type="text" name="name" required maxlength="64" placeholder="Helpdesk"; }
-                    (perm_checks("p_", &Permissions { view: true, ..Permissions::NONE }))
+                    input type="hidden" name="enabled" value="1";
+                    (role_states(None))
                     div.row.end { button.btn type="submit" { (icon("add")) "Add role" } }
                 }
             } }
@@ -690,9 +797,10 @@ pub async fn rule_create(State(st): State<Shared>, c: Console, axum::Form(f): Fo
         (Some("u"), Some(g)) => Target::UserGroup(g),
         _ => return flash_to(&st, &c, false, "Pick what they may reach", "/access"),
     };
-    let (Some(ug), Some(role)) = (id_of(field(&f, "user_group")), id_of(field(&f, "role"))) else {
-        return flash_to(&st, &c, false, "Pick a group and a role", "/access");
+    let Some(ug) = id_of(field(&f, "user_group")) else {
+        return flash_to(&st, &c, false, "Pick a group", "/access");
     };
+    let role = st.db.reserved_role("default").ok().flatten().map(|r| r.id).unwrap_or(0);
     let r = run(&st, &c, move |st, a| policy::put_rule(st, a, ug, target, role)).await;
     done(&st, &c, r, "Rule saved", "/access", "/access")
 }
@@ -709,9 +817,13 @@ pub async fn role_create(State(st): State<Shared>, c: Console, axum::Form(f): Fo
     if let Err(r) = check_csrf(&c, &f) {
         return r;
     }
-    let p = perms_from_form("p_", &f);
+    let (p, force) = match states_from_form(&f) {
+        Ok(x) => x,
+        Err(e) => return flash_to(&st, &c, false, &e, "/access"),
+    };
+    let on = field(&f, "enabled") == "1";
     let name = field(&f, "name").to_string();
-    let r = run(&st, &c, move |st, a| policy::create_role(st, a, &name, p)).await;
+    let r = run(&st, &c, move |st, a| policy::create_role(st, a, &name, p, force, on)).await;
     done(&st, &c, r, "Role added", "/access", "/access")
 }
 
@@ -719,10 +831,11 @@ pub async fn role_action(State(st): State<Shared>, c: Console, Path((id, action)
     if let Err(r) = check_csrf(&c, &f) {
         return r;
     }
-    let p = perms_from_form("p_", &f);
+    let states = states_from_form(&f);
+    let on = field(&f, "enabled") == "1";
     let name = field(&f, "name").to_string();
     let r = run(&st, &c, move |st, a| match action.as_str() {
-        "save" => policy::update_role(st, a, id, &name, p).map(|_| "Role saved"),
+        "save" => states.and_then(|(p, force)| policy::update_role(st, a, id, &name, p, force, on)).map(|_| "Role saved"),
         "delete" => policy::delete_role(st, a, id).map(|_| "Role deleted"),
         _ => Err("Unknown action".into()),
     })
@@ -939,6 +1052,15 @@ pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>)
                     }
                     (perm_checks("p_", &perms))
                 }
+                div.card.span {
+                    h3 { "Other settings" }
+                    div.field {
+                        label for="options" { "Settings the app keeps" }
+                        textarea #options name="options" rows="4" spellcheck="false" placeholder="hide-tray=Y\nenable-check-update=N" { (b.options.as_ref().map(tether_proto::options::format).unwrap_or_default()) }
+                        span.help { "One key=value per line, with the same keys as a custom client's override settings. The device's user can't change them while the strategy applies." }
+                    }
+                    (super::custom::option_keys())
+                }
             }
             div.row.end { button.btn type="submit" { (icon("check")) "Save strategy" } }
         }
@@ -997,6 +1119,13 @@ fn strategy_from_form(f: &HashMap<String, String>) -> Res<(Strategy, bool)> {
         max_fps: num(f, "max_fps")?,
         allow_privacy: tri("allow_privacy"),
         ask_for_note: tri("ask_for_note"),
+        options: {
+            let o = tether_proto::options::parse(field(f, "options")).map_err(|e| format!("Other settings: {e}"))?;
+            if o.keys().any(|k| tether_proto::options::key(k).is_some_and(|k| k.preset)) {
+                return Err("Other settings: preset-… keys belong in a custom client, not a strategy".into());
+            }
+            (!o.is_empty()).then_some(o)
+        },
         ip_whitelist: match field(f, "ip_whitelist_on") {
             "1" => {
                 let w = tether_proto::ipmatch::parse_list(field(f, "ip_whitelist").split(|c: char| c == '\n' || c == ',' || c == ' '))?;
@@ -1043,9 +1172,9 @@ pub async fn strategy_action(State(st): State<Shared>, c: Console, Path((id, act
 
 fn right_chip(r: BookRight) -> Markup {
     match r {
-        BookRight::Manage => html! { span.chip.primary { "Can manage" } },
-        BookRight::Write => html! { span.chip.ok { "Can edit" } },
-        BookRight::Read => html! { span.chip { "Read-only" } },
+        BookRight::Manage => html! { span.chip.primary { (r.label()) } },
+        BookRight::Write => html! { span.chip.ok { (r.label()) } },
+        BookRight::Read => html! { span.chip { (r.label()) } },
     }
 }
 
@@ -1056,8 +1185,8 @@ pub async fn books(State(st): State<Shared>, c: Console) -> Response {
     };
     let body = html! {
         p.muted.narrow {
-            "Address books keep the computers people connect to: ID, name, tags and a note (never passwords). "
-            "Everyone has \"My address book\", which only they see. Shared address books can be shared with users or user groups, read-only or to edit. "
+            "Address books keep the computers people connect to: ID, name, tags, a note and, if you like, a password the apps use to connect. "
+            "Everyone has \"My address book\", which only they see. Shared address books can be shared with users, user groups or everyone: read only, read and write, or full control. "
             "The Tether app shows them when it's logged in to this server."
         }
         div.card {
@@ -1100,7 +1229,15 @@ pub async fn book_create(State(st): State<Shared>, c: Console, axum::Form(f): Fo
     }
 }
 
-pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> Response {
+/// A tag chip in its colour (the nearest one the console offers).
+fn tag_chip(book: &tether_proto::book::Book, t: &str) -> Markup {
+    match book.color(t) {
+        Some(c) => html! { span class={ "chip tag-c" (tether_proto::book::nearest_color(c)) } { (t) } },
+        None => html! { span.chip { (t) } },
+    }
+}
+
+pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>, Query(q): Query<HashMap<String, String>>) -> Response {
     let Ok((b, right)) = policy::book(&st, &c.user, id) else { return not_found(&st, &c, Nav::Books, "There's no such address book, or it isn't shared with you.") };
     let content = st.db.book_content(id).unwrap_or_default();
     let shares = st.db.book_shares(id).unwrap_or_default();
@@ -1108,6 +1245,20 @@ pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
     let manage = right == BookRight::Manage;
     let base = format!("/books/{id}");
     let (users, ugs) = if manage && !b.personal { (st.db.users().unwrap_or_default(), st.db.user_groups().unwrap_or_default()) } else { (vec![], vec![]) };
+    let bin = if write { st.db.book_bin(id).unwrap_or_default() } else { vec![] };
+    // "Import from the device list": the devices this account can see.
+    let devices = if write { adminroles::visible_devices(&st, &c.user) } else { vec![] };
+    let untagged = q.contains_key("untagged");
+    let tag = q.get("tag").cloned().unwrap_or_default();
+    let shown: Vec<&BookEntry> = content
+        .entries
+        .iter()
+        .filter(|e| match tag.as_str() {
+            _ if untagged => e.tags.is_empty(),
+            "" => true,
+            t => e.tags.iter().any(|x| x == t),
+        })
+        .collect();
     let body = html! {
         p.crumb { a href="/books" { (icon_small("arrow_back")) " All address books" } }
         div.row { (right_chip(right)) span.muted { "Owner: " (b.owner_name.clone().unwrap_or_else(|| "(deleted user)".into())) } }
@@ -1116,30 +1267,51 @@ pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
             div.card {
                 form.form-grid method="post" action={ (base) "/entry" } {
                     (view::csrf(&c.csrf))
-                    div.field { label for="ei" { "ID" } input #ei type="text" name="id" required maxlength="64" placeholder="123 456 789"; }
+                    div.field {
+                        label for="ei" { "ID" }
+                        input #ei type="text" name="id" required maxlength="64" placeholder="123 456 789" list="book-devices";
+                        @if !devices.is_empty() { span.help { "Start typing to pick from the device list." } }
+                        datalist #book-devices { @for d in &devices { option value=(d.id) { (device_name(d)) } } }
+                    }
                     div.field { label for="ea" { "Name" } input #ea type="text" name="alias" maxlength="64"; }
                     div.field { label for="et" { "Tags" } input #et type="text" name="tags" maxlength="400" placeholder="office, linux"; span.help { "Separate tags with commas." } }
                     div.field { label for="en" { "Note" } input #en type="text" name="note" maxlength="500"; }
+                    div.field {
+                        label for="ep" { "Password" }
+                        input #ep type="password" name="password" maxlength="128" autocomplete="new-password";
+                        span.help { "Optional. The apps use it to connect. Saving a computer again with this box empty keeps its password." }
+                    }
+                    label.check { input type="checkbox" name="clear_password" value="1"; " Remove the saved password" }
                     div.row.end { button.btn type="submit" { (icon("add")) "Save computer" } }
                 }
             }
         }
         h3.section { "Computers" }
+        @if !content.tags.is_empty() {
+            div.chips.filter-chips {
+                a class={ "chip" @if tag.is_empty() && !untagged { " primary" } } href=(base) { "All" }
+                a class={ "chip" @if untagged { " primary" } } href={ (base) "?untagged=1" } { "Untagged" }
+                @for t in &content.tags {
+                    a class={ "chip" @if !untagged && tag == *t { " primary" } } href={ (base) "?tag=" (urlencode(t)) } { (t) }
+                }
+            }
+        }
         div.table-wrap {
-            @if content.entries.is_empty() { div.empty { "No computers in this address book yet." } }
+            @if shown.is_empty() { div.empty { @if content.entries.is_empty() { "No computers in this address book yet." } @else { "No computers with this tag." } } }
             @else {
                 table {
-                    thead { tr { th { "ID" } th { "Name" } th { "Tags" } th { "Note" } @if write { th {} } } }
+                    thead { tr { th { "ID" } th { "Name" } th { "Tags" } th { "Note" } th { "Password" } @if write { th {} } } }
                     tbody {
-                        @for e in &content.entries {
+                        @for e in &shown {
                             tr {
                                 td.mono { (pretty_id(&e.id)) }
                                 td { (if e.alias.is_empty() { "-" } else { &e.alias }) }
-                                td { div.chips { @for t in &e.tags { span.chip { (t) } } } }
+                                td { div.chips { @for t in &e.tags { (tag_chip(&content, t)) } } }
                                 td.wrap.muted { (e.note) }
+                                td { @if !e.password.is_empty() { span.chip { "Saved" } } @else if !content.password.is_empty() { span.muted { "Book's" } } @else { "-" } }
                                 @if write {
                                     td.actions {
-                                        form.inline method="post" action={ (base) "/remove" } data-confirm="Remove this computer from the address book?" {
+                                        form.inline method="post" action={ (base) "/remove" } data-confirm="Move this computer to the recycle bin?" {
                                             (view::csrf(&c.csrf))
                                             input type="hidden" name="peer" value=(e.id);
                                             button.btn.danger-text.small type="submit" { "Remove" }
@@ -1148,6 +1320,70 @@ pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+        @if write && !content.tags.is_empty() {
+            h3.section { "Tags" }
+            div.card {
+                @for t in &content.tags {
+                    form.row method="post" action={ (base) "/tag_color" } {
+                        (view::csrf(&c.csrf))
+                        input type="hidden" name="tag" value=(t);
+                        span.grow1 { (tag_chip(&content, t)) }
+                        select name="color" aria-label={ "Colour of " (t) } {
+                            option value="" selected[content.color(t).is_none()] { "No colour" }
+                            @for (i, (name, rgb)) in tether_proto::book::TAG_COLORS.iter().enumerate() {
+                                option value=(rgb) selected[content.color(t).map(tether_proto::book::nearest_color) == Some(i)] { (name) }
+                            }
+                        }
+                        button.btn.tonal.small type="submit" { "Set" }
+                    }
+                }
+            }
+        }
+        @if write {
+            h3.section { "Recycle bin" }
+            div.card {
+                p.muted { "Removed computers stay here for " (crate::store::BIN_DAYS) " days." }
+                @if bin.is_empty() { p.muted { "The recycle bin is empty." } }
+                @for e in &bin {
+                    div.row {
+                        span.mono { (pretty_id(&e.peer)) }
+                        span.grow1 { (if e.alias.is_empty() { "" } else { &e.alias }) }
+                        span.muted { "Removed " (when(e.deleted)) }
+                        form.inline method="post" action={ (base) "/restore" } {
+                            (view::csrf(&c.csrf)) input type="hidden" name="peer" value=(e.peer);
+                            button.btn.text.small type="submit" { "Restore" }
+                        }
+                        form.inline method="post" action={ (base) "/purge" } data-confirm="Delete this computer for good?" {
+                            (view::csrf(&c.csrf)) input type="hidden" name="peer" value=(e.peer);
+                            button.btn.danger-text.small type="submit" { "Delete" }
+                        }
+                    }
+                }
+                @if !bin.is_empty() {
+                    form method="post" action={ (base) "/purge" } data-confirm="Delete everything in the recycle bin for good?" {
+                        (view::csrf(&c.csrf)) div.row.end { button.btn.danger-text type="submit" { (icon("delete")) "Empty recycle bin" } }
+                    }
+                }
+            }
+        }
+        @if manage {
+            h3.section { "Address book password" }
+            div.card {
+                p.muted { "The apps use it for any computer in this address book that has no password of its own. "
+                    @if content.password.is_empty() { "No password is set." } @else { "A password is set." } }
+                form.row method="post" action={ (base) "/password" } {
+                    (view::csrf(&c.csrf))
+                    div.field.grow1 { label for="bp" { "New password" } input #bp type="password" name="password" maxlength="128" autocomplete="new-password"; }
+                    button.btn.tonal type="submit" { "Save" }
+                }
+                @if !content.password.is_empty() {
+                    form method="post" action={ (base) "/password" } {
+                        (view::csrf(&c.csrf)) input type="hidden" name="password" value="";
+                        div.row.end { button.btn.danger-text type="submit" { "Remove password" } }
                     }
                 }
             }
@@ -1162,13 +1398,19 @@ pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                         div.field {
                             label for="sw" { "User or user group" }
                             select #sw name="to" {
+                                option value="all" { "Everyone" }
                                 optgroup label="User groups" { @for g in &ugs { option value={ "g" (g.id) } { (g.name) } } }
                                 optgroup label="Users" { @for u in &users { @if u.id != b.owner { option value={ "u" (u.id) } { (u.name) } } } }
                             }
                         }
                         div.field {
-                            label for="sr" { "They may" }
-                            select #sr name="write" { option value="0" { "Read" } option value="1" { "Read and edit" } }
+                            label for="sr" { "Permission" }
+                            select #sr name="level" {
+                                option value="0" { (BookRight::Read.label()) }
+                                option value="1" { (BookRight::Write.label()) }
+                                option value="2" { (BookRight::Manage.label()) }
+                            }
+                            span.help { "A share to a user wins over one to their group, which wins over one to everyone." }
                         }
                         div.row.end { button.btn.tonal type="submit" { (icon("share")) "Share" } }
                     }
@@ -1178,9 +1420,9 @@ pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                     @if shares.is_empty() { p.muted { "Nobody yet. Admins can always see and manage shared address books." } }
                     @for s in &shares {
                         div.row {
-                            @if s.kind == "group" { (icon_small("group")) } @else { (icon_small("person")) }
+                            @match s.kind.as_str() { "group" => (icon_small("group")), "everyone" => (icon_small("users")), _ => (icon_small("person")) }
                             span.grow1 { (s.target_name.clone().unwrap_or_else(|| "(deleted)".into())) }
-                            @if s.write { span.chip.ok { "Can edit" } } @else { span.chip { "Read-only" } }
+                            (right_chip(s.right()))
                             form.inline method="post" action={ (base) "/unshare" } {
                                 (view::csrf(&c.csrf))
                                 input type="hidden" name="share" value=(s.id);
@@ -1206,6 +1448,13 @@ pub async fn book(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
     page(&st, &c, Nav::Books, &b.name, None, body)
 }
 
+/// Percent-encode a query value.
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
 pub async fn book_action(State(st): State<Shared>, c: Console, Path((id, action)): Path<(i64, String)>, axum::Form(f): Form) -> Response {
     if let Err(r) = check_csrf(&c, &f) {
         return r;
@@ -1215,23 +1464,43 @@ pub async fn book_action(State(st): State<Shared>, c: Console, Path((id, action)
     let action2 = action.clone();
     let r = run(&st, &c, move |st, a| match action2.as_str() {
         "entry" => {
+            // An empty password box keeps the one saved; the tick clears it.
+            let id_in = tether_proto::book::entry_id(field(&f2, "id")).unwrap_or_default();
+            let old = st.db.book_content(id).ok().and_then(|b| b.entry(&id_in).map(|e| e.password.clone())).unwrap_or_default();
+            let pw = field(&f2, "password");
             let e = BookEntry {
                 id: field(&f2, "id").to_string(),
                 alias: field(&f2, "alias").to_string(),
                 tags: field(&f2, "tags").split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect(),
                 note: field(&f2, "note").to_string(),
+                password: if f2.contains_key("clear_password") { String::new() } else if pw.is_empty() { old } else { pw.to_string() },
             };
             policy::edit_book(st, a, id, &[BookOp::Upsert(e)]).map(|_| "Computer saved")
         }
-        "remove" => policy::edit_book(st, a, id, &[BookOp::Remove(field(&f2, "peer").to_string())]).map(|_| "Computer removed"),
+        "remove" => policy::edit_book(st, a, id, &[BookOp::Remove(field(&f2, "peer").to_string())]).map(|_| "Computer moved to the recycle bin"),
         "share" => {
             let to = field(&f2, "to");
             let target = match (to.get(..1), to.get(1..).and_then(|x| x.parse().ok())) {
+                _ if to == "all" => ShareTo::Everyone,
                 (Some("g"), Some(g)) => ShareTo::Group(g),
                 (Some("u"), Some(u)) => ShareTo::User(u),
                 _ => return Err("Pick who to share with".into()),
             };
-            policy::share_book(st, a, id, target, field(&f2, "write") == "1").map(|_| "Shared")
+            let level = BookRight::from_level(field(&f2, "level").parse().unwrap_or(if field(&f2, "write") == "1" { 1 } else { 0 }));
+            policy::share_book(st, a, id, target, level).map(|_| "Shared")
+        }
+        "tag_color" => {
+            let color = match field(&f2, "color") {
+                "" => None,
+                c => Some(c.parse::<u32>().map_err(|_| "Pick a colour".to_string())? & 0xff_ffff),
+            };
+            policy::edit_book(st, a, id, &[BookOp::SetTagColor { tag: field(&f2, "tag").to_string(), color }]).map(|_| "Tag colour saved")
+        }
+        "password" => policy::set_book_password(st, a, id, field(&f2, "password")).map(|_| "Address book password saved"),
+        "restore" => policy::restore_entry(st, a, id, field(&f2, "peer")).map(|_| "Computer restored"),
+        "purge" => {
+            let peer = field(&f2, "peer");
+            policy::purge_bin(st, a, id, Some(peer).filter(|p| !p.is_empty())).map(|_| "Deleted for good")
         }
         "unshare" => match id_of(field(&f2, "share")) {
             Some(s) => policy::unshare_book(st, a, id, s).map(|_| "No longer shared"),

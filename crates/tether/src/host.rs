@@ -45,6 +45,7 @@ pub async fn run(
     controller: Controller,
     kind: SessionKind,
     server_perms: Permissions,
+    force: Permissions,
     controller_pubkey: Option<Vec<u8>>,
 ) {
     let who = controller.id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| controller.ip.clone());
@@ -68,7 +69,7 @@ pub async fn run(
             transport::handshake(sink, stream, &keypair, false, pinned).await
         };
         let (e, direct) = first_ok(relayed, punched).await?;
-        serve(&core, &to_server, &session, &controller, Some(kind), server_perms, e, direct).await
+        serve(&core, &to_server, &session, &controller, Some(kind), (server_perms, force), e, direct).await
     };
     match joined.await {
         Ok(true) => {
@@ -116,7 +117,7 @@ async fn serve(
     session: &str,
     controller: &Controller,
     expected: Option<SessionKind>,
-    server_perms: Permissions,
+    (server_perms, force): (Permissions, Permissions),
     mut e: transport::Established,
     direct: bool,
 ) -> Result<bool> {
@@ -129,20 +130,30 @@ async fn serve(
     }
     let who = format!("{name}{}", from_id.as_deref().map(|i| format!(" ({})", tether_proto::id::pretty(i))).unwrap_or_default());
     let refuse = |reason: &str| Msg::AuthResult { ok: false, reason: Some(reason.into()), perms: Permissions::NONE, displays: vec![], info: None };
-    // What the session may do: the server's control role, this computer's
-    // managed settings and the kind of session, whichever allows least.
-    let perms = Permissions::ALL.intersect(server_perms).intersect(cfg.host_perms()).for_kind(kind);
+    // What the session may do: this computer's own permission settings plus
+    // what the control role turns on, then capped by the control role, the
+    // managed settings and the kind of session.
+    let perms = cfg.local_perms().union(force).intersect(server_perms).intersect(cfg.host_perms()).for_kind(kind);
     let refused = if !cfg.incoming_allowed() {
         Some("this computer doesn't accept incoming sessions (managed by its organization)")
     } else if !cfg.ip_allowed(&controller.ip) {
         Some("your IP address isn't on this computer's whitelist")
     } else if cfg.require_login() && controller.user.is_none() {
         Some("this computer only lets in people logged in to its server")
+    } else if cfg.only_window_open && !core.ui.load(Ordering::Relaxed) {
+        Some("this computer only lets people in while its Tether window is open")
     } else {
         kind_refused(kind, perms)
     };
     if let Some(r) = refused {
         info!("refused {who}: {r}");
+        if cfg.incoming_allowed() && !cfg.ip_allowed(&controller.ip) {
+            // RustDesk's "access outside the IP whitelist" alarm.
+            let _ = to_server.send(ToServer::Audit(AuditEvent::Alarm {
+                kind: "ip_whitelist".into(),
+                detail: format!("from {} ({})", from_id.as_deref().unwrap_or("?"), controller.ip),
+            }));
+        }
         e.tx.send(&refuse(r)).await?;
         return Ok(false);
     }
@@ -173,17 +184,29 @@ async fn serve(
     };
     let check = |p: &[u8]| {
         let otp = core.state.lock().unwrap().otp.clone();
+        // "Password verification method": the one-time password, the
+        // permanent one, or both. A permanent password set by the
+        // organization always counts.
         let otp_ok = !otp.is_empty()
+            && cfg.verify.one_time()
             && crypto::ct_eq(p, &crypto::password_proof(&crypto::password_verifier(&cfg.salt, &otp), &hash));
-        let perm_ok = cfg.permanent.as_deref().is_some_and(|v| {
+        let perm_ok = (cfg.verify.permanent() || cfg.permanent_managed) && cfg.permanent.as_deref().is_some_and(|v| {
             <[u8; 32]>::try_from(v).is_ok_and(|v| crypto::ct_eq(p, &crypto::password_proof(&v, &hash)))
         });
-        otp_ok || perm_ok
+        if otp_ok {
+            Some("one_time_password")
+        } else if perm_ok {
+            Some("permanent_password")
+        } else {
+            None
+        }
     };
     // The person here may be asked to click Accept while the other side can
     // also type a password; whichever comes first lets them in.
     let mut asking: Option<tokio::sync::oneshot::Receiver<bool>> = None;
     let mut tries = 0;
+    // How the session got in, for the audit log's Authentication column.
+    let mut how: Vec<&'static str> = Vec::new();
     let ask_deadline = tokio::time::sleep(Duration::from_secs(ASK_SECONDS));
     tokio::pin!(ask_deadline);
     let end_ask = |core: &CoreRef| {
@@ -210,6 +233,7 @@ async fn serve(
                 end_ask(core);
                 if a.unwrap_or(false) {
                     info!("{who} was accepted");
+                    how.push("accepted");
                     break true;
                 }
                 info!("{who} was not let in");
@@ -230,10 +254,22 @@ async fn serve(
                 let Ok(Some(Msg::Auth { proof, ask_approval })) = m else { break false };
                 if switching && proof.as_deref().is_some_and(|p| switch_check(p)) {
                     info!("{who} connected back after switching sides");
+                    how.push("switch_sides");
                     break true;
                 }
                 if let Some(p) = proof.filter(|_| pw_allowed) {
-                    if check(&p) {
+                    if let Some(method) = check(&p) {
+                        how.push(method);
+                        // The two-step check, unless this device is trusted.
+                        if cfg.two_factor.is_some() {
+                            if cfg.is_trusted(&e.remote_key, recording::now_unix()) {
+                                how.push("trusted_device");
+                            } else if two_factor(core, &mut e.tx, &mut e.rx, &e.remote_key, &name, from_id.as_deref(), &who, &to_server, &controller.ip).await? {
+                                how.push("two_step");
+                            } else {
+                                break false;
+                            }
+                        }
                         if !notify {
                             break true;
                         }
@@ -277,6 +313,46 @@ async fn serve(
     if !admitted {
         return Ok(false);
     }
+    // Linux headless: no desktop to share, so the person connecting signs in
+    // to an account here and its desktop starts on a virtual display.
+    // The system service follows the display in front: the login screen
+    // before anyone signs in, then their desktop.
+    #[cfg(target_os = "linux")]
+    if matches!(kind, SessionKind::Control | SessionKind::View) {
+        tokio::task::spawn_blocking(crate::headless::follow_x).await?;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(kind, SessionKind::Control | SessionKind::View) && crate::headless::allowed(&cfg) && crate::headless::no_desktop() {
+        let mut error = None;
+        let mut started = false;
+        for _ in 0..MAX_TRIES {
+            e.tx.send(&Msg::LinuxLoginNeeded { error: error.take() }).await?;
+            let Some(Msg::LinuxLogin { user, password }) = recv_timeout(&mut e.rx, 120).await? else {
+                e.tx.send(&refuse("no Linux account was given")).await?;
+                return Ok(false);
+            };
+            let who_signs = user.clone();
+            match tokio::task::spawn_blocking(move || crate::headless::login(&user, &password)).await? {
+                Ok(shown) => {
+                    info!("{who} signed in to {who_signs} on {shown}");
+                    // The whole host shares this display from now on.
+                    std::env::set_var("DISPLAY", &shown);
+                    how.push("linux_login");
+                    started = true;
+                    break;
+                }
+                Err(err) => {
+                    info!("{who}: Linux sign-in to {who_signs} failed: {err}");
+                    core.state.lock().unwrap().failures.push(Instant::now());
+                    error = Some(err.to_string());
+                }
+            }
+        }
+        if !started {
+            e.tx.send(&refuse("couldn't sign in to that Linux account")).await?;
+            return Ok(false);
+        }
+    }
 
     let displays = if kind == SessionKind::Camera { tokio::task::spawn_blocking(crate::camera::list).await? } else if wayland_screen() { Vec::new() } else { capture::displays() };
     if kind == SessionKind::Camera && displays.is_empty() {
@@ -318,9 +394,9 @@ async fn serve(
         displays,
         info: Some(HostInfo {
             id: cfg_id,
-            hostname: whoami::fallible::hostname().unwrap_or_default(),
+            hostname: core.cfg().device_name(),
             os: std::env::consts::OS.into(),
-            username: whoami::username(),
+            username: core.cfg().device_username(),
             version: env!("CARGO_PKG_VERSION").into(),
         }),
     })
@@ -343,6 +419,7 @@ async fn serve(
             allowed: perms,
             started: std::time::Instant::now(),
             privacy: false,
+            blocked: false,
             recording: false,
             host_recording: false,
             call: Default::default(),
@@ -356,6 +433,7 @@ async fn serve(
         peer_user: controller.user.clone(),
         kind,
         direct,
+        auth: how.join(","),
     }));
 
     // Media + input.
@@ -443,6 +521,7 @@ async fn serve(
     let mut want_audio = false;
     let mut audio_seq = 0u32;
     let mut privacy_on: Option<privacy::Guard> = None;
+    let mut blocked: Option<crate::blockinput::Guard> = None;
     // A voice call: this microphone out, the controller's voice played here.
     let (voice_tx, mut voice_rx) = mpsc::channel::<Vec<u8>>(32);
     let mut voice: Option<audio::Voice> = None;
@@ -486,9 +565,51 @@ async fn serve(
                 }
             }
         }
+        // "Auto disconnect after inactivity": nothing from the other side
+        // (mouse, keys, files, chat) for this long closes the session.
+        let idle = (cfg.idle_minutes > 0).then(|| Duration::from_secs(u64::from(cfg.idle_minutes) * 60));
+        let mut last_active = tokio::time::Instant::now();
+        let mut idle_check = tokio::time::interval(Duration::from_secs(15));
+        // The remote printer (Windows hosts): jobs printed here go to the controller.
+        let printing = cfg!(windows) && kind == SessionKind::Control && perms.printer;
+        if printing {
+            static INSTALLED: std::sync::Once = std::sync::Once::new();
+            INSTALLED.call_once(|| {
+                std::thread::spawn(|| {
+                    if let Err(e) = crate::printer::install() {
+                        warn!("remote printer: {e:#}");
+                    }
+                });
+            });
+        }
+        let mut print_check = tokio::time::interval(Duration::from_secs(1));
+        let mut print_seen = None;
         loop {
             tokio::select! {
                 _ = cancel.notified() => break,
+                _ = print_check.tick(), if printing => {
+                    if live.lock().unwrap().printer {
+                        let mut seen = print_seen.take();
+                        let (job, seen) = tokio::task::spawn_blocking(move || (crate::printer::take_job(&mut seen), seen)).await?;
+                        print_seen = seen;
+                        match job {
+                            Some(Ok(data)) => {
+                                info!("sending a print job ({} KB) to {who}", data.len() >> 10);
+                                audit(AuditEvent::Action { session: session.to_string(), action: "remote_print".into(), error: None });
+                                tx.send(&Msg::PrintJob { name: "Print".into(), data }).await?;
+                            }
+                            Some(Err(e)) => warn!("remote printer: {e:#}"),
+                            None => {}
+                        }
+                    }
+                }
+                _ = idle_check.tick(), if idle.is_some() => {
+                    if idle.is_some_and(|d| last_active.elapsed() >= d) {
+                        info!("closing the session with {who}: no activity for {} minutes", cfg.idle_minutes);
+                        let _ = tx.send(&Msg::Bye(format!("closed after {} minutes without activity", cfg.idle_minutes))).await;
+                        break;
+                    }
+                }
                 Some(mut m) = peer_rx.recv() => {
                     // The person here answered or ended a voice call.
                     if let Msg::VoiceState { on, .. } = m {
@@ -555,7 +676,7 @@ async fn serve(
                                     clip_xfer = clip_xfer.wrapping_add(1).max(0xC000_0001);
                                     let xfer = clip_xfer;
                                     for p in &paths {
-                                        let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path: p.display().to_string(), size, upload: false }));
+                                        let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path: p.display().to_string(), size, upload: false, clipboard: true }));
                                     }
                                     tx.send(&Msg::ClipboardFiles { xfer }).await?;
                                     let progress = std::sync::Arc::new(crate::files::Progress::default());
@@ -624,6 +745,11 @@ async fn serve(
                         flag(&|i| i.privacy = false);
                         tx.send(&Msg::PrivacyState { on: false, error: Some("the person at that computer turned privacy mode off".into()) }).await?;
                     }
+                    if (!perms.block_input || !perms.input) && blocked.take().is_some() {
+                        // The person here took the permission away.
+                        flag(&|i| i.blocked = false);
+                        tx.send(&Msg::ActionDone { action: RemoteAction::BlockInputOff, error: Some("the person at that computer unblocked their mouse and keyboard".into()) }).await?;
+                    }
                     if !perms.terminal && shell.take().is_some() {
                         // The person here turned the terminal off.
                         tx.send(&Msg::TermExit { code: None, error: Some("the person at that computer turned the terminal off".into()) }).await?;
@@ -633,6 +759,9 @@ async fn serve(
                         for id in tunnels.close_all() {
                             tx.send(&Msg::TunnelClose { id }).await?;
                         }
+                    }
+                    if !matches!(m, Msg::FrameAck { .. } | Msg::Ping(_) | Msg::Pong(_)) {
+                        last_active = tokio::time::Instant::now();
                     }
                     match m {
                         Msg::FrameAck { .. } => ctl.ack(),
@@ -709,10 +838,36 @@ async fn serve(
                             ctl.force_full.store(true, Ordering::Release);
                             tx.send(&Msg::PrivacyState { on: now, error }).await?;
                         }
+                        Msg::Action(a @ (RemoteAction::BlockInputOn | RemoteAction::BlockInputOff)) => {
+                            let on = a == RemoteAction::BlockInputOn;
+                            let error = if !on {
+                                blocked = None;
+                                None
+                            } else if !perms.block_input || !perms.input || kind != SessionKind::Control {
+                                Some("blocking the mouse and keyboard isn't allowed on that computer".to_string())
+                            } else if blocked.is_some() {
+                                None
+                            } else {
+                                match tokio::task::spawn_blocking(crate::blockinput::enable).await? {
+                                    Ok(g) => {
+                                        blocked = Some(g);
+                                        None
+                                    }
+                                    Err(err) => Some(format!("{err:#}")),
+                                }
+                            };
+                            let now = blocked.is_some();
+                            info!("{who}: user input {}{}", if now { "blocked" } else { "unblocked" }, error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default());
+                            audit(AuditEvent::Action { session: session.to_string(), action: crate::actions::name(a).into(), error: error.clone() });
+                            flag(&|i| i.blocked = now);
+                            let state = if now { RemoteAction::BlockInputOn } else { RemoteAction::BlockInputOff };
+                            tx.send(&Msg::ActionDone { action: state, error }).await?;
+                        }
                         Msg::Action(a) => {
                             let allowed = match a {
                                 RemoteAction::CtrlAltDel => perms.input,
                                 RemoteAction::LockScreen => perms.input || perms.actions,
+                                RemoteAction::Elevate => perms.input && kind == SessionKind::Control,
                                 _ => perms.actions,
                             };
                             if !allowed {
@@ -837,7 +992,7 @@ async fn serve(
                         Msg::Download { xfer, path } if perms.file_transfer => {
                             info!("{who} downloads {path}");
                             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                            let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path: path.clone(), size, upload: false }));
+                            let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path: path.clone(), size, upload: false, clipboard: false }));
                             let progress = std::sync::Arc::new(crate::files::Progress::default());
                             downloads.insert(xfer, progress.clone());
                             let fs_tx = fs_tx.clone();
@@ -859,14 +1014,15 @@ async fn serve(
                             tx.send(&Msg::TransferDone { xfer, error: Some(NO_FILES.into()) }).await?;
                         }
                         m @ (Msg::FileStart { .. } | Msg::FileChunk { .. } | Msg::FileEnd { .. } | Msg::TransferDone { .. }) => {
-                            let start = match &m { Msg::FileStart { path, size, .. } => Some((path.clone(), *size)), _ => None };
+                            let start = match &m { Msg::FileStart { xfer, path, size, .. } => Some((path.clone(), *size, clip_in.contains_key(xfer))), _ => None };
                             if let Some((xfer, r)) = uploads.handle(m) {
-                                if let Some((path, size)) = start {
-                                    let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path, size, upload: true }));
+                                if let Some((path, size, clipboard)) = start {
+                                    let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path, size, upload: true, clipboard }));
                                 }
                                 match r {
-                                    crate::files::Received::Done { error, .. } => {
+                                    crate::files::Received::Done { files, bytes, error } => {
                                         upload_failed.remove(&xfer);
+                                        info!("received {files} files ({bytes} bytes) from {who}");
                                         if let Some(dir) = clip_in.remove(&xfer) {
                                             match error {
                                                 Some(e) => info!("copied files from {who} failed: {e}"),
@@ -928,6 +1084,7 @@ async fn serve(
     .await;
     drop(audio_cap);
     drop(privacy_on);
+    drop(blocked);
     if let Some(r) = rec {
         let name = r.file_name();
         let (path, took) = r.finish();
@@ -967,7 +1124,7 @@ pub async fn run_direct(core: CoreRef, to_server: mpsc::UnboundedSender<ToServer
     let res = async {
         let (sink, stream) = transport::tcp_frames(tcp);
         let e = transport::handshake(sink, stream, &core.cfg().keypair, false, None).await?;
-        serve(&core, &to_server, &session, &controller, None, Permissions::ALL, e, true).await
+        serve(&core, &to_server, &session, &controller, None, (Permissions::ALL, Permissions::NONE), e, true).await
     };
     match res.await {
         Ok(true) => {
@@ -1039,6 +1196,53 @@ async fn bind_dual(port: u16) -> std::io::Result<tokio::net::TcpListener> {
     };
     s.set_nonblocking(true)?;
     tokio::net::TcpListener::from_std(s.into())
+}
+
+/// Ask for a code from the authenticator app after the right password.
+/// True once a code matches; false after too many wrong ones or a hang-up.
+async fn two_factor(
+    core: &CoreRef,
+    tx: &mut transport::SecureSink,
+    rx: &mut transport::SecureStream,
+    key: &[u8],
+    name: &str,
+    from_id: Option<&str>,
+    who: &str,
+    to_server: &mpsc::UnboundedSender<ToServer>,
+    ip: &str,
+) -> Result<bool> {
+    let mut wrong = false;
+    for _ in 0..MAX_TRIES {
+        tx.send(&Msg::TwoFactor { wrong }).await?;
+        let Some(Msg::TwoFactorCode { code, trust }) = recv_timeout(rx, 150).await? else {
+            return Ok(false);
+        };
+        let cfg = core.cfg();
+        let Some(secret) = cfg.two_factor.as_deref() else { return Ok(true) };
+        let now = recording::now_unix();
+        if let Some(step) = tether_proto::totp::totp_verify(secret, &code, now, cfg.two_factor_step) {
+            core.update_cfg(|c| {
+                c.two_factor_step = step;
+                if trust {
+                    c.trust(key, name, from_id, now);
+                }
+            });
+            info!("{who} passed the two-step check{}", if trust { " and is trusted now" } else { "" });
+            return Ok(true);
+        }
+        wrong = true;
+        core.state.lock().unwrap().failures.push(Instant::now());
+        let _ = to_server.send(ToServer::Audit(AuditEvent::Alarm {
+            kind: "wrong_2fa_code".into(),
+            detail: format!("from {} ({ip})", from_id.unwrap_or("?")),
+        }));
+        if locked_out(core) {
+            break;
+        }
+    }
+    let refuse = Msg::AuthResult { ok: false, reason: Some("too many wrong codes".into()), perms: Permissions::NONE, displays: vec![], info: None };
+    tx.send(&refuse).await?;
+    Ok(false)
 }
 
 async fn recv_timeout(rx: &mut transport::SecureStream, secs: u64) -> Result<Option<Msg>> {

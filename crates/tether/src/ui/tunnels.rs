@@ -28,6 +28,39 @@ pub(super) struct TunnelView {
     pub(super) local: Entity<TextField>,
     pub(super) host: Entity<TextField>,
     pub(super) port: Entity<TextField>,
+    /// Opened for RustDesk's "RDP" item: forward a free port to the other
+    /// computer's Remote Desktop (3389) and start the RDP client on it.
+    pub(super) rdp: bool,
+}
+
+/// The computers the next port-forward session opens RDP to.
+pub(super) static RDP_NEXT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The other computer's Remote Desktop port.
+pub(super) const RDP_PORT: u16 = 3389;
+
+/// Start this computer's RDP client on `127.0.0.1:port`, as RustDesk starts
+/// mstsc; elsewhere the usual RDP apps.
+pub(super) fn launch_rdp(port: u16) -> Result<(), String> {
+    use std::process::Command;
+    let addr = format!("127.0.0.1:{port}");
+    let tries: Vec<(&str, Vec<String>)> = if cfg!(windows) {
+        vec![("mstsc", vec![format!("/v:{addr}")])]
+    } else if cfg!(target_os = "macos") {
+        vec![("open", vec![format!("rdp://full%20address=s:{addr}")])]
+    } else {
+        vec![
+            ("xfreerdp3", vec![format!("/v:{addr}")]),
+            ("xfreerdp", vec![format!("/v:{addr}")]),
+            ("remmina", vec!["-c".into(), format!("rdp://{addr}")]),
+        ]
+    };
+    for (prog, args) in tries {
+        if Command::new(prog).args(&args).spawn().is_ok() {
+            return Ok(());
+        }
+    }
+    Err(trf("No RDP app found; connect your RDP app to {0}", &[&addr]).into())
 }
 
 impl TunnelView {
@@ -39,7 +72,7 @@ impl TunnelView {
             f
         });
         let port = cx.new(|cx| TextField::new(n_("Remote port"), false, cx));
-        TunnelView { rows: vec![], conns: 0, error: None, local, host, port }
+        TunnelView { rows: vec![], conns: 0, error: None, local, host, port, rdp: false }
     }
 
     pub(super) fn on_forward(&mut self, fwd: Forward, bound: Option<u16>, error: Option<String>) {

@@ -10,6 +10,9 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 const TILE: u32 = 64;
+/// The fast X11 grab saw the same picture again.
+#[cfg(target_os = "linux")]
+const SAME: &str = "same picture";
 /// Frames sent but not yet acknowledged before the encoder waits.
 const MAX_IN_FLIGHT: i32 = 2;
 
@@ -132,12 +135,23 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
     let mut ack_wait_since: Option<Instant> = None;
     #[cfg(target_os = "linux")]
     let mut grabber: Option<crate::privacy::Grabber> = None;
+    // X11: one connection and shared memory instead of xcap's three new
+    // connections a picture. Tried again when DISPLAY changes (the login
+    // screen); after a failure, xcap until then.
+    #[cfg(target_os = "linux")]
+    let mut fast: (Option<String>, Option<crate::x11grab::Grab>) = (None, None);
     // Where the mouse pointer is, for "show remote cursor" over there.
     let pointer = enigo::Enigo::new(&enigo::Settings::default()).map_err(|e| warn!("pointer position: {e}")).ok();
     let mut last_cursor: Option<(u32, i32, i32, bool)> = None;
+    // Windows: follow the login screen and UAC prompts (service host only).
+    let mut desk = crate::desktop::Follow::default();
     while !ctl.stop.load(Ordering::Acquire) {
         let started = Instant::now();
         let Some((fps, interval)) = pace(&ctl, &mut ack_wait_since) else { continue };
+        if desk.sync() {
+            monitors.clear();
+            ctl.force_full.store(true, Ordering::Release);
+        }
 
         if last_list.elapsed() > Duration::from_secs(5) || monitors.is_empty() || ctl.relist.swap(false, Ordering::AcqRel) {
             monitors = xcap::Monitor::all().unwrap_or_default();
@@ -161,12 +175,32 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
                 None => Err("no privacy capture".to_string()),
             }
         } else {
-            mon.capture_image().map_err(|e| e.to_string())
+            let now = std::env::var("DISPLAY").unwrap_or_default();
+            if fast.0.as_deref() != Some(now.as_str()) {
+                fast = (Some(now), crate::x11grab::Grab::new());
+            }
+            let (x, y, w, h) = (mon.x().unwrap_or(0), mon.y().unwrap_or(0), mon.width().unwrap_or(0), mon.height().unwrap_or(0));
+            // Nothing to send for the same picture again, unless a whole
+            // frame is due.
+            let skip_same = idx as u32 == coder.last_display() && !coder.wants_frame() && !ctl.force_full.load(Ordering::Acquire);
+            match fast.1.as_mut().filter(|_| w > 0 && h > 0).map(|g| g.grab(x, y, w, h, skip_same)) {
+                Some(Ok(Some(img))) => Ok(img),
+                Some(Ok(None)) => Err(SAME.to_string()),
+                Some(Err(e)) => {
+                    warn!("X11 capture: {e:#}, using xcap");
+                    fast.1 = None;
+                    mon.capture_image().map_err(|e| e.to_string())
+                }
+                None => mon.capture_image().map_err(|e| e.to_string()),
+            }
         };
         #[cfg(not(target_os = "linux"))]
         let shot = mon.capture_image();
+        // `None`: the same picture again, so nothing to send but the pointer.
         let img = match shot {
-            Ok(i) => i,
+            Ok(i) => Some(i),
+            #[cfg(target_os = "linux")]
+            Err(e) if e == SAME => None,
             Err(e) => {
                 warn!("capture: {e}");
                 monitors.clear();
@@ -174,17 +208,19 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
                 continue;
             }
         };
-        let (w, h) = img.dimensions();
-        *ctl.geometry.lock().unwrap() = Geometry {
-            x: mon.x().unwrap_or(0),
-            y: mon.y().unwrap_or(0),
-            img_w: w,
-            img_h: h,
-            mon_w: mon.width().unwrap_or(w),
-            mon_h: mon.height().unwrap_or(h),
-        };
-        if !coder.push(&ctl, &out, idx as u32, img, fps) {
-            break;
+        if let Some(img) = img {
+            let (w, h) = img.dimensions();
+            *ctl.geometry.lock().unwrap() = Geometry {
+                x: mon.x().unwrap_or(0),
+                y: mon.y().unwrap_or(0),
+                img_w: w,
+                img_h: h,
+                mon_w: mon.width().unwrap_or(w),
+                mon_h: mon.height().unwrap_or(h),
+            };
+            if !coder.push(&ctl, &out, idx as u32, img, fps) {
+                break;
+            }
         }
         if let Some(p) = pointer.as_ref() {
             use enigo::Mouse;
@@ -241,6 +277,18 @@ pub(crate) struct Coder {
 }
 
 impl Coder {
+    /// The display of the last picture (`u32::MAX` before the first).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn last_display(&self) -> u32 {
+        self.prev.as_ref().map_or(u32::MAX, |(i, _)| *i)
+    }
+
+    /// Whether the next picture must be coded even if it didn't change.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wants_frame(&self) -> bool {
+        self.h264_again
+    }
+
     /// Send what changed in `img` (picture `idx`). `false`: the session ended.
     pub(crate) fn push(&mut self, ctl: &Control, out: &mpsc::Sender<Msg>, idx: u32, img: image::RgbaImage, fps: u32) -> bool {
         let (w, h) = img.dimensions();

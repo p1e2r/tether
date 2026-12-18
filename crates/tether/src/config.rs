@@ -8,6 +8,7 @@ use tether_proto::{
     config::ProvisionConfig,
     crypto,
     msg::Permissions,
+    options,
     rendezvous::Strategy,
 };
 
@@ -52,6 +53,13 @@ pub struct Config {
     /// Address book tags, in the order they were made.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Colors picked for address book tags (0xRRGGBB).
+    #[serde(default)]
+    pub tag_colors: Vec<(String, u32)>,
+    /// Address book tag filter: a computer must have every picked tag
+    /// (RustDesk's "Filter by intersection"), not just one of them.
+    #[serde(default)]
+    pub tag_and: bool,
     /// Image quality new sessions start with.
     #[serde(default)]
     pub quality: Quality,
@@ -111,6 +119,139 @@ pub struct Config {
     /// asking (Wayland), when the portal gives one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wayland_token: Option<String>,
+    /// Which password lets people in (RustDesk's "Password verification
+    /// method").
+    #[serde(default)]
+    pub verify: Verify,
+    /// Length of the one-time password: 6, 8 or 10.
+    #[serde(default = "six")]
+    pub otp_len: u8,
+    /// One-time passwords made of digits only.
+    #[serde(default)]
+    pub otp_digits: bool,
+    /// Verifier of the PIN that unlocks Settings (salted with `salt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_pin: Option<Vec<u8>>,
+    /// Close an incoming session after this many minutes with no mouse or
+    /// keyboard from the other side (0: never).
+    #[serde(default)]
+    pub idle_minutes: u16,
+    /// Only let people in while this app's window is open.
+    #[serde(default)]
+    pub only_window_open: bool,
+    /// Linux: with no desktop running, let the person connecting sign in to
+    /// an account here and start its desktop on a virtual display.
+    #[serde(default)]
+    pub linux_headless: bool,
+    /// What people who connect may do here (RustDesk's Permissions:
+    /// full access, screen share or custom).
+    #[serde(default)]
+    pub access_mode: AccessMode,
+    /// The custom choice, used when `access_mode` is `Custom`.
+    #[serde(default = "own_perms_default")]
+    pub own_perms: Permissions,
+    /// Tried first when connecting to a computer with no remembered
+    /// password (RustDesk's "Default connection password").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_password: String,
+    /// Two-step check for incoming sessions: the authenticator secret
+    /// (base32), set while it's on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_factor: Option<String>,
+    /// Time step of the last code accepted, so a code works only once.
+    #[serde(default)]
+    pub two_factor_step: u64,
+    /// Devices that don't need a code for a while.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted: Vec<TrustedDevice>,
+    /// Reach the server and relays through this proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxySetting>,
+    /// Look for a newer release when the app starts.
+    #[serde(default = "yes")]
+    pub check_updates: bool,
+    /// Install it without asking (an installed Windows app).
+    #[serde(default)]
+    pub auto_update: bool,
+}
+
+fn six() -> u8 {
+    6
+}
+
+/// The permissions this computer gives people who connect, before the
+/// server's control role and strategy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessMode {
+    /// Everything.
+    #[default]
+    Full,
+    /// Seeing the screen only.
+    View,
+    /// The ticked permissions.
+    Custom,
+}
+
+impl AccessMode {
+    pub const ALL: [AccessMode; 3] = [AccessMode::Full, AccessMode::View, AccessMode::Custom];
+    pub fn label(self) -> &'static str {
+        match self {
+            AccessMode::Full => "Full access",
+            AccessMode::View => "Screen share",
+            AccessMode::Custom => "Custom",
+        }
+    }
+}
+
+/// RustDesk's defaults: everything on but changing this computer's settings.
+pub fn own_perms_default() -> Permissions {
+    Permissions { remote_config: false, ..Permissions::ALL }
+}
+
+/// RustDesk's option key for each of this computer's permissions.
+pub const PERM_KEYS: [(&str, &str); 13] = [
+    ("enable-keyboard", "input"),
+    ("enable-clipboard", "clipboard"),
+    ("enable-file-transfer", "file_transfer"),
+    ("enable-camera", "camera"),
+    ("enable-terminal", "terminal"),
+    ("enable-audio", "audio"),
+    ("enable-tunnel", "tunnel"),
+    ("enable-remote-restart", "actions"),
+    ("enable-record-session", "recording"),
+    ("enable-block-input", "block_input"),
+    ("allow-remote-config-modification", "remote_config"),
+    ("enable-remote-printer", "printer"),
+    ("enable-privacy-mode", "privacy"),
+];
+
+/// Which password lets an incoming session in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verify {
+    /// The one-time password or the permanent one.
+    #[default]
+    Both,
+    OneTime,
+    Permanent,
+}
+
+impl Verify {
+    pub const ALL: [Verify; 3] = [Verify::OneTime, Verify::Permanent, Verify::Both];
+    pub fn label(self) -> &'static str {
+        match self {
+            Verify::OneTime => "Use one-time password",
+            Verify::Permanent => "Use permanent password",
+            Verify::Both => "Use both passwords",
+        }
+    }
+    pub fn one_time(self) -> bool {
+        self != Verify::Permanent
+    }
+    pub fn permanent(self) -> bool {
+        self != Verify::OneTime
+    }
 }
 
 fn default_direct_port() -> u16 {
@@ -215,6 +356,77 @@ pub struct Peer {
     /// How sessions to this computer look and behave (kept per computer).
     #[serde(default)]
     pub view: ViewOpts,
+    /// Its password, remembered ("Remember password").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_pw: Option<SavedPassword>,
+}
+
+/// A remembered password: the verifier the other computer checks, made
+/// with that computer's salt, so the password itself isn't stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedPassword {
+    pub salt: Vec<u8>,
+    pub verifier: Vec<u8>,
+}
+
+/// A SOCKS5 or HTTP proxy for the connection to the server, as in
+/// RustDesk's network settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxySetting {
+    #[serde(default)]
+    pub http: bool,
+    /// `host:port`
+    pub addr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pass: String,
+}
+
+impl ProxySetting {
+    /// Read `socks5://user:pass@host:port`, `http://host:port` or a bare
+    /// `host:port` (SOCKS5).
+    pub fn parse(s: &str, user: &str, pass: &str) -> Option<Self> {
+        let s = s.trim().trim_end_matches('/');
+        let (http, rest) = match s.split_once("://") {
+            Some(("http", r)) => (true, r),
+            Some(("socks5" | "socks5h" | "socks", r)) => (false, r),
+            Some(_) => return None,
+            None => (false, s),
+        };
+        let (cred, addr) = rest.rsplit_once('@').map_or((None, rest), |(c, a)| (Some(c), a));
+        let (port_ok, host_ok) = match addr.rsplit_once(':') {
+            Some((h, p)) => (p.parse::<u16>().is_ok_and(|p| p > 0), !h.is_empty()),
+            None => (false, false),
+        };
+        if !port_ok || !host_ok || addr.contains(char::is_whitespace) {
+            return None;
+        }
+        let (u, p) = match cred.and_then(|c| c.split_once(':')) {
+            Some((u, p)) => (u.to_string(), p.to_string()),
+            None => (cred.unwrap_or(user).to_string(), pass.to_string()),
+        };
+        Some(Self { http, addr: addr.into(), user: if u.is_empty() { user.into() } else { u }, pass: if p.is_empty() { pass.into() } else { p } })
+    }
+
+    pub fn url(&self) -> String {
+        format!("{}://{}", if self.http { "http" } else { "socks5" }, self.addr)
+    }
+}
+
+/// How long a trusted device skips the two-step check, as in RustDesk.
+pub const TRUST_DAYS: u64 = 90;
+
+/// A device that passed the two-step check and asked to be trusted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedDevice {
+    /// Its Noise public key, hex: what proves it's the same device.
+    pub key: String,
+    pub name: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Unix seconds when the trust ends.
+    pub until: u64,
 }
 
 /// How the remote screen is fitted into the window.
@@ -421,6 +633,10 @@ fn apply_provision(cfg: &mut Config, found: Found) -> Result<(), String> {
             cfg.set_permanent(Some(pw));
         }
         tracing::info!("provisioning from {}", found.from);
+        // Defaults go in once, when the app takes this configuration.
+        if found.cfg.defaults != cfg.provision.defaults {
+            cfg.set_options(&found.cfg.defaults);
+        }
         cfg.provision = found.cfg;
     }
     Ok(())
@@ -444,6 +660,8 @@ impl Config {
                 peers: BTreeMap::new(),
                 book: Vec::new(),
                 tags: Vec::new(),
+                tag_colors: Vec::new(),
+                tag_and: false,
                 quality: Quality::default(),
                 codec: CodecPref::default(),
                 toolbar_unpinned: false,
@@ -466,16 +684,56 @@ impl Config {
                 book_merged: Vec::new(),
                 language: String::new(),
                 wayland_token: None,
+                verify: Verify::Both,
+                otp_len: 6,
+                otp_digits: false,
+                settings_pin: None,
+                idle_minutes: 0,
+                only_window_open: false,
+                linux_headless: false,
+                access_mode: AccessMode::Full,
+                own_perms: own_perms_default(),
+                default_password: String::new(),
+                two_factor: None,
+                two_factor_step: 0,
+                trusted: Vec::new(),
+                proxy: None,
+                check_updates: true,
+                auto_update: false,
             },
         };
         if let Err(e) = apply_provision(&mut cfg, prov) {
             tracing::warn!("{e}");
         }
+        cfg.apply_fixed_options();
         if let Ok(s) = std::env::var("TETHER_SERVER") {
             cfg.server = s;
         }
         cfg.save()?;
         Ok(cfg)
+    }
+
+    /// The server settings as one line to paste on another computer
+    /// (Settings > Network > Export, `tether --config`).
+    pub fn server_config_string(&self) -> String {
+        use base64::Engine;
+        // Only the server: the same form as a provisioning code, kept short.
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::json!({ "server": self.server_base() }).to_string())
+    }
+
+    /// The server named by an exported line or a plain `ws://`/`wss://` address.
+    /// Only the server is taken: other settings need a signed file.
+    pub fn parse_server_config(s: &str) -> Option<String> {
+        let s = s.trim();
+        let server = if s.contains("://") { s.to_string() } else { ProvisionConfig::from_code(s)?.server? };
+        let server = server.trim().trim_end_matches('/');
+        let (scheme, rest) = server.split_once("://")?;
+        let scheme = match scheme {
+            "ws" | "http" => "ws",
+            "wss" | "https" => "wss",
+            _ => return None,
+        };
+        (!rest.is_empty() && !rest.contains(char::is_whitespace) && !rest.contains('/')).then(|| format!("{scheme}://{rest}"))
     }
 
     pub fn save(&self) -> Result<()> {
@@ -540,8 +798,12 @@ impl Config {
         }
         if self.tags.iter().any(|t| t == new) {
             self.tags.retain(|t| t != old);
+            self.tag_colors.retain(|(t, _)| t != old);
         } else if let Some(t) = self.tags.iter_mut().find(|t| *t == old) {
             *t = new.to_string();
+            if let Some((t, _)) = self.tag_colors.iter_mut().find(|(t, _)| t == old) {
+                *t = new.to_string();
+            }
         }
         for p in self.peers.values_mut() {
             if p.tags.iter().any(|t| t == old) {
@@ -555,6 +817,7 @@ impl Config {
 
     pub fn tag_remove(&mut self, tag: &str) {
         self.tags.retain(|t| t != tag);
+        self.tag_colors.retain(|(t, _)| t != tag);
         for p in self.peers.values_mut() {
             p.tags.retain(|t| t != tag);
         }
@@ -590,17 +853,176 @@ impl Config {
             None => {}
         }
         self.managed = s;
-        changed
+        self.apply_fixed_options() || changed
+    }
+
+    // --- RustDesk's option keys (custom client and strategy) ---------------------
+
+    /// An option set above the user: the custom client's override, else the
+    /// strategy's. Settings it names can't be changed here.
+    pub fn option_fixed(&self, key: &str) -> Option<&str> {
+        self.provision.overrides.get(key).or_else(|| self.managed.options.as_ref().and_then(|o| o.get(key))).map(String::as_str)
+    }
+
+    /// A `hide-*` or `disable-*` flag: override, strategy, then default.
+    pub fn flag(&self, key: &str) -> bool {
+        self.option_fixed(key).or_else(|| self.provision.defaults.get(key).map(String::as_str)).is_some_and(options::is_yes)
+    }
+
+    /// A text option from any layer (override, strategy, default).
+    fn text_option(&self, key: &str) -> Option<&str> {
+        self.option_fixed(key).or_else(|| self.provision.defaults.get(key).map(String::as_str)).filter(|v| !v.trim().is_empty())
+    }
+
+    /// The computer name this app reports (`preset-device-name`, else the
+    /// system's).
+    pub fn device_name(&self) -> String {
+        self.text_option("preset-device-name").map(String::from).unwrap_or_else(|| whoami::fallible::hostname().unwrap_or_else(|_| "computer".into()))
+    }
+
+    /// The user name this app reports (`preset-device-username`, else the
+    /// logged-in user's).
+    pub fn device_username(&self) -> String {
+        self.text_option("preset-device-username").map(String::from).unwrap_or_else(whoami::username)
+    }
+
+    /// The options set above the user, for the "managed" card.
+    pub fn fixed_options(&self) -> options::Options {
+        let mut o = self.managed.options.clone().unwrap_or_default();
+        o.extend(self.provision.overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+        o
+    }
+
+    /// Put one option onto the setting it stands for (keys that aren't
+    /// settings, like the flags, are read where they're used).
+    fn set_option(&mut self, key: &str, v: &str, layer: &options::Options) {
+        let yes = options::is_yes(v);
+        let num = v.trim().parse::<u16>().ok();
+        match key {
+            "verification-method" => {
+                self.verify = match v {
+                    "use-temporary-password" => Verify::OneTime,
+                    "use-permanent-password" => Verify::Permanent,
+                    _ => Verify::Both,
+                }
+            }
+            "temporary-password-length" => {
+                if let Some(n @ (6 | 8 | 10)) = num {
+                    self.otp_len = n as u8;
+                }
+            }
+            "approve-mode" => {
+                self.accept = match v {
+                    "password" => Accept::Password,
+                    "click" => Accept::Click,
+                    _ => Accept::Both,
+                }
+            }
+            "enable-lan-discovery" => self.lan_discovery = yes,
+            "direct-server" => self.direct_access = yes,
+            "direct-access-port" => {
+                if let Some(n) = num.filter(|n| *n > 0) {
+                    self.direct_port = n;
+                }
+            }
+            "whitelist" => self.ip_whitelist = v.split([',', ';', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect(),
+            "enable-udp-punch" => self.punch = yes,
+            "proxy-url" => {
+                let get = |k: &str| layer.get(k).map(String::as_str).unwrap_or_default();
+                self.proxy = if v.trim().is_empty() { None } else { ProxySetting::parse(v, get("proxy-username"), get("proxy-password")) };
+            }
+            "default-connect-password" => self.default_password = v.to_string(),
+            "allow-auto-disconnect" => {
+                self.idle_minutes = match (yes, self.idle_minutes) {
+                    (false, _) => 0,
+                    (true, 0) => 10,
+                    (true, m) => m,
+                }
+            }
+            "auto-disconnect-timeout" => {
+                if let Some(n) = num.filter(|n| *n > 0) {
+                    if self.idle_minutes > 0 || layer.get("allow-auto-disconnect").is_some_and(|v| options::is_yes(v)) {
+                        self.idle_minutes = n;
+                    }
+                }
+            }
+            "allow-only-conn-window-open" => self.only_window_open = yes,
+            "allow-linux-headless" => self.linux_headless = yes,
+            "theme" => {
+                self.theme = match v {
+                    "light" => ThemePref::Light,
+                    "dark" => ThemePref::Dark,
+                    _ => ThemePref::System,
+                }
+            }
+            "lang" => {
+                if v.is_empty() || crate::i18n::LANGS.iter().any(|l| l.code == v) {
+                    self.language = v.to_string();
+                }
+            }
+            "enable-check-update" => self.check_updates = yes,
+            "allow-auto-update" => self.auto_update = yes,
+            "image-quality" => {
+                self.quality = match v {
+                    "best" => Quality::Best,
+                    "low" => Quality::Fast,
+                    _ => Quality::Balanced,
+                }
+            }
+            "codec-preference" => self.codec = if v == "h264" { CodecPref::H264 } else { CodecPref::Auto },
+            "enable-open-new-connections-in-tabs" => self.new_window = !yes,
+            "access-mode" => {
+                self.access_mode = match v {
+                    "view" => AccessMode::View,
+                    "custom" => AccessMode::Custom,
+                    _ => AccessMode::Full,
+                }
+            }
+            k => {
+                if let Some((_, field)) = PERM_KEYS.iter().find(|(name, _)| *name == k) {
+                    self.own_perms.set(field, yes);
+                }
+            }
+        }
+    }
+
+    fn set_options(&mut self, layer: &options::Options) {
+        for (k, v) in layer {
+            self.set_option(k, v, layer);
+        }
+    }
+
+    /// Bring the settings in line with the strategy's options and then the
+    /// custom client's overrides, which win. Done at start, when a strategy
+    /// arrives and after every change here, so a fixed setting can't be
+    /// changed. Returns whether anything changed.
+    pub fn apply_fixed_options(&mut self) -> bool {
+        if self.managed.options.as_ref().is_none_or(|o| o.is_empty()) && self.provision.overrides.is_empty() {
+            return false;
+        }
+        let before = serde_json::to_value(&*self).ok();
+        if let Some(o) = self.managed.options.clone() {
+            self.set_options(&o);
+        }
+        let o = self.provision.overrides.clone();
+        self.set_options(&o);
+        serde_json::to_value(&*self).ok() != before
     }
 
     /// Anything is set by the server.
     pub fn is_managed(&self) -> bool {
-        !self.managed.is_empty() || self.permanent_managed || self.provision.lock_settings
+        !self.managed.is_empty() || self.permanent_managed || self.provision.lock_settings || !self.provision.overrides.is_empty()
     }
 
     /// Settings can't be changed here (the strategy locks them).
     pub fn locked(&self) -> bool {
-        self.managed.lock_settings == Some(true) || self.provision.lock_settings || self.provision.hide_settings
+        self.managed.lock_settings == Some(true) || self.provision.lock_settings || self.provision.hide_settings || self.flag("disable-settings")
+    }
+
+    /// Settings can't be changed from the command line: locked, unless the
+    /// custom client lets the command line through.
+    pub fn cli_locked(&self) -> bool {
+        self.locked() && !self.flag("allow-command-line-settings-when-settings-disabled")
     }
 
     /// A custom client set to incoming only can't connect to others.
@@ -615,7 +1037,7 @@ impl Config {
 
     /// A custom client without a Settings page.
     pub fn settings_hidden(&self) -> bool {
-        self.provision.hide_settings
+        self.provision.hide_settings || self.flag("disable-settings")
     }
 
     pub fn accept_mode(&self) -> Accept {
@@ -665,6 +1087,16 @@ impl Config {
         self.managed.always_notify == Some(true)
     }
 
+    /// What this computer's own permission settings give (the control role
+    /// may turn more on, and the strategy and role may take some away).
+    pub fn local_perms(&self) -> Permissions {
+        match self.access_mode {
+            AccessMode::Full => Permissions::ALL,
+            AccessMode::View => Permissions { view: true, ..Permissions::NONE },
+            AccessMode::Custom => Permissions { view: true, ..self.own_perms },
+        }
+    }
+
     /// What controllers may do at most on this computer.
     pub fn host_perms(&self) -> Permissions {
         let mut p = self.managed.perms.unwrap_or(Permissions::ALL);
@@ -680,8 +1112,57 @@ impl Config {
     }
 
     /// Length of the one-time password (0: none).
+    /// Set or remove the PIN that unlocks the security settings.
+    pub fn set_pin(&mut self, pin: Option<&str>) {
+        self.settings_pin = pin.map(|p| crypto::password_verifier(&self.salt, p.trim()).to_vec());
+    }
+
+    /// The PIN unlocks the security settings (or none is set).
+    pub fn pin_ok(&self, pin: &str) -> bool {
+        match &self.settings_pin {
+            None => true,
+            Some(v) => crypto::ct_eq(v, &crypto::password_verifier(&self.salt, pin.trim())),
+        }
+    }
+
+    /// The proxy for the transport layer, if one is set.
+    pub fn proxy(&self) -> Option<tether_proto::transport::Proxy> {
+        self.proxy.as_ref().map(|p| tether_proto::transport::Proxy {
+            kind: if p.http { tether_proto::transport::ProxyKind::Http } else { tether_proto::transport::ProxyKind::Socks5 },
+            addr: p.addr.clone(),
+            user: p.user.clone(),
+            pass: p.pass.clone(),
+        })
+    }
+
+    /// The device with this key needn't give a code.
+    pub fn is_trusted(&self, key: &[u8], now: u64) -> bool {
+        let key = hex::encode(key);
+        self.trusted.iter().any(|t| t.key == key && t.until > now)
+    }
+
+    /// Trust a device for [`TRUST_DAYS`], replacing an earlier entry and
+    /// dropping the ones that ran out.
+    pub fn trust(&mut self, key: &[u8], name: &str, id: Option<&str>, now: u64) {
+        let key = hex::encode(key);
+        self.trusted.retain(|t| t.key != key && t.until > now);
+        self.trusted.push(TrustedDevice { key, name: name.into(), id: id.map(Into::into), until: now + TRUST_DAYS * 86_400 });
+    }
+
+    /// The one-time password's length: the strategy's when it sets one
+    /// (0 turns one-time passwords off), else this computer's choice.
+    /// "Use permanent password" turns it off too.
     pub fn otp_length(&self) -> usize {
-        self.managed.otp_length.map(usize::from).unwrap_or(6)
+        if let Some(n) = self.managed.otp_length {
+            return usize::from(n);
+        }
+        if !self.verify.one_time() {
+            return 0;
+        }
+        match self.otp_len {
+            8 | 10 => usize::from(self.otp_len),
+            _ => 6,
+        }
     }
 
     /// Highest image quality and frame rate a session may ask for. A
@@ -701,9 +1182,11 @@ impl Config {
                 .iter()
                 .map(|id| {
                     let p = self.peers.get(id).cloned().unwrap_or_default();
-                    BookEntry { id: id.clone(), alias: p.alias, tags: p.tags, note: String::new() }
+                    BookEntry { id: id.clone(), alias: p.alias, tags: p.tags, ..Default::default() }
                 })
                 .collect(),
+            colors: self.tag_colors.clone(),
+            ..Default::default()
         }
     }
 
@@ -727,6 +1210,12 @@ impl Config {
             }
             BookOp::RenameTag { from, to } => self.tag_rename(from, to),
             BookOp::RemoveTag(t) => self.tag_remove(t),
+            BookOp::SetTagColor { tag, color } => {
+                self.tag_colors.retain(|(t, _)| t != tag);
+                if let Some(c) = color.filter(|_| self.tags.contains(tag)) {
+                    self.tag_colors.push((tag.clone(), c & 0xff_ffff));
+                }
+            }
         }
     }
 
@@ -785,7 +1274,7 @@ mod book_tests {
         assert_eq!(c.peers["123456789"].alias, "Office");
 
         // The same changes through the server's operations.
-        c.apply_local(&BookOp::Upsert(BookEntry { id: "111 222 333".into(), alias: "Lab".into(), tags: vec!["x".into()], note: String::new() }));
+        c.apply_local(&BookOp::Upsert(BookEntry { id: "111 222 333".into(), alias: "Lab".into(), tags: vec!["x".into()], ..Default::default() }));
         c.apply_local(&BookOp::RenameTag { from: "x".into(), to: "y".into() });
         let b = c.local_book();
         assert_eq!(b.tags, ["y"]);
@@ -806,6 +1295,41 @@ mod book_tests {
         assert!(c.ip_allowed("8.8.8.8") && !c.ip_allowed("192.168.1.9"));
         c.apply_strategy(Strategy { ip_whitelist: Some(vec![]), ..Default::default() });
         assert!(c.ip_allowed("192.168.1.9") && c.ip_allowed("1.1.1.1"));
+    }
+
+    #[test]
+    fn option_layers() {
+        let o = |s: &str| options::parse(s).unwrap();
+        let mut c = cfg();
+        // Defaults go in once, when the configuration is taken.
+        let found = Found {
+            cfg: ProvisionConfig {
+                server: Some("wss://x.example".into()),
+                defaults: o("theme=dark\nhide-tray=Y\nenable-lan-discovery=N"),
+                overrides: o("temporary-password-length=10\nproxy-url=socks5://p.example:1080\nproxy-username=u\nproxy-password=pw"),
+                ..Default::default()
+            },
+            key: None,
+            trusted: true,
+            from: "test".into(),
+        };
+        apply_provision(&mut c, found).unwrap();
+        c.apply_fixed_options();
+        assert_eq!((c.theme, c.lan_discovery, c.otp_len), (ThemePref::Dark, false, 10));
+        let p = c.proxy.clone().unwrap();
+        assert_eq!((p.addr.as_str(), p.user.as_str(), p.pass.as_str(), p.http), ("p.example:1080", "u", "pw", false));
+        assert!(c.flag("hide-tray") && !c.flag("disable-ab"));
+        // The user can change a default but not an override.
+        c.theme = ThemePref::Light;
+        c.otp_len = 6;
+        c.apply_fixed_options();
+        assert_eq!((c.theme, c.otp_len), (ThemePref::Light, 10));
+        // A strategy sits between the override and the user.
+        assert!(c.apply_strategy(Strategy { options: Some(o("temporary-password-length=6\nhide-tray=N\ndirect-server=Y\ndisable-ab=Y")), ..Default::default() }));
+        assert_eq!(c.otp_len, 10, "the override wins over the strategy");
+        assert!(c.direct_access && !c.flag("hide-tray") && c.flag("disable-ab"));
+        assert_eq!(c.option_fixed("hide-tray"), Some("N"));
+        assert!(c.is_managed());
     }
 
     #[test]
@@ -843,6 +1367,89 @@ mod book_tests {
         c.set_permanent(Some(&crypto::random_password(12)));
         assert!(c.apply_strategy(Strategy::default()));
         assert!(c.permanent.is_some() && !c.is_managed() && c.direct_on());
+    }
+
+    #[test]
+    fn security_options() {
+        let mut c = cfg();
+        assert_eq!(c.otp_length(), 6);
+        c.otp_len = 10;
+        assert_eq!(c.otp_length(), 10);
+        c.otp_len = 7;
+        assert_eq!(c.otp_length(), 6, "only 6, 8 or 10");
+        c.otp_len = 8;
+        c.verify = Verify::Permanent;
+        assert_eq!(c.otp_length(), 0, "permanent only: no one-time password");
+        c.verify = Verify::OneTime;
+        assert!(c.apply_strategy(Strategy { otp_length: Some(10), ..Default::default() }));
+        assert_eq!(c.otp_length(), 10, "the strategy's length wins");
+        let pin = tether_proto::crypto::random_digits(4);
+        let other = format!("{pin}0");
+        assert!(c.pin_ok(&other), "no PIN set");
+        c.set_pin(Some(&pin));
+        assert!(c.pin_ok(&format!(" {pin} ")) && !c.pin_ok(&other));
+        c.set_pin(None);
+        assert!(c.settings_pin.is_none());
+        let d = tether_proto::crypto::random_digits(10);
+        assert!(d.len() == 10 && d.bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn server_config_lines() {
+        let mut c: Config = serde_json::from_value(serde_json::json!({"server":"wss://r.example.com/","uuid":"u","secret":"s","keypair":crypto::KeyPair::generate(),"salt":[]})).unwrap();
+        let line = c.server_config_string();
+        assert_eq!(Config::parse_server_config(&line).as_deref(), Some("wss://r.example.com"));
+        assert_eq!(Config::parse_server_config(" ws://10.0.0.2:21800 ").as_deref(), Some("ws://10.0.0.2:21800"));
+        assert_eq!(Config::parse_server_config("https://r.example.com/").as_deref(), Some("wss://r.example.com"));
+        for bad in ["", "ftp://x", "wss://", "wss://h/path", "not a code", "wss://a b"] {
+            assert_eq!(Config::parse_server_config(bad), None, "{bad}");
+        }
+        c.server = "ws://h:1".into();
+        assert!(Config::parse_server_config(&c.server_config_string()).is_some());
+    }
+
+    #[test]
+    fn proxy_addresses() {
+        let p = ProxySetting::parse("socks5://me:pw@10.0.0.1:1080", "", "").unwrap();
+        assert_eq!((p.http, p.addr.as_str(), p.user.as_str(), p.pass.as_str()), (false, "10.0.0.1:1080", "me", "pw"));
+        let p = ProxySetting::parse("http://proxy.lan:3128/", "u", "p").unwrap();
+        assert_eq!((p.http, p.addr.as_str(), p.user.as_str(), p.pass.as_str()), (true, "proxy.lan:3128", "u", "p"));
+        assert_eq!(ProxySetting::parse("127.0.0.1:9050", "", "").unwrap().url(), "socks5://127.0.0.1:9050");
+        assert!(ProxySetting::parse("ftp://x:1", "", "").is_none());
+        assert!(ProxySetting::parse("host", "", "").is_none());
+        assert!(ProxySetting::parse("host:0", "", "").is_none());
+    }
+
+    #[test]
+    fn trusted_devices_expire() {
+        let mut c = cfg();
+        let now = 1_800_000_000;
+        assert!(!c.is_trusted(&[1; 32], now));
+        c.trust(&[1; 32], "laptop", Some("123456789"), now);
+        c.trust(&[1; 32], "laptop again", None, now + 10);
+        assert_eq!(c.trusted.len(), 1, "the same device once");
+        assert!(c.is_trusted(&[1; 32], now + 89 * 86_400));
+        assert!(!c.is_trusted(&[1; 32], now + 91 * 86_400), "90 days");
+        assert!(!c.is_trusted(&[2; 32], now));
+        c.trust(&[2; 32], "phone", None, now + 91 * 86_400);
+        assert_eq!(c.trusted.len(), 1, "the expired one is dropped");
+    }
+
+    #[test]
+    fn remembered_password_is_a_verifier() {
+        let mut c = cfg();
+        let salt = tether_proto::crypto::random_bytes::<16>().to_vec();
+        let pw = tether_proto::crypto::random_password(12);
+        let v = tether_proto::crypto::password_verifier(&salt, &pw);
+        c.peers.insert("123456789".into(), Peer { saved_pw: Some(SavedPassword { salt: salt.clone(), verifier: v.to_vec() }), ..Default::default() });
+        c.default_password = "fallback".into();
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains(&pw), "the password itself is never stored");
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.peers["123456789"].saved_pw, c.peers["123456789"].saved_pw);
+        assert_eq!(back.default_password, "fallback");
+        let plain = serde_json::to_string(&Peer::default()).unwrap();
+        assert!(!plain.contains("saved_pw"), "nothing written for peers without one");
     }
 }
 

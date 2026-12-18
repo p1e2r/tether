@@ -43,6 +43,18 @@ pub struct Permissions {
     /// settings saved before it follow `view`.
     #[serde(default)]
     pub camera: bool,
+    /// Block the host's own mouse and keyboard while the session goes on.
+    /// Added in round 11; settings saved before it follow `input`.
+    #[serde(default)]
+    pub block_input: bool,
+    /// Change this computer's settings from the session (RustDesk's remote
+    /// configuration modification). Added in round 11.
+    #[serde(default)]
+    pub remote_config: bool,
+    /// Print on the controller's printer (RustDesk's remote printer). Added
+    /// in round 11; settings saved before it follow `view`.
+    #[serde(default)]
+    pub printer: bool,
 }
 
 impl Permissions {
@@ -58,6 +70,9 @@ impl Permissions {
         privacy: true,
         terminal: true,
         camera: true,
+        block_input: true,
+        remote_config: true,
+        printer: true,
     };
     pub const NONE: Permissions = Permissions {
         view: false,
@@ -71,6 +86,9 @@ impl Permissions {
         privacy: false,
         terminal: false,
         camera: false,
+        block_input: false,
+        remote_config: false,
+        printer: false,
     };
     /// Chat comes with every session that shows the screen or files, as in
     /// RustDesk, where it isn't a permission of its own.
@@ -90,6 +108,9 @@ impl Permissions {
             privacy: self.privacy && o.privacy,
             terminal: self.terminal && o.terminal,
             camera: self.camera && o.camera,
+            block_input: self.block_input && o.block_input,
+            remote_config: self.remote_config && o.remote_config,
+            printer: self.printer && o.printer,
         }
     }
     /// Everything either side allows.
@@ -106,10 +127,13 @@ impl Permissions {
             privacy: self.privacy || o.privacy,
             terminal: self.terminal || o.terminal,
             camera: self.camera || o.camera,
+            block_input: self.block_input || o.block_input,
+            remote_config: self.remote_config || o.remote_config,
+            printer: self.printer || o.printer,
         }
     }
     /// The permissions as (field name, label, value), in display order.
-    pub fn fields(self) -> [(&'static str, &'static str, bool); 11] {
+    pub fn fields(self) -> [(&'static str, &'static str, bool); 14] {
         [
             ("view", "See the screen", self.view),
             ("input", "Mouse and keyboard", self.input),
@@ -122,6 +146,9 @@ impl Permissions {
             ("privacy", "Privacy mode (blank the screen)", self.privacy),
             ("terminal", "Terminal", self.terminal),
             ("camera", "Camera", self.camera),
+            ("block_input", "Block the user's input", self.block_input),
+            ("remote_config", "Change this computer's settings", self.remote_config),
+            ("printer", "Remote printer", self.printer),
         ]
     }
     /// Set one permission by its field name (see `fields`); false if unknown.
@@ -138,6 +165,9 @@ impl Permissions {
             "privacy" => &mut self.privacy,
             "terminal" => &mut self.terminal,
             "camera" => &mut self.camera,
+            "block_input" => &mut self.block_input,
+            "remote_config" => &mut self.remote_config,
+            "printer" => &mut self.printer,
             _ => return false,
         };
         *f = on;
@@ -155,6 +185,9 @@ impl Permissions {
                 privacy: false,
                 terminal: false,
                 camera: false,
+                block_input: false,
+                remote_config: false,
+                printer: false,
                 ..self
             },
             SessionKind::Terminal => Permissions {
@@ -260,6 +293,16 @@ pub enum RemoteAction {
     PrivacyOff,
     /// Only in ActionDone: why "Switch sides" couldn't start.
     SwitchSides,
+    /// Block the input of the person at the host (RustDesk's "Block user
+    /// input"); the controller's own input still works. The host answers with
+    /// `ActionDone` for the state it is in now. Added at the end (postcard).
+    BlockInputOn,
+    BlockInputOff,
+    /// Windows: start the app again with administrator rights (RustDesk's
+    /// "Request elevation"), so it can also control programs that run as
+    /// administrator. The person at that computer answers the UAC prompt;
+    /// the session then ends and the controller connects again.
+    Elevate,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -594,6 +637,35 @@ pub enum Msg {
     TermExit {
         code: Option<i32>,
         error: Option<String>,
+    },
+    /// Host -> controller, after the right password: the host also wants a
+    /// code from an authenticator app (two-step check). `wrong` after a
+    /// code that didn't match.
+    TwoFactor {
+        wrong: bool,
+    },
+    /// Controller -> host: the code, and whether the host should trust this
+    /// device so it isn't asked again for a while.
+    TwoFactorCode {
+        code: String,
+        trust: bool,
+    },
+    /// Host -> controller: a document printed on the host's remote printer,
+    /// as PDF, for the controller to print (RustDesk's remote printer).
+    PrintJob {
+        name: String,
+        data: Vec<u8>,
+    },
+    /// Host -> controller, after the password: no desktop is running on this
+    /// Linux computer, so sign in to an account here to start one (RustDesk's
+    /// Linux headless). `error` after a try that failed.
+    LinuxLoginNeeded {
+        error: Option<String>,
+    },
+    /// Controller -> host: the Linux account to sign in to.
+    LinuxLogin {
+        user: String,
+        password: String,
     },
 }
 

@@ -44,6 +44,8 @@ pub struct Incoming {
     pub started: std::time::Instant,
     /// Privacy mode is on for this session.
     pub privacy: bool,
+    /// The controller blocked the mouse and keyboard here.
+    pub blocked: bool,
     /// The controller records this session.
     pub recording: bool,
     /// This computer records this session (its strategy asks it to).
@@ -160,6 +162,8 @@ pub struct State {
     /// Sessions to open because a controller asked to switch sides:
     /// (its ID, the token to use as the password).
     pub switch_out: Vec<(String, String)>,
+    /// Computers the server last said are online (the dots on peer cards).
+    pub online: std::collections::HashSet<String>,
 }
 
 pub struct SwitchToken {
@@ -219,12 +223,13 @@ impl Core {
     /// `host`: register as this computer and answer incoming sessions; else
     /// only connect out (another process on this computer is the host).
     pub fn start_as(cfg: Config, rt: tokio::runtime::Handle, host: bool) -> CoreRef {
+        transport::set_proxy(cfg.proxy());
         let core = Arc::new(Core {
             state: Mutex::new(State {
                 id: cfg.last_id.clone(),
                 account: cfg.account.clone(),
                 link: Link::Connecting,
-                otp: otp(cfg.otp_length()),
+                otp: otp(&cfg),
                 cfg,
                 incoming: Vec::new(),
                 asks: Vec::new(),
@@ -232,6 +237,7 @@ impl Core {
                 books: Default::default(),
                 switch_tokens: Vec::new(),
                 switch_out: Vec::new(),
+                online: Default::default(),
             }),
             to_server: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
@@ -281,7 +287,19 @@ impl Core {
 
     pub fn update_cfg(&self, f: impl FnOnce(&mut Config)) {
         let mut st = self.state.lock().unwrap();
+        let old = (st.cfg.otp_length(), st.cfg.otp_digits);
+        let old_proxy = st.cfg.proxy();
         f(&mut st.cfg);
+        st.cfg.apply_fixed_options();
+        let new_proxy = st.cfg.proxy();
+        if new_proxy != old_proxy {
+            transport::set_proxy(new_proxy);
+            self.reconnect.notify_waiters();
+        }
+        // A new length or kind of one-time password takes effect at once.
+        if (st.cfg.otp_length(), st.cfg.otp_digits) != old {
+            st.otp = otp(&st.cfg);
+        }
         if let Err(e) = st.cfg.save() {
             warn!("saving config: {e:#}");
         }
@@ -296,7 +314,7 @@ impl Core {
 
     pub fn new_otp(&self) {
         let mut st = self.state.lock().unwrap();
-        st.otp = otp(st.cfg.otp_length());
+        st.otp = otp(&st.cfg);
         drop(st);
         self.changed();
     }
@@ -305,19 +323,46 @@ impl Core {
     /// whenever an admin changes them).
     fn apply_strategy(&self, s: Strategy) {
         let mut st = self.state.lock().unwrap();
-        let old_len = st.cfg.otp_length();
+        let old = (st.cfg.otp_length(), st.cfg.otp_digits);
+        let old_proxy = st.cfg.proxy();
         if !st.cfg.apply_strategy(s) {
             return;
+        }
+        let new_proxy = st.cfg.proxy();
+        if new_proxy != old_proxy {
+            transport::set_proxy(new_proxy);
+            self.reconnect.notify_waiters();
         }
         info!("settings from the server: {}", if st.cfg.is_managed() { "managed by your organization" } else { "none" });
         if let Err(e) = st.cfg.save() {
             warn!("saving config: {e:#}");
         }
-        if st.cfg.otp_length() != old_len {
-            st.otp = otp(st.cfg.otp_length());
+        if (st.cfg.otp_length(), st.cfg.otp_digits) != old {
+            st.otp = otp(&st.cfg);
         }
         drop(st);
         self.changed();
+    }
+
+    /// Recent, favorite and address book computers, for the online dots.
+    fn known_ids(&self) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        let mut ids: Vec<String> = st.cfg.recent.iter().cloned().collect();
+        ids.extend(st.cfg.peers.keys().cloned());
+        ids.extend(st.books.content.values().flat_map(|b| b.entries.iter().map(|e| e.id.clone())));
+        ids.retain(|i| !i.contains('.') && !i.contains(':'));
+        ids.sort();
+        ids.dedup();
+        ids.truncate(200);
+        ids
+    }
+
+    /// Ask now (after a new connection), not at the next ping.
+    pub fn query_online(&self) {
+        let ids = self.known_ids();
+        if !ids.is_empty() {
+            self.send(ToServer::QueryOnline { ids });
+        }
     }
 
     pub fn send(&self, m: ToServer) {
@@ -600,14 +645,14 @@ impl Core {
             _ = self.reconnect.notified() => return Ok(()),
         };
         let reg = if !self.host_mode {
-            ToServer::Hello { account_token: cfg.account_token.clone(), name: whoami::fallible::hostname().unwrap_or_else(|_| "computer".into()) }
+            ToServer::Hello { account_token: cfg.account_token.clone(), name: cfg.device_name() }
         } else { ToServer::Register {
             uuid: cfg.uuid.clone(),
             secret: cfg.secret.clone(),
             pubkey: cfg.keypair.public.clone(),
-            hostname: whoami::fallible::hostname().unwrap_or_else(|_| "computer".into()),
+            hostname: cfg.device_name(),
             os: std::env::consts::OS.to_string(),
-            username: whoami::username(),
+            username: cfg.device_username(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             direct_addrs: vec![],
             account_token: cfg.account_token.clone(),
@@ -617,6 +662,7 @@ impl Core {
         let (tx, mut rx) = mpsc::unbounded_channel::<ToServer>();
         *self.to_server.lock().unwrap() = Some(tx.clone());
         *self.stun.lock().unwrap() = None;
+        let me = self.clone();
         let writer = tokio::spawn(async move {
             let mut sink: FrameSink = sink;
             let mut ping = tokio::time::interval(Duration::from_secs(30));
@@ -626,7 +672,15 @@ impl Core {
                         Some(m) => if transport::send_plain(&mut sink, &m).await.is_err() { break },
                         None => break,
                     },
-                    _ = ping.tick() => if transport::send_plain(&mut sink, &ToServer::Ping(0)).await.is_err() { break },
+                    _ = ping.tick() => {
+                        if transport::send_plain(&mut sink, &ToServer::Ping(0)).await.is_err() {
+                            break;
+                        }
+                        let ids = me.known_ids();
+                        if !ids.is_empty() && transport::send_plain(&mut sink, &ToServer::QueryOnline { ids }).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -650,6 +704,7 @@ impl Core {
                         info!("logged in as {a}");
                     }
                     self.set_account(account);
+                    self.query_online();
                     let _ = tx.send(ToServer::PunchInfo { req: 0 });
                     // A custom client: tell the server which one, so it files this computer
                     // in its device group and strategy.
@@ -672,16 +727,20 @@ impl Core {
                         let _ = tx.send(result);
                     }
                 }
-                FromServer::Incoming { session, relay, controller, kind, perms, controller_pubkey } => {
+                FromServer::Incoming { session, relay, controller, kind, perms, controller_pubkey, force } => {
                     let core = self.clone();
                     let tx = tx.clone();
                     tokio::spawn(async move {
-                        crate::host::run(core, tx, session, relay, controller, kind, perms, controller_pubkey).await;
+                        crate::host::run(core, tx, session, relay, controller, kind, perms, force, controller_pubkey).await;
                     });
                 }
                 FromServer::StrategyUpdate(s) => self.apply_strategy(s),
                 FromServer::BookReply { req, reply } => self.book_reply(req, reply),
                 FromServer::BooksChanged { .. } => self.refresh_books(),
+                FromServer::Online { ids } => {
+                    self.state.lock().unwrap().online = ids.into_iter().collect();
+                    self.changed();
+                }
                 FromServer::Error(e) => {
                     warn!("server: {e}");
                     if e.contains("secret mismatch") || e.contains("replaced") {
@@ -751,8 +810,15 @@ fn host_of(authority: &str) -> &str {
 }
 
 /// A new one-time password (empty when they're turned off).
-fn otp(len: usize) -> String {
-    if len == 0 { String::new() } else { crypto::random_password(len) }
+fn otp(cfg: &Config) -> String {
+    let len = cfg.otp_length();
+    if len == 0 {
+        String::new()
+    } else if cfg.otp_digits {
+        crypto::random_digits(len)
+    } else {
+        crypto::random_password(len)
+    }
 }
 
 #[cfg(test)]

@@ -45,6 +45,10 @@ pub struct Strategy {
     /// Ask the controller for a note when its session ends.
     #[serde(default)]
     pub ask_for_note: Option<bool>,
+    /// RustDesk's option keys ([`crate::options`]), between a custom
+    /// client's overrides and the user's own choice.
+    #[serde(default)]
+    pub options: Option<crate::options::Options>,
 }
 
 impl Strategy {
@@ -56,8 +60,15 @@ impl Strategy {
     /// Layer `top` over `self` (top wins where set).
     pub fn merge(&self, top: &Strategy) -> Strategy {
         macro_rules! m { ($($f:ident),*) => { Strategy { $($f: top.$f.clone().or_else(|| self.$f.clone()),)* } } }
-        m!(name, allow_incoming, accept_mode, perms, permanent_password, otp_length, require_login,
-           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, allow_privacy, ip_whitelist, ask_for_note)
+        let mut s = m!(name, allow_incoming, accept_mode, perms, permanent_password, otp_length, require_login,
+           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, allow_privacy, ip_whitelist, ask_for_note, options);
+        // Options merge key by key.
+        if let (Some(low), Some(high)) = (&self.options, &top.options) {
+            let mut o = low.clone();
+            o.extend(high.iter().map(|(k, v)| (k.clone(), v.clone())));
+            s.options = Some(o);
+        }
+        s
     }
 }
 
@@ -70,10 +81,16 @@ pub struct RelayInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AuditEvent {
     /// Session established (host side reports).
-    SessionStart { session: String, peer_id: Option<String>, peer_name: String, peer_user: Option<String>, kind: SessionKind, direct: bool },
+    SessionStart { session: String, peer_id: Option<String>, peer_name: String, peer_user: Option<String>, kind: SessionKind, direct: bool,
+        /// How it got in, comma-separated: one_time_password,
+        /// permanent_password, two_step, trusted_device, accepted,
+        /// switch_sides (added in round 11).
+        auth: String },
     SessionEnd { session: String, seconds: u64 },
     /// File transfer on the host (`upload` = controller -> host).
-    File { session: String, path: String, size: u64, upload: bool },
+    /// `clipboard`: copied and pasted rather than sent with the file
+    /// manager (added in round 11).
+    File { session: String, path: String, size: u64, upload: bool, clipboard: bool },
     /// Failed password attempts, lockouts, etc.
     Alarm { kind: String, detail: String },
     /// The controller opened a TCP tunnel to `host:port` as seen from the host.
@@ -162,6 +179,9 @@ pub enum ToServer {
     /// STUN gave and the local ones, of the UDP socket it will punch from.
     /// Empty: no direct path from this side (turned off, or no answer from STUN).
     Punch { session: String, addrs: Vec<String> },
+    /// Which of these computers are online now (as RustDesk's online dots
+    /// on recent, favorite and address book computers). At most 200 IDs.
+    QueryOnline { ids: Vec<String> },
 }
 
 /// What `tether assign` asks for (names, as in the console).
@@ -265,6 +285,10 @@ pub enum FromServer {
         perms: Permissions,
         /// Controller's public key so the host can check it in the Noise handshake.
         controller_pubkey: Option<Vec<u8>>,
+        /// What the controller's control role turns on whatever this
+        /// computer's own permission settings say ("Enable" in the role).
+        /// `perms` still caps it. Added in round 11.
+        force: Permissions,
     },
     StrategyUpdate(Strategy),
     /// Admin closed a session from the console.
@@ -295,4 +319,6 @@ pub enum FromServer {
     PunchInfo { req: u32, stun: Option<String> },
     /// The other side's addresses for a direct path in `session` (see `ToServer::Punch`).
     Punch { session: String, addrs: Vec<String> },
+    /// The IDs from a `QueryOnline` that are online.
+    Online { ids: Vec<String> },
 }

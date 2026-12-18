@@ -59,6 +59,12 @@ pub fn random_password(len: usize) -> String {
         .collect()
 }
 
+/// A one-time password of digits only.
+pub fn random_digits(len: usize) -> String {
+    let mut rng = rand::thread_rng();
+    (0..len).map(|_| char::from(b'0' + (rng.next_u32() % 10) as u8)).collect()
+}
+
 /// Password verifier stored by the host: SHA-256(salt || password).
 /// Never leaves the host. Brute force is throttled by the host itself.
 pub fn password_verifier(salt: &[u8], password: &str) -> [u8; 32] {

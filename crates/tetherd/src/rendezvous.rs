@@ -18,7 +18,7 @@ use axum::{
         ConnectInfo, State,
     },
     http::HeaderMap,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -259,6 +259,10 @@ pub async fn ws_handler(
     headers: HeaderMap,
 ) -> Response {
     let ip = crate::client_ip(&headers, peer);
+    if st.blocklist.blocked(&ip) {
+        debug!("rendezvous: refused {ip} (blocklist)");
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
     let base = crate::base_url(&st, &headers);
     ws.max_message_size(1 << 20).on_upgrade(move |sock| async move {
         if let Err(e) = handle(st, sock, ip, base).await {
@@ -374,6 +378,10 @@ fn on_ctl(tx: &mpsc::UnboundedSender<FromServer>, me: &mut Me, c: Ctl) -> Flow {
 /// Look up a device-login token and bind the device to its account.
 fn bind_account(st: &Shared, device_id: Option<&str>, token: &str) -> Option<Account> {
     let (tok, user) = st.db.check_token(&auth::hash_token(token), TokenKind::Device).ok()??;
+    if crate::login::device_login_expired(st, &tok, &user) {
+        crate::login::end_expired_device_login(st, &tok, &user);
+        return None;
+    }
     if let Some(dev) = device_id {
         // A login belongs to the device it was made on.
         if tok.device_id.as_deref().is_some_and(|d| d != dev) {
@@ -495,6 +503,8 @@ fn on_message(
             let Some(p) = take_pending(st, &session, me) else { return Ok(Flow::Continue) };
             let online = st.hub.online.lock().unwrap();
             let (pubkey, direct_addrs, host_ip) = match online.get(&p.host_id) {
+                // TETHER_ALWAYS_USE_RELAY: no addresses for a direct path.
+                Some(h) if st.cfg.always_relay => (h.pubkey.clone(), vec![], None),
                 Some(h) => (h.pubkey.clone(), h.direct_addrs.clone(), Some(h.ip.clone())),
                 None => return Ok(Flow::Continue),
             };
@@ -511,7 +521,15 @@ fn on_message(
                 let now = crate::now();
                 let mut punch = st.hub.punch.lock().unwrap();
                 punch.retain(|_, p| now.saturating_sub(p.at) < PUNCH_WINDOW);
-                if me.punch && p.ctl_punch {
+                if st.cfg.always_relay {
+                    // TETHER_ALWAYS_USE_RELAY: tell both sides not to wait for addresses.
+                    if me.punch {
+                        let _ = tx.send(FromServer::Punch { session: session.clone(), addrs: vec![] });
+                    }
+                    if p.ctl_punch {
+                        let _ = p.ctl.send(FromServer::Punch { session: session.clone(), addrs: vec![] });
+                    }
+                } else if me.punch && p.ctl_punch {
                     punch.insert(session.clone(), PunchPair { host: tx.clone(), ctl: p.ctl.clone(), host_punch: true, ctl_punch: true, host_sent: false, ctl_sent: false, at: now });
                 } else if me.punch {
                     // An older controller: tell the host not to wait for it.
@@ -528,9 +546,16 @@ fn on_message(
         }
         ToServer::PunchInfo { req } => {
             me.punch = true;
-            let _ = tx.send(FromServer::PunchInfo { req, stun: st.cfg.stun_public.clone() });
+            let stun = if st.cfg.always_relay { None } else { st.cfg.stun_public.clone() };
+            let _ = tx.send(FromServer::PunchInfo { req, stun });
         }
         ToServer::Punch { session, addrs } => pass_punch(st, tx, session, addrs),
+        ToServer::QueryOnline { ids } => {
+            // Registered devices only, so the list can't be read anonymously.
+            let online = st.hub.online.lock().unwrap();
+            let ids = if me.id.is_none() { Vec::new() } else { ids.into_iter().take(200).filter(|id| online.contains_key(id)).collect() };
+            let _ = tx.send(FromServer::Online { ids });
+        }
         ToServer::Rejected { session, reason } => {
             if let Some(p) = take_pending(st, &session, me) {
                 conn_audit(st, "rejected", &p.host_id, &p.asker, &session, &reason);
@@ -826,6 +851,13 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::NotFound });
         return Ok(());
     };
+    // As in RustDesk Pro, the devices of a disabled user take no sessions.
+    if let Some(owner) = facts.dev.owner {
+        if st.db.user(owner)?.is_some_and(|u| u.disabled) {
+            deny("that computer's user is disabled on the server");
+            return Ok(());
+        }
+    }
     // A custom client set to one direction.
     if let Some(mine) = me.id.as_deref() {
         if st.db.device_direction(mine)? == crate::custom::Direction::Incoming {
@@ -840,13 +872,18 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
     let strategy = st.db.effective_strategy(&target)?;
     let decision =
         access::decide(facts.who.as_ref(), &facts.dev, strategy.require_login == Some(true), strategy.allow_incoming != Some(false), &facts.grants);
-    let (role, _granted, why) = match decision {
+    let (granted_perms, _granted, why) = match decision {
         Decision::Deny(why) => {
             deny(&why);
             return Ok(());
         }
         Decision::Allow { perms, granted, why } => (perms, granted, why),
     };
+    // The controller's control role: admins and owners get everything,
+    // anyone else their role (Default, or Not Logged).
+    let full = facts.who.as_ref().is_some_and(|w| w.admin || facts.dev.owner == Some(w.user_id));
+    let (role_perms, force) = if full { (Permissions::ALL, Permissions::NONE) } else { st.db.control_role(facts.who.as_ref().map(|w| w.user_id))? };
+    let role = granted_perms.intersect(role_perms);
     if let Some(why) = access::kind_refused(kind, role) {
         deny(why);
         return Ok(());
@@ -881,6 +918,7 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         kind,
         perms,
         controller_pubkey: me.pubkey.clone(),
+        force: force.intersect(perms),
     });
     drop(online);
     info!("session {}: {:?} -> {target} ({kind:?}) via relay {}", &session[..8], me.id, relay.name);
@@ -907,6 +945,7 @@ fn conn_audit(st: &Shared, action: &str, host: &str, a: &Asker, session: &str, d
         ip: a.controller.ip.clone(),
         session: session.into(),
         detail: if detail.is_empty() { kind_name(a.kind).to_string() } else { format!("{}: {detail}", kind_name(a.kind)) },
+        kind: kind_name(a.kind).into(),
         ..Default::default()
     });
 }
@@ -939,7 +978,7 @@ fn controller_note(st: &Shared, my_id: &str, me: &Me, ip: &str, session: &str, n
 fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
     let live = |session: &str| st.hub.live.lock().unwrap().get(session).filter(|l| l.host_id == host_id).cloned();
     match ev {
-        AuditEvent::SessionStart { session, peer_id, peer_name, peer_user, kind, direct } => {
+        AuditEvent::SessionStart { session, peer_id, peer_name, peer_user, kind, direct, auth } => {
             let asked = st.hub.accepted.lock().unwrap().remove(&session).map(|(a, _)| a);
             let ip = asked.as_ref().map(|a| a.controller.ip.clone()).unwrap_or_else(|| if direct { peer_name.clone() } else { String::new() });
             // The server's own record of who logged in wins over the host's report.
@@ -976,6 +1015,8 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                     (Some(a), false) if !a.relay.is_empty() && a.relay != "This server" => format!("{}, relay {}", kind_name(kind), a.relay),
                     _ => kind_name(kind).to_string(),
                 },
+                auth: auth.split(',').map(str::trim).filter(|a| !a.is_empty()).take(6).collect::<Vec<_>>().join(","),
+                kind: kind_name(kind).into(),
                 ..Default::default()
             });
         }
@@ -995,12 +1036,13 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 user: l.as_ref().and_then(|l| l.user.clone()).unwrap_or_default(),
                 ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
                 detail: l.as_ref().map(|l| l.kind.clone()).unwrap_or_default(),
+                kind: l.as_ref().map(|l| l.kind.clone()).unwrap_or_default(),
                 session,
                 seconds: Some(seconds as i64),
                 ..Default::default()
             });
         }
-        AuditEvent::File { session, path, size, upload } => {
+        AuditEvent::File { session, path, size, upload, clipboard } => {
             let l = live(&session);
             st.audit(NewAudit {
                 category: "file",
@@ -1012,6 +1054,7 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 session,
                 detail: path,
                 size: Some(size as i64),
+                kind: if clipboard { "clipboard" } else { "file transfer" }.into(),
                 ..Default::default()
             });
         }
@@ -1029,6 +1072,7 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
                 session,
                 detail: cut(&file, 200),
+                kind: l.as_ref().map(|l| l.kind.clone()).unwrap_or_default(),
                 seconds: (!start).then_some(seconds as i64),
                 ..Default::default()
             });
@@ -1045,6 +1089,7 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
                 session,
                 detail: error.map(|e| format!("failed: {}", cut(&e, 200))).unwrap_or_default(),
+                kind: l.as_ref().map(|l| l.kind.clone()).unwrap_or_default(),
                 ..Default::default()
             });
         }
@@ -1061,6 +1106,7 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 ip: l.as_ref().map(|l| l.ip.clone()).unwrap_or_default(),
                 session,
                 detail: format!("{host}:{port}"),
+                kind: "tunnel".into(),
                 ..Default::default()
             });
         }
@@ -1102,5 +1148,86 @@ fn take_pending(st: &Shared, session: &str, me: &Me) -> Option<Pending> {
     match pending.get(session) {
         Some(p) if me.id.as_deref() == Some(p.host_id.as_str()) => pending.remove(session),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tether_proto::{msg::SessionKind, rendezvous::Controller};
+
+    /// A host asks for the STUN port, then accepts a session from a
+    /// controller that punches too: what each side hears.
+    fn accept(always_relay: bool) -> (Vec<FromServer>, Vec<FromServer>) {
+        let st = crate::test_state_with(|c| {
+            c.always_relay = always_relay;
+            c.stun_public = Some(":21800".into());
+        });
+        let (htx, mut hrx) = mpsc::unbounded_channel();
+        let (hctl, _hctl_rx) = mpsc::unbounded_channel();
+        let (ctx, mut crx) = mpsc::unbounded_channel();
+        st.hub.online.lock().unwrap().insert(
+            "111".into(),
+            Online { conn: 1, tx: htx.clone(), ctl: hctl.clone(), pubkey: vec![1; 32], direct_addrs: vec!["192.168.1.5:21801".into()], ip: "203.0.113.5".into(), account: None, strategy: Strategy::default() },
+        );
+        let asker = Asker { controller: Controller { id: Some("222".into()), name: "ctl".into(), user: None, ip: "198.51.100.2".into() }, kind: SessionKind::Control, why: String::new(), relay: "This server".into() };
+        st.hub.pending.lock().unwrap().insert("s1".into(), Pending { ctl: ctx, req: 7, relay: RelayInfo { url: "ws://x".into(), token: "t".into() }, host_id: "111".into(), asker, ctl_punch: true });
+        let mut me = Me { id: Some("111".into()), pubkey: None, name: "host".into(), account: None, web: false, punch: false };
+        on_message(&st, 1, &htx, &hctl, &mut me, "203.0.113.5", "ws://x", ToServer::PunchInfo { req: 1 }).unwrap();
+        on_message(&st, 1, &htx, &hctl, &mut me, "203.0.113.5", "ws://x", ToServer::Accepted { session: "s1".into() }).unwrap();
+        let (mut h, mut c) = (vec![], vec![]);
+        while let Ok(m) = hrx.try_recv() {
+            h.push(m);
+        }
+        while let Ok(m) = crx.try_recv() {
+            c.push(m);
+        }
+        (h, c)
+    }
+
+    #[test]
+    fn online_dots() {
+        let st = crate::test_state_with(|_| {});
+        let (htx, mut hrx) = mpsc::unbounded_channel();
+        let (hctl, _hctl_rx) = mpsc::unbounded_channel();
+        st.hub.online.lock().unwrap().insert(
+            "111".into(),
+            Online { conn: 1, tx: htx.clone(), ctl: hctl.clone(), pubkey: vec![1; 32], direct_addrs: vec![], ip: "203.0.113.5".into(), account: None, strategy: Strategy::default() },
+        );
+        let ask = || ToServer::QueryOnline { ids: vec!["111".into(), "333".into()] };
+        // Not registered yet: nothing.
+        let mut me = Me { id: None, pubkey: None, name: "x".into(), account: None, web: false, punch: false };
+        on_message(&st, 2, &htx, &hctl, &mut me, "198.51.100.2", "ws://x", ask()).unwrap();
+        assert!(matches!(hrx.try_recv(), Ok(FromServer::Online { ids }) if ids.is_empty()));
+        me.id = Some("222".into());
+        on_message(&st, 2, &htx, &hctl, &mut me, "198.51.100.2", "ws://x", ask()).unwrap();
+        assert!(matches!(hrx.try_recv(), Ok(FromServer::Online { ids }) if ids == vec!["111".to_string()]));
+    }
+
+    #[test]
+    fn always_use_relay() {
+        // Normally: the STUN port, the host's addresses, and a punch pair.
+        let (h, c) = accept(false);
+        assert!(matches!(&h[0], FromServer::PunchInfo { stun: Some(s), .. } if s == ":21800"));
+        assert_eq!(h.len(), 1, "the host waits for the controller's addresses");
+        match &c[..] {
+            [FromServer::ConnectResult { result: ConnectResult::Ok { direct_addrs, host_public_ip, .. }, .. }] => {
+                assert_eq!(direct_addrs, &vec!["192.168.1.5:21801".to_string()]);
+                assert_eq!(host_public_ip.as_deref(), Some("203.0.113.5"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // TETHER_ALWAYS_USE_RELAY: no STUN port, no addresses, and both sides told not to wait.
+        let (h, c) = accept(true);
+        assert!(matches!(&h[0], FromServer::PunchInfo { stun: None, .. }));
+        assert!(matches!(&h[1], FromServer::Punch { addrs, .. } if addrs.is_empty()));
+        assert!(matches!(&c[0], FromServer::Punch { addrs, .. } if addrs.is_empty()));
+        match &c[1] {
+            FromServer::ConnectResult { result: ConnectResult::Ok { direct_addrs, host_public_ip, relay, .. }, .. } => {
+                assert!(direct_addrs.is_empty() && host_public_ip.is_none());
+                assert_eq!(relay.url, "ws://x", "the relay is still there");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -18,6 +18,7 @@ mod recordings;
 mod remote;
 mod theme;
 mod terminal;
+mod tray;
 mod tunnels;
 mod widgets;
 
@@ -43,6 +44,11 @@ impl AssetSource for Assets {
 /// Open windows, so a new session joins the existing one.
 pub struct Windows {
     pub core: CoreRef,
+    /// The main window (home and settings), while it's open.
+    pub main: Option<WindowHandle<home::MainWindow>>,
+    /// The tray icon is up, so closing the main window can leave the app
+    /// running to share this computer.
+    pub tray: bool,
     pub remote: Option<WindowHandle<remote::RemoteWindow>>,
     pub files: Option<WindowHandle<remote::RemoteWindow>>,
     pub tunnels: Option<WindowHandle<remote::RemoteWindow>>,
@@ -70,27 +76,82 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
         brand::init(&core.cfg().provision);
         cx.set_global(theme::Pref(core.cfg().theme));
         theme::sync(cx);
-        cx.set_global(Windows { core: core.clone(), remote: None, files: None, tunnels: None, terminals: None, cm: None, recordings: None, cm_opening: false });
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
+        cx.set_global(Windows { core: core.clone(), main: None, tray: false, remote: None, files: None, tunnels: None, terminals: None, cm: None, recordings: None, cm_opening: false });
+        // One loop for the core's wakes, whichever windows are open.
+        let mut wake = wake_rx;
+        cx.spawn(async move |cx| {
+            while wake.next().await.is_some() {
+                // Coalesce bursts (frames arrive fast).
+                while wake.try_recv().is_ok() {}
+                cx.update(on_core_change);
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(900.), px(620.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some(brand::name().into()), ..Default::default() }),
-                window_min_size: Some(size(px(720.), px(480.))),
-                ..Default::default()
-            },
-            move |window, cx| cx.new(|cx| home::MainWindow::new(core, wake_rx, window, cx)),
-        )
+        tray::start(cx);
+        cx.on_window_closed(|cx, _| {
+            if !cx.windows().is_empty() {
+                return;
+            }
+            // With the tray icon up, a copy that shares this computer keeps
+            // running there (as RustDesk's does) so others can still connect.
+            let w = cx.global::<Windows>();
+            if w.tray && w.core.host_mode && w.core.cfg().incoming_allowed() {
+                return;
+            }
+            cx.quit();
+        })
         .detach();
+        open_main(cx);
         cx.activate(true);
     });
     Ok(())
+}
+
+/// Open the main window, or bring it to the front.
+pub fn open_main(cx: &mut App) {
+    if let Some(h) = cx.global::<Windows>().main {
+        if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            cx.activate(true);
+            return;
+        }
+    }
+    let core = cx.global::<Windows>().core.clone();
+    let bounds = Bounds::centered(None, size(px(900.), px(620.)), cx);
+    let task = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some(brand::name().into()), ..Default::default() }),
+            window_min_size: Some(size(px(720.), px(480.))),
+            ..Default::default()
+        },
+        move |window, cx| cx.new(|cx| home::MainWindow::new(core, window, cx)),
+    );
+    cx.spawn(async move |cx| {
+        if let Ok(h) = task.await {
+            let _ = cx.update_global::<Windows, _>(|w, _| w.main = Some(h));
+        }
+    })
+    .detach();
+    cx.activate(true);
+}
+
+/// The core changed: show or close the connection window, switch sides when
+/// asked, and refresh the main window if it's open.
+fn on_core_change(cx: &mut App) {
+    let core = cx.global::<Windows>().core.clone();
+    home::sync_cm(&core, cx);
+    // A computer we were controlling asked us to switch sides: it gets to
+    // control this one, with the one-time token it was handed.
+    let switches = std::mem::take(&mut core.state.lock().unwrap().switch_out);
+    for (id, token) in switches {
+        open_session(cx, id, token, SessionKind::Control);
+    }
+    if let Some(h) = cx.global::<Windows>().main {
+        if h.update(cx, |view, _, cx| view.poll(cx)).is_err() {
+            cx.global_mut::<Windows>().main = None;
+        }
+    }
+    tray::refresh(cx);
 }
 
 /// Every window: Material's 14px rem (the kit's components are sized in
@@ -234,4 +295,36 @@ fn open_remote_window(
             })
         },
     )
+}
+
+/// Take out the menu entries a custom client or strategy hides
+/// (`hide-toolbar-*`), keeping the line above a group.
+pub(crate) fn drop_hidden<V>(cfg: &crate::config::Config, items: &mut Vec<widgets::MenuItem<V>>) {
+    const HIDE: [(&str, &str); 7] = [
+        ("hide-toolbar-tcp-tunneling", "TCP tunneling"),
+        ("hide-toolbar-terminal", "Terminal"),
+        ("hide-toolbar-view-camera", "View camera"),
+        ("hide-toolbar-switch-sides", "Switch sides"),
+        ("hide-toolbar-screenshot", "Take screenshot"),
+        ("hide-toolbar-os-password", "OS password…"),
+        ("hide-toolbar-send-clipboard-keystrokes", "Send clipboard keystrokes"),
+    ];
+    let gone: Vec<&str> = HIDE.iter().filter(|h| cfg.flag(h.0)).map(|h| crate::i18n::tr(h.1)).collect();
+    if gone.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    while i < items.len() {
+        if gone.contains(&items[i].label.as_ref()) {
+            let it = items.remove(i);
+            if it.divider && i < items.len() {
+                items[i].divider = true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(f) = items.first_mut() {
+        f.divider = false;
+    }
 }

@@ -83,6 +83,9 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("film", "movie"),
     ("download", "download"),
     ("folder-open", "folder_open"),
+    ("keyboard-off", "keyboard_off"),
+    ("printer", "print"),
+    ("shield-plus", "admin_panel_settings"),
 ];
 
 /// The Material Symbol for an app icon name, if there is one.
@@ -174,6 +177,31 @@ mod tests {
         }
         for (n, _) in super::SYMBOLS {
             assert!(super::symbol(n).is_some(), "unknown symbol for {n}");
+        }
+    }
+
+    /// Only the Rounded font is built in: every symbol the app and the kit
+    /// draw must load from it (none from the other styles' fonts or the
+    /// SVG-only set).
+    #[test]
+    fn every_symbol_loads() {
+        use gpui::AssetSource;
+        use gpui_kit_material::icons::{Assets, IconName, Style};
+        let assets = Assets::new();
+        let mut paths: Vec<String> = Vec::new();
+        for (n, _) in super::SYMBOLS {
+            for fill in [false, true] {
+                paths.push(super::path(n, fill));
+            }
+        }
+        // kit_icon's fallback.
+        paths.push(gpui_kit_material::icons::Symbol::named("help").unwrap().icon().style(Style::Rounded).asset_path());
+        for name in IconName::ALL {
+            paths.push(name.symbol().icon().style(Style::Rounded).asset_path());
+        }
+        for p in paths {
+            let got = assets.load(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert!(got.is_some_and(|b| !b.is_empty()), "{p} is empty");
         }
     }
 }

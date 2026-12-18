@@ -11,6 +11,7 @@ use crate::{
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use tether_proto::{
     book::{Book, BookEntry},
     msg::Permissions,
@@ -96,6 +97,21 @@ pub fn migrate(c: &Connection) -> Result<()> {
     add_column(c, "devices", "group_id", "INTEGER")?;
     add_column(c, "devices", "strategy", "INTEGER")?;
     add_column(c, "strategies", "enabled", "INTEGER NOT NULL DEFAULT 1")?;
+    // Round 11: control roles as in RustDesk. A role is assigned to a user;
+    // each permission is "use the client's setting", "enable" (`force`) or
+    // "disable" (off in `perms`). "Default" and "Not Logged" are reserved.
+    add_column(c, "roles", "force", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(c, "roles", "enabled", "INTEGER NOT NULL DEFAULT 1")?;
+    add_column(c, "roles", "reserved", "TEXT")?;
+    add_column(c, "users", "control_role", "INTEGER")?;
+    // A strategy for the devices one user owns (RustDesk's per-user strategy).
+    add_column(c, "users", "strategy", "INTEGER")?;
+    // Address books as in RustDesk Pro: tag colours, a password for the
+    // whole book and one per computer, and a recycle bin (`deleted`).
+    add_column(c, "books", "tag_colors", "TEXT NOT NULL DEFAULT '[]'")?;
+    add_column(c, "books", "password", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(c, "book_entries", "password", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(c, "book_entries", "deleted", "INTEGER")?;
     let now = crate::now() as i64;
     for table in ["user_groups", "device_groups"] {
         let have: bool = c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE builtin=1)"), [], |r| r.get(0))?;
@@ -107,22 +123,53 @@ pub fn migrate(c: &Connection) -> Result<()> {
             }
         }
     }
-    let roles: i64 = c.query_row("SELECT COUNT(*) FROM roles", [], |r| r.get(0))?;
-    if roles == 0 {
-        for (name, p) in builtin_roles() {
-            c.execute("INSERT INTO roles (name, perms, builtin, created) VALUES (?1,?2,1,?3)", params![name, perms_json(&p), now])?;
+    // The roles of rounds 4 to 10 ("Full control", "View only", "Support
+    // without files") stay as ordinary roles; the two reserved ones are made
+    // (or taken over, by name) once.
+    for (key, name) in RESERVED_ROLES {
+        let have: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM roles WHERE reserved=?1)", [key], |r| r.get(0))?;
+        if !have {
+            let n = c.execute("UPDATE roles SET reserved=?1, perms=?2, force='' WHERE name=?3 COLLATE NOCASE", params![key, perms_json(&Permissions::ALL), name])?;
+            if n == 0 {
+                c.execute("INSERT INTO roles (name, perms, builtin, created, reserved) VALUES (?1,?2,1,?3,?4)", params![name, perms_json(&Permissions::ALL), now, key])?;
+            }
         }
     }
+    c.execute("UPDATE roles SET builtin = (reserved IS NOT NULL)", [])?;
     Ok(())
 }
 
-/// The roles a new server starts with.
-pub fn builtin_roles() -> [(&'static str, Permissions); 3] {
-    [
-        ("Full control", Permissions::ALL),
-        ("View only", Permissions { view: true, ..Permissions::NONE }),
-        ("Support without files", Permissions { file_transfer: false, tunnel: false, ..Permissions::ALL }),
-    ]
+/// The reserved control roles: (key, name). "Default" is every logged-in
+/// user's without one of their own (or whose role is turned off), "Not
+/// Logged" is for people not logged in to this server.
+pub const RESERVED_ROLES: [(&str, &str); 2] = [("default", "Default"), ("not_logged", "Not Logged")];
+
+/// One permission of a control role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoleState {
+    /// The connected computer's own setting decides.
+    Client,
+    Enable,
+    Disable,
+}
+
+impl RoleState {
+    pub fn parse(s: &str) -> Option<RoleState> {
+        match s {
+            "client" => Some(RoleState::Client),
+            "enable" => Some(RoleState::Enable),
+            "disable" => Some(RoleState::Disable),
+            _ => None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            RoleState::Client => "Use client settings",
+            RoleState::Enable => "Enable",
+            RoleState::Disable => "Disable",
+        }
+    }
 }
 
 fn perms_json(p: &Permissions) -> String {
@@ -140,7 +187,7 @@ fn perms_of(s: &str) -> Permissions {
 /// and keyboard, the camera from seeing the screen.
 fn fill_privacy(v: &mut serde_json::Value) {
     if let Some(o) = v.as_object_mut() {
-        for (new, from) in [("privacy", "actions"), ("terminal", "input"), ("camera", "view")] {
+        for (new, from) in [("privacy", "actions"), ("terminal", "input"), ("camera", "view"), ("block_input", "input"), ("remote_config", "actions"), ("printer", "view")] {
             if !o.contains_key(new) {
                 let on = o.get(from).and_then(|a| a.as_bool()).unwrap_or(false);
                 o.insert(new.into(), on.into());
@@ -214,9 +261,41 @@ pub struct DeviceGroup {
 pub struct Role {
     pub id: i64,
     pub name: String,
+    /// Allowed: everything not set to "Disable".
     pub perms: Permissions,
+    /// Set to "Enable": on whatever the connected computer says.
+    pub force: Permissions,
+    /// "Default" or "Not Logged" (can't be renamed or deleted).
     pub builtin: bool,
     pub created: i64,
+    pub enabled: bool,
+    /// "default" or "not_logged".
+    pub reserved: Option<String>,
+}
+
+impl Role {
+    pub fn state(&self, field: &str) -> RoleState {
+        let get = |p: Permissions| p.fields().iter().find(|f| f.0 == field).is_some_and(|f| f.2);
+        if !get(self.perms) {
+            RoleState::Disable
+        } else if get(self.force) {
+            RoleState::Enable
+        } else {
+            RoleState::Client
+        }
+    }
+    /// (allowed, forced) from a state per permission; unnamed ones take
+    /// "Use client settings". Seeing the screen is always allowed.
+    pub fn from_states(states: &BTreeMap<String, RoleState>) -> Result<(Permissions, Permissions), String> {
+        let (mut perms, mut force) = (Permissions::ALL, Permissions::NONE);
+        for (k, v) in states {
+            if k == "view" || !perms.set(k, *v != RoleState::Disable) {
+                return Err(format!("Unknown permission \"{k}\""));
+            }
+            force.set(k, *v == RoleState::Enable);
+        }
+        Ok((perms, force))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -263,24 +342,46 @@ pub struct BookRow {
 pub struct Share {
     pub id: i64,
     pub book: i64,
-    /// "user" or "group".
+    /// "user", "group" or "everyone".
     pub kind: String,
     pub target: i64,
     pub target_name: Option<String>,
+    /// May change computers (read and write, or full control).
     pub write: bool,
+    /// 0 read only, 1 read and write, 2 full control.
+    pub level: i64,
 }
 
 impl Share {
     pub fn to(&self) -> ShareTo {
-        if self.kind == "group" { ShareTo::Group(self.target) } else { ShareTo::User(self.target) }
+        match self.kind.as_str() {
+            "group" => ShareTo::Group(self.target),
+            "everyone" => ShareTo::Everyone,
+            _ => ShareTo::User(self.target),
+        }
+    }
+
+    pub fn right(&self) -> access::BookRight {
+        access::BookRight::from_level(self.level)
     }
 }
+
+/// A computer in an address book's recycle bin.
+#[derive(Debug, Clone, Serialize)]
+pub struct BinEntry {
+    pub peer: String,
+    pub alias: String,
+    pub deleted: i64,
+}
+
+/// How long removed computers stay in an address book's recycle bin.
+pub const BIN_DAYS: i64 = 30;
 
 const UG_COLS: &str = "g.id, g.name, g.note, g.builtin, g.same_group, g.member_role, g.strategy, g.created,
     (SELECT COUNT(*) FROM users u WHERE COALESCE(u.group_id, (SELECT id FROM user_groups WHERE builtin=1)) = g.id)";
 const DG_COLS: &str = "g.id, g.name, g.note, g.builtin, g.strategy, g.created,
     (SELECT COUNT(*) FROM devices d WHERE COALESCE(d.group_id, (SELECT id FROM device_groups WHERE builtin=1)) = g.id)";
-const BOOK_COLS: &str = "b.id, b.name, b.owner, u.name, b.personal, b.rev, b.created, (SELECT COUNT(*) FROM book_entries e WHERE e.book=b.id)";
+const BOOK_COLS: &str = "b.id, b.name, b.owner, u.name, b.personal, b.rev, b.created, (SELECT COUNT(*) FROM book_entries e WHERE e.book=b.id AND e.deleted IS NULL)";
 
 fn ug_row(r: &rusqlite::Row) -> rusqlite::Result<UserGroup> {
     Ok(UserGroup {
@@ -308,8 +409,20 @@ fn dg_row(r: &rusqlite::Row) -> rusqlite::Result<DeviceGroup> {
     })
 }
 
+const ROLE_COLS: &str = "id, name, perms, builtin, created, force, enabled, reserved";
+
 fn role_row(r: &rusqlite::Row) -> rusqlite::Result<Role> {
-    Ok(Role { id: r.get(0)?, name: r.get(1)?, perms: perms_of(&r.get::<_, String>(2)?), builtin: r.get::<_, i64>(3)? != 0, created: r.get(4)? })
+    let force: String = r.get(5)?;
+    Ok(Role {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        perms: perms_of(&r.get::<_, String>(2)?),
+        builtin: r.get::<_, i64>(3)? != 0,
+        created: r.get(4)?,
+        force: if force.is_empty() { Permissions::NONE } else { perms_of(&force) },
+        enabled: r.get::<_, i64>(6)? != 0,
+        reserved: r.get(7)?,
+    })
 }
 
 fn rule_row(r: &rusqlite::Row) -> rusqlite::Result<Rule> {
@@ -334,7 +447,8 @@ fn book_row(r: &rusqlite::Row) -> rusqlite::Result<BookRow> {
 }
 
 fn share_row(r: &rusqlite::Row) -> rusqlite::Result<Share> {
-    Ok(Share { id: r.get(0)?, book: r.get(1)?, kind: r.get(2)?, target: r.get(3)?, target_name: r.get(4)?, write: r.get::<_, i64>(5)? != 0 })
+    let level: i64 = r.get(5)?;
+    Ok(Share { id: r.get(0)?, book: r.get(1)?, kind: r.get(2)?, target: r.get(3)?, target_name: r.get(4)?, write: level >= 1, level })
 }
 
 fn taken(e: rusqlite::Error) -> anyhow::Error {
@@ -486,40 +600,108 @@ impl Db {
 
     pub fn roles(&self) -> Result<Vec<Role>> {
         let c = self.0.lock().unwrap();
-        let mut stmt = c.prepare("SELECT id, name, perms, builtin, created FROM roles ORDER BY builtin DESC, id")?;
+        let mut stmt = c.prepare(&format!("SELECT {ROLE_COLS} FROM roles ORDER BY builtin DESC, reserved, id"))?;
         let rows = stmt.query_map([], role_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
     pub fn role(&self, id: i64) -> Result<Option<Role>> {
         let c = self.0.lock().unwrap();
-        Ok(c.query_row("SELECT id, name, perms, builtin, created FROM roles WHERE id=?1", [id], role_row).optional()?)
+        Ok(c.query_row(&format!("SELECT {ROLE_COLS} FROM roles WHERE id=?1"), [id], role_row).optional()?)
     }
 
-    pub fn create_role(&self, name: &str, perms: &Permissions) -> Result<i64> {
+    pub fn reserved_role(&self, key: &str) -> Result<Option<Role>> {
         let c = self.0.lock().unwrap();
-        c.execute("INSERT INTO roles (name, perms, created) VALUES (?1,?2,?3)", params![cut(name, 64), perms_json(perms), crate::now() as i64]).map_err(taken)?;
+        Ok(c.query_row(&format!("SELECT {ROLE_COLS} FROM roles WHERE reserved=?1"), [key], role_row).optional()?)
+    }
+
+    pub fn create_role(&self, name: &str, perms: &Permissions, force: &Permissions, enabled: bool) -> Result<i64> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "INSERT INTO roles (name, perms, force, enabled, created) VALUES (?1,?2,?3,?4,?5)",
+            params![cut(name, 64), perms_json(perms), perms_json(force), enabled as i64, crate::now() as i64],
+        )
+        .map_err(taken)?;
         Ok(c.last_insert_rowid())
     }
 
-    pub fn update_role(&self, id: i64, name: &str, perms: &Permissions) -> Result<()> {
+    pub fn update_role(&self, id: i64, name: &str, perms: &Permissions, force: &Permissions, enabled: bool) -> Result<()> {
         let c = self.0.lock().unwrap();
-        c.execute("UPDATE roles SET name=?2, perms=?3 WHERE id=?1", params![id, cut(name, 64), perms_json(perms)]).map_err(taken)?;
+        c.execute(
+            "UPDATE roles SET name=?2, perms=?3, force=?4, enabled=?5 WHERE id=?1",
+            params![id, cut(name, 64), perms_json(perms), perms_json(force), enabled as i64],
+        )
+        .map_err(taken)?;
         Ok(())
     }
 
-    /// How many rules and groups use a role.
+    /// How many users have a role.
     pub fn role_uses(&self, id: i64) -> Result<i64> {
         let c = self.0.lock().unwrap();
-        let rules: i64 = c.query_row("SELECT COUNT(*) FROM access_rules WHERE role=?1", [id], |r| r.get(0))?;
-        let groups: i64 = c.query_row("SELECT COUNT(*) FROM user_groups WHERE member_role=?1", [id], |r| r.get(0))?;
-        Ok(rules + groups)
+        Ok(c.query_row("SELECT COUNT(*) FROM users WHERE control_role=?1", [id], |r| r.get(0))?)
     }
 
+    /// Delete a role. Access rules and groups of older servers that named it
+    /// only grant access now, so they keep working.
     pub fn delete_role(&self, id: i64) -> Result<()> {
         let c = self.0.lock().unwrap();
-        c.execute("DELETE FROM roles WHERE id=?1", [id])?;
+        let def: i64 = c.query_row("SELECT id FROM roles WHERE reserved='default'", [], |r| r.get(0))?;
+        c.execute("UPDATE access_rules SET role=?2 WHERE role=?1", [id, def])?;
+        c.execute("UPDATE user_groups SET member_role=NULL WHERE member_role=?1", [id])?;
+        c.execute("DELETE FROM roles WHERE id=?1 AND reserved IS NULL", [id])?;
         Ok(())
+    }
+
+    /// The users' control role (`None`: Default).
+    pub fn set_users_role(&self, users: &[i64], role: Option<i64>) -> Result<usize> {
+        let c = self.0.lock().unwrap();
+        let mut n = 0;
+        for u in users {
+            n += c.execute("UPDATE users SET control_role=?2 WHERE id=?1", params![u, role])?;
+        }
+        Ok(n)
+    }
+
+    /// The strategy for the devices these users own (`None`: none of their own).
+    pub fn set_users_strategy(&self, users: &[i64], strategy: Option<i64>) -> Result<usize> {
+        let c = self.0.lock().unwrap();
+        let mut n = 0;
+        for u in users {
+            n += c.execute("UPDATE users SET strategy=?2 WHERE id=?1", params![u, strategy])?;
+        }
+        Ok(n)
+    }
+
+    pub fn user_strategy(&self, user: i64) -> Result<Option<i64>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT strategy FROM users WHERE id=?1", [user], |r| r.get(0)).optional()?.flatten())
+    }
+
+    pub fn user_role(&self, user: i64) -> Result<Option<i64>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT control_role FROM users WHERE id=?1", [user], |r| r.get(0)).optional()?.flatten())
+    }
+
+    /// What a controller's control role allows and turns on: their own role
+    /// when it's on, else Default ("Not Logged" when not logged in). A role
+    /// that is off, or missing, leaves everything to the connected computer.
+    pub fn control_role(&self, user: Option<i64>) -> Result<(Permissions, Permissions)> {
+        let c = self.0.lock().unwrap();
+        let get = |sql: &str, p: i64| -> Result<Option<Role>> { Ok(c.query_row(&format!("SELECT {ROLE_COLS} FROM roles WHERE {sql}"), [p], role_row).optional()?) };
+        let role = match user {
+            None => c.query_row(&format!("SELECT {ROLE_COLS} FROM roles WHERE reserved='not_logged'"), [], role_row).optional()?,
+            Some(u) => {
+                let own: Option<i64> = c.query_row("SELECT control_role FROM users WHERE id=?1", [u], |r| r.get(0)).optional()?.flatten();
+                match own.map(|r| get("id=?1 AND enabled=1", r)).transpose()?.flatten() {
+                    Some(r) => Some(r),
+                    None => c.query_row(&format!("SELECT {ROLE_COLS} FROM roles WHERE reserved='default'"), [], role_row).optional()?,
+                }
+            }
+        };
+        Ok(match role.filter(|r| r.enabled) {
+            Some(r) => (Permissions { view: true, ..r.perms }, r.force.intersect(r.perms)),
+            None => (Permissions::ALL, Permissions::NONE),
+        })
     }
 
     pub fn rules(&self) -> Result<Vec<Rule>> {
@@ -589,18 +771,16 @@ impl Db {
             let (same, member_role): (i64, Option<i64>) =
                 c.query_row("SELECT same_group, member_role FROM user_groups WHERE id=?1", [w.group], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or((0, None));
             grants.same_group = same != 0;
-            grants.member_role = match member_role {
-                Some(r) => c.query_row("SELECT perms FROM roles WHERE id=?1", [r], |r| r.get::<_, String>(0)).optional()?.map(|p| perms_of(&p)),
-                None => None,
-            };
-            let mut stmt = c.prepare(
-                "SELECT r.target_kind, r.target, ro.perms FROM access_rules r JOIN roles ro ON ro.id=r.role WHERE r.user_group=?1",
-            )?;
+            // Since round 11 groups and rules only grant access; what the
+            // session may do comes from the user's control role.
+            let _ = member_role;
+            grants.member_role = None;
+            let mut stmt = c.prepare("SELECT target_kind, target FROM access_rules WHERE user_group=?1")?;
             grants.rules = stmt
                 .query_map([w.group], |r| {
                     let kind: String = r.get(0)?;
                     let t: i64 = r.get(1)?;
-                    Ok((if kind == "device_group" { Target::DeviceGroup(t) } else { Target::UserGroup(t) }, perms_of(&r.get::<_, String>(2)?)))
+                    Ok((if kind == "device_group" { Target::DeviceGroup(t) } else { Target::UserGroup(t) }, Permissions::ALL))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
         }
@@ -662,6 +842,7 @@ impl Db {
         tx.execute("UPDATE devices SET strategy=NULL WHERE strategy=?1", [id])?;
         tx.execute("UPDATE device_groups SET strategy=NULL WHERE strategy=?1", [id])?;
         tx.execute("UPDATE user_groups SET strategy=NULL WHERE strategy=?1", [id])?;
+        tx.execute("UPDATE users SET strategy=NULL WHERE strategy=?1", [id])?;
         tx.execute("DELETE FROM settings WHERE key='default_strategy' AND value=?1", [id.to_string()])?;
         tx.execute("DELETE FROM strategies WHERE id=?1", [id])?;
         tx.commit()?;
@@ -688,7 +869,10 @@ impl Db {
 
     /// The four layers of a device's strategy: the server default, its
     /// owner's user group, its device group and the device itself.
-    pub fn strategy_layers(&self, device: &str) -> Result<[Option<Strategy>; 4]> {
+    /// Strategies from the weakest to the strongest: the server default, the
+    /// owner's user group's, the device group's, the owner's own, the
+    /// device's own.
+    pub fn strategy_layers(&self, device: &str) -> Result<[Option<Strategy>; 5]> {
         let c = self.0.lock().unwrap();
         let get = |id: Option<i64>| -> Result<Option<Strategy>> {
             Ok(match id {
@@ -701,7 +885,11 @@ impl Db {
         let d: Option<(Option<i64>, Option<i64>, Option<i64>)> = c
             .query_row("SELECT owner, group_id, strategy FROM devices WHERE id=?1", [device], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
-        let Some((owner, dgroup, dstrategy)) = d else { return Ok([get(def)?, None, None, None]) };
+        let Some((owner, dgroup, dstrategy)) = d else { return Ok([get(def)?, None, None, None, None]) };
+        let user_strategy: Option<i64> = match owner {
+            Some(o) => c.query_row("SELECT strategy FROM users WHERE id=?1", [o], |r| r.get(0)).optional()?.flatten(),
+            None => None,
+        };
         let ug_strategy: Option<i64> = match owner {
             Some(o) => c
                 .query_row(
@@ -721,7 +909,7 @@ impl Db {
             )
             .optional()?
             .flatten();
-        Ok([get(def)?, get(ug_strategy)?, get(dg_strategy)?, get(dstrategy)?])
+        Ok([get(def)?, get(ug_strategy)?, get(dg_strategy)?, get(user_strategy)?, get(dstrategy)?])
     }
 
     /// The effective strategy of a device (see `access::layer`).
@@ -757,12 +945,23 @@ impl Db {
         Ok(rows)
     }
 
+    /// A shared (not personal) address book by name, ignoring case.
+    pub fn shared_book_by_name(&self, name: &str) -> Result<Option<BookRow>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row(
+            &format!("SELECT {BOOK_COLS} FROM books b LEFT JOIN users u ON u.id=b.owner WHERE b.personal=0 AND lower(b.name)=lower(?1) ORDER BY b.id LIMIT 1"),
+            [name],
+            book_row,
+        )
+        .optional()?)
+    }
+
     pub fn book_shares(&self, book: i64) -> Result<Vec<Share>> {
         let c = self.0.lock().unwrap();
         let mut stmt = c.prepare(
             "SELECT s.id, s.book, s.kind, s.target,
-               CASE s.kind WHEN 'user' THEN (SELECT name FROM users WHERE id=s.target) ELSE (SELECT name FROM user_groups WHERE id=s.target) END,
-               s.write FROM book_shares s WHERE s.book=?1 ORDER BY s.kind DESC, s.id",
+               CASE s.kind WHEN 'user' THEN (SELECT name FROM users WHERE id=s.target) WHEN 'group' THEN (SELECT name FROM user_groups WHERE id=s.target) ELSE 'Everyone' END,
+               s.write FROM book_shares s WHERE s.book=?1 ORDER BY s.kind='everyone' DESC, s.kind DESC, s.id",
         )?;
         let rows = stmt.query_map([book], share_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
@@ -774,7 +973,7 @@ impl Db {
             Some(g) => g,
             None => self.default_user_group()?,
         };
-        let shares: Vec<(ShareTo, bool)> = self.book_shares(b.id)?.iter().map(|s| (s.to(), s.write)).collect();
+        let shares: Vec<(ShareTo, access::BookRight)> = self.book_shares(b.id)?.iter().map(|s| (s.to(), s.right())).collect();
         Ok(access::book_right(u.id, u.is_admin(), group, b.owner, b.personal, &shares))
     }
 
@@ -800,17 +999,19 @@ impl Db {
         Ok(())
     }
 
-    /// Share with a user or group (or change the right of an existing share).
-    pub fn put_share(&self, book: i64, to: ShareTo, write: bool) -> Result<()> {
+    /// Share with a user, a group or everyone (or change the right of an
+    /// existing share).
+    pub fn put_share(&self, book: i64, to: ShareTo, right: access::BookRight) -> Result<()> {
         let c = self.0.lock().unwrap();
         let (kind, t) = match to {
             ShareTo::User(u) => ("user", u),
             ShareTo::Group(g) => ("group", g),
+            ShareTo::Everyone => ("everyone", 0),
         };
         c.execute(
             "INSERT INTO book_shares (book, kind, target, write) VALUES (?1,?2,?3,?4)
              ON CONFLICT (book, kind, target) DO UPDATE SET write=excluded.write",
-            params![book, kind, t, write as i64],
+            params![book, kind, t, right.level()],
         )?;
         Ok(())
     }
@@ -822,29 +1023,75 @@ impl Db {
 
     pub fn book_content(&self, id: i64) -> Result<Book> {
         let c = self.0.lock().unwrap();
-        let tags: String = c.query_row("SELECT tags FROM books WHERE id=?1", [id], |r| r.get(0)).optional()?.unwrap_or_default();
-        let mut stmt = c.prepare("SELECT peer, alias, tags, note FROM book_entries WHERE book=?1 ORDER BY pos, rowid")?;
+        let (tags, colors, password): (String, String, String) = c
+            .query_row("SELECT tags, tag_colors, password FROM books WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?
+            .unwrap_or_default();
+        let mut stmt = c.prepare("SELECT peer, alias, tags, note, password FROM book_entries WHERE book=?1 AND deleted IS NULL ORDER BY pos, rowid")?;
         let entries = stmt
-            .query_map([id], |r| Ok(BookEntry { id: r.get(0)?, alias: r.get(1)?, tags: tags_of(&r.get::<_, String>(2)?), note: r.get(3)? }))?
+            .query_map([id], |r| {
+                Ok(BookEntry { id: r.get(0)?, alias: r.get(1)?, tags: tags_of(&r.get::<_, String>(2)?), note: r.get(3)?, password: r.get(4)? })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Book { tags: tags_of(&tags), entries })
+        Ok(Book { tags: tags_of(&tags), entries, colors: serde_json::from_str(&colors).unwrap_or_default(), password })
     }
 
-    /// Replace a book's contents; returns its new revision.
+    /// Replace a book's contents; returns its new revision. Computers that
+    /// are no longer in it go to its recycle bin.
     pub fn save_book(&self, id: i64, b: &Book) -> Result<i64> {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
-        tx.execute("UPDATE books SET tags=?2, rev=rev+1 WHERE id=?1", params![id, serde_json::to_string(&b.tags)?])?;
-        tx.execute("DELETE FROM book_entries WHERE book=?1", [id])?;
+        let now = crate::now() as i64;
+        tx.execute(
+            "UPDATE books SET tags=?2, tag_colors=?3, password=?4, rev=rev+1 WHERE id=?1",
+            params![id, serde_json::to_string(&b.tags)?, serde_json::to_string(&b.colors)?, b.password],
+        )?;
+        tx.execute("UPDATE book_entries SET deleted=?2 WHERE book=?1 AND deleted IS NULL", params![id, now])?;
         for (i, e) in b.entries.iter().enumerate() {
             tx.execute(
-                "INSERT OR REPLACE INTO book_entries (book, peer, alias, tags, note, pos) VALUES (?1,?2,?3,?4,?5,?6)",
-                params![id, e.id, e.alias, serde_json::to_string(&e.tags)?, e.note, i as i64],
+                "INSERT OR REPLACE INTO book_entries (book, peer, alias, tags, note, pos, password, deleted) VALUES (?1,?2,?3,?4,?5,?6,?7,NULL)",
+                params![id, e.id, e.alias, serde_json::to_string(&e.tags)?, e.note, i as i64, e.password],
             )?;
         }
+        tx.execute("DELETE FROM book_entries WHERE book=?1 AND deleted IS NOT NULL AND deleted < ?2", params![id, now - BIN_DAYS * 86400])?;
         let rev: i64 = tx.query_row("SELECT rev FROM books WHERE id=?1", [id], |r| r.get(0))?;
         tx.commit()?;
         Ok(rev)
+    }
+
+    /// The computers in a book's recycle bin, newest first.
+    pub fn book_bin(&self, id: i64) -> Result<Vec<BinEntry>> {
+        let c = self.0.lock().unwrap();
+        let mut stmt = c.prepare(
+            "SELECT peer, alias, deleted FROM book_entries WHERE book=?1 AND deleted IS NOT NULL AND deleted >= ?2 ORDER BY deleted DESC, peer",
+        )?;
+        let cutoff = crate::now() as i64 - BIN_DAYS * 86400;
+        let rows = stmt.query_map(params![id, cutoff], |r| Ok(BinEntry { peer: r.get(0)?, alias: r.get(1)?, deleted: r.get(2)? }))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Put a computer back from the bin (at the end of the book); returns
+    /// the new revision, or None if it isn't in the bin.
+    pub fn restore_from_bin(&self, id: i64, peer: &str) -> Result<Option<i64>> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        let pos: i64 = tx.query_row("SELECT COALESCE(MAX(pos), -1) + 1 FROM book_entries WHERE book=?1 AND deleted IS NULL", [id], |r| r.get(0))?;
+        if tx.execute("UPDATE book_entries SET deleted=NULL, pos=?3 WHERE book=?1 AND peer=?2 AND deleted IS NOT NULL", params![id, peer, pos])? == 0 {
+            return Ok(None);
+        }
+        tx.execute("UPDATE books SET rev=rev+1 WHERE id=?1", [id])?;
+        let rev: i64 = tx.query_row("SELECT rev FROM books WHERE id=?1", [id], |r| r.get(0))?;
+        tx.commit()?;
+        Ok(Some(rev))
+    }
+
+    /// Delete computers from the bin for good: one, or all of them.
+    pub fn purge_bin(&self, id: i64, peer: Option<&str>) -> Result<usize> {
+        let c = self.0.lock().unwrap();
+        Ok(match peer {
+            Some(p) => c.execute("DELETE FROM book_entries WHERE book=?1 AND peer=?2 AND deleted IS NOT NULL", params![id, p])?,
+            None => c.execute("DELETE FROM book_entries WHERE book=?1 AND deleted IS NOT NULL", [id])?,
+        })
     }
 
     /// Users who can read a book (to tell their apps it changed).
@@ -855,7 +1102,8 @@ impl Db {
             "SELECT owner FROM books WHERE id=?1
              UNION SELECT id FROM users WHERE role='admin' AND (SELECT personal FROM books WHERE id=?1)=0
              UNION SELECT target FROM book_shares WHERE book=?1 AND kind='user'
-             UNION SELECT u.id FROM users u JOIN book_shares s ON s.book=?1 AND s.kind='group' AND s.target=COALESCE(u.group_id, ?2)",
+             UNION SELECT u.id FROM users u JOIN book_shares s ON s.book=?1 AND s.kind='group' AND s.target=COALESCE(u.group_id, ?2)
+             UNION SELECT u.id FROM users u JOIN book_shares s ON s.book=?1 AND s.kind='everyone'",
         )?;
         let rows = stmt.query_map(params![id, def], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
         Ok(rows)
@@ -874,7 +1122,7 @@ mod tests {
         let bob = db.create_user("bob", "h", UserRole::User, false).unwrap();
         let def_ug = db.default_user_group().unwrap();
         let def_dg = db.default_device_group().unwrap();
-        assert_eq!(db.roles().unwrap().len(), 3);
+        assert_eq!(db.roles().unwrap().len(), 2, "Default and Not Logged");
         let support = db.create_group(false, "Support", "").unwrap();
         assert!(db.create_group(false, "support", "").is_err(), "names are unique, any case");
         let servers = db.create_group(true, "Servers", "").unwrap();
@@ -887,18 +1135,41 @@ mod tests {
         // Bob in Support with a rule to Servers.
         db.set_users_group(&[bob], Some(support)).unwrap();
         db.set_devices_group(std::slice::from_ref(&dev), Some(servers)).unwrap();
-        let view = db.roles().unwrap().into_iter().find(|r| r.name == "View only").unwrap();
-        db.put_rule(support, Target::DeviceGroup(servers), view.id).unwrap();
-        db.put_rule(support, Target::DeviceGroup(servers), view.id).unwrap();
+        let def_role = db.reserved_role("default").unwrap().unwrap();
+        db.put_rule(support, Target::DeviceGroup(servers), def_role.id).unwrap();
+        db.put_rule(support, Target::DeviceGroup(servers), def_role.id).unwrap();
         assert_eq!(db.rules().unwrap().len(), 1, "the same rule twice is one rule");
         let f = db.access_facts(Some(bob), &dev).unwrap().unwrap();
         assert_eq!(f.who.as_ref().unwrap().group, support);
         assert!(f.dev.managed());
         match access::decide(f.who.as_ref(), &f.dev, false, true, &f.grants) {
-            access::Decision::Allow { perms, granted, .. } => assert!(granted && perms == view.perms),
+            access::Decision::Allow { perms, granted, .. } => assert!(granted && perms == Permissions::ALL, "rules only grant access"),
             d => panic!("{d:?}"),
         }
-        assert!(db.role_uses(view.id).unwrap() == 1);
+        // Control roles: Bob gets Default until he has one of his own.
+        assert_eq!(db.control_role(Some(bob)).unwrap(), (Permissions::ALL, Permissions::NONE));
+        let mut states = BTreeMap::new();
+        states.insert("file_transfer".to_string(), RoleState::Disable);
+        states.insert("clipboard".to_string(), RoleState::Enable);
+        let (p, force) = Role::from_states(&states).unwrap();
+        let helpdesk = db.create_role("Helpdesk", &p, &force, true).unwrap();
+        db.set_users_role(&[bob], Some(helpdesk)).unwrap();
+        let (p2, f2) = db.control_role(Some(bob)).unwrap();
+        assert!(!p2.file_transfer && p2.input && f2.clipboard && !f2.input);
+        let r = db.role(helpdesk).unwrap().unwrap();
+        assert_eq!((r.state("file_transfer"), r.state("clipboard"), r.state("input")), (RoleState::Disable, RoleState::Enable, RoleState::Client));
+        assert_eq!(db.role_uses(helpdesk).unwrap(), 1);
+        // A role that's off falls back to Default; Not Logged is for nobody logged in.
+        db.update_role(helpdesk, "Helpdesk", &p, &force, false).unwrap();
+        assert_eq!(db.control_role(Some(bob)).unwrap().0, Permissions::ALL);
+        let nl = db.reserved_role("not_logged").unwrap().unwrap();
+        db.update_role(nl.id, &nl.name, &Permissions { view: true, ..Permissions::NONE }, &Permissions::NONE, true).unwrap();
+        assert!(!db.control_role(None).unwrap().0.input);
+        db.delete_role(helpdesk).unwrap();
+        db.delete_role(def_role.id).unwrap();
+        assert!(db.reserved_role("default").unwrap().is_some(), "reserved roles stay");
+        // Per-user strategy sits between the device group's and the device's.
+        db.set_users_strategy(&[bob], None).unwrap();
         // Deleting the device group moves the device back and drops the rule.
         db.delete_group(true, servers).unwrap();
         assert_eq!(db.device(&dev).unwrap().unwrap().group, None);
@@ -935,6 +1206,12 @@ mod tests {
         db.delete_strategy(s_dev).unwrap();
         assert_eq!(db.device(&dev).unwrap().unwrap().strategy, None);
         assert_eq!(db.effective_strategy(&dev).unwrap().max_fps, None);
+        let s_user = db.create_strategy("Bob's", &s(|x| { x.max_fps = Some(20); x.require_login = Some(true); })).unwrap();
+        db.set_users_strategy(&[bob], Some(s_user)).unwrap();
+        let e = db.effective_strategy(&dev).unwrap();
+        assert_eq!((e.max_fps, e.require_login), (Some(20), Some(true)), "the owner's strategy wins over the device group's");
+        db.delete_strategy(s_user).unwrap();
+        assert_eq!(db.user_strategy(bob).unwrap(), None);
 
         // Books: personal is made once; shares decide who reads.
         let p = db.personal_book(bob).unwrap();
@@ -943,24 +1220,41 @@ mod tests {
         let bob_u = db.user(bob).unwrap().unwrap();
         let b = db.book(shared).unwrap().unwrap();
         assert_eq!(db.book_right(&bob_u, &b).unwrap(), None);
-        db.put_share(shared, ShareTo::Group(support), false).unwrap();
+        db.put_share(shared, ShareTo::Group(support), access::BookRight::Read).unwrap();
         assert_eq!(db.book_right(&bob_u, &b).unwrap(), Some(access::BookRight::Read));
-        db.put_share(shared, ShareTo::User(bob), true).unwrap();
+        db.put_share(shared, ShareTo::User(bob), access::BookRight::Write).unwrap();
         assert_eq!(db.book_right(&bob_u, &b).unwrap(), Some(access::BookRight::Write));
         let mut readers = db.book_readers(shared).unwrap();
         readers.sort();
         assert_eq!(readers, vec![admin, bob]);
         assert_eq!(db.book_readers(p).unwrap(), vec![bob], "admins don't read personal books");
         let mut book = Book::default();
-        book.apply(&tether_proto::book::BookOp::Upsert(BookEntry { id: "123456789".into(), alias: "A".into(), tags: vec!["x".into()], note: String::new() })).unwrap();
+        book.apply(&tether_proto::book::BookOp::Upsert(BookEntry { id: "123456789".into(), alias: "A".into(), tags: vec!["x".into()], ..Default::default() })).unwrap();
         let rev = db.save_book(shared, &book).unwrap();
         assert!(rev > b.rev);
         assert_eq!(db.book_content(shared).unwrap(), book);
+        // Removing a computer puts it in the recycle bin, and it comes back.
+        book.apply(&tether_proto::book::BookOp::Remove("123456789".into())).unwrap();
+        db.save_book(shared, &book).unwrap();
+        assert!(db.book_content(shared).unwrap().entries.is_empty());
+        assert_eq!(db.book(shared).unwrap().unwrap().entries, 0);
+        assert_eq!(db.book_bin(shared).unwrap().len(), 1);
+        assert!(db.restore_from_bin(shared, "123456789").unwrap().is_some());
+        assert_eq!(db.book_content(shared).unwrap().entries.len(), 1);
+        assert!(db.book_bin(shared).unwrap().is_empty());
+        db.save_book(shared, &Book::default()).unwrap();
+        assert_eq!(db.purge_bin(shared, None).unwrap(), 1);
+        assert!(db.restore_from_bin(shared, "123456789").unwrap().is_none());
+        // A share to everyone reaches every user.
+        let carol = db.create_user("carol", "h", UserRole::User, false).unwrap();
+        db.put_share(shared, ShareTo::Everyone, access::BookRight::Manage).unwrap();
+        assert!(db.book_readers(shared).unwrap().contains(&carol));
+        assert_eq!(db.book_right(&db.user(carol).unwrap().unwrap(), &b).unwrap(), Some(access::BookRight::Manage));
         // Deleting bob removes his personal book and his user shares.
         db.delete_user(bob).unwrap();
         assert!(db.book(p).unwrap().is_none());
-        assert_eq!(db.book_shares(shared).unwrap().len(), 1);
+        assert_eq!(db.book_shares(shared).unwrap().len(), 2);
         db.delete_group(false, support).unwrap();
-        assert!(db.book_shares(shared).unwrap().is_empty());
+        assert_eq!(db.book_shares(shared).unwrap().len(), 1, "only the share to everyone is left");
     }
 }

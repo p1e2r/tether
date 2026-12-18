@@ -97,6 +97,16 @@ jobs:
           tar czf dist/$srv.tar.gz $srv
       - name: Debian package
         run: cargo xtask deb "$VERSION" target/release/tether dist
+      - name: RPM package
+        run: |
+          sudo apt-get install -y --no-install-recommends rpm
+          cargo xtask rpm "$VERSION" target/release/tether dist
+      - name: AppImage
+        run: |
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          APPIMAGETOOL=$PWD/appimagetool APPIMAGE_EXTRACT_AND_RUN=1 cargo xtask appimage "$VERSION" target/release/tether dist
+          rm appimagetool
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -175,6 +185,19 @@ jobs:
           if ($p.ExitCode -ne 0) { "uninstall exited with $($p.ExitCode)"; exit 1 }
           Start-Sleep -Seconds 5
           if (Test-Path "$dir\tether.exe") { "tether.exe is still in $dir"; exit 1 }
+          # The MSI for deploying to many computers: build it, install it
+          # without the service, check, then remove it.
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo xtask msi $env:VERSION target\release\tether.exe dist
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $msi = (Resolve-Path "dist\tether-$env:VERSION-windows-x86_64.msi").Path
+          $p = Start-Process msiexec -ArgumentList "/i", "`"$msi`"", "/qn", "SERVICE=0", "/l*v", "msi-install.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content msi-install.log -Tail 40; "msiexec /i exited with $($p.ExitCode)"; exit 1 }
+          if (-not (Test-Path "$env:ProgramFiles\Tether\tether.exe")) { "the MSI didn't install tether.exe"; exit 1 }
+          $p = Start-Process msiexec -ArgumentList "/x", "`"$msi`"", "/qn" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { "msiexec /x exited with $($p.ExitCode)"; exit 1 }
+          if (Test-Path "$env:ProgramFiles\Tether\tether.exe") { "tether.exe is still there after removing the MSI"; exit 1 }
           $zip = "tether-$env:VERSION-windows-x86_64"
           New-Item -ItemType Directory -Force $zip | Out-Null
           Copy-Item target\release\tether.exe, LICENSE, README.md $zip

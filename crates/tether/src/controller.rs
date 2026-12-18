@@ -49,6 +49,13 @@ pub enum Event {
     /// The other computer wants a password. `waiting` means the person there
     /// was also asked to click Accept. `error` is set after a wrong try.
     NeedPassword { waiting: bool, error: Option<String> },
+    /// The right password went in, and the other computer also wants a code
+    /// from an authenticator app. `error` is set after a wrong code.
+    NeedCode { error: Option<String> },
+    /// The other computer (Linux, no desktop running) wants a Linux account
+    /// to sign in to and start a desktop. Send "user\npassword" on
+    /// `Handle::password`.
+    NeedLinuxLogin { error: Option<String> },
     /// The person at the other computer changed what this session may do.
     Perms(Permissions),
     /// A port forward started listening (`bound` is the local port) or failed.
@@ -77,6 +84,9 @@ pub enum Event {
     Term(Vec<u8>),
     /// The shell over there ended, or couldn't start (why).
     TermExit { code: Option<i32>, error: Option<String> },
+    /// A document from the other computer's remote printer was printed here
+    /// (and kept at `file`), or why not.
+    Printed { file: Option<PathBuf>, error: Option<String> },
     Closed(String),
 }
 
@@ -96,10 +106,24 @@ pub enum TunnelCmd {
     Remove(u16),
 }
 
+/// Where the password being tried came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tried {
+    /// Given when the session started.
+    Given,
+    /// Remembered for this computer.
+    Saved,
+    /// The default connection password.
+    Default,
+    /// Typed in the password box.
+    Typed { remember: bool },
+}
+
 pub struct Handle {
     pub to_host: mpsc::UnboundedSender<Msg>,
-    /// Passwords typed after `Event::NeedPassword`.
-    pub password: mpsc::UnboundedSender<String>,
+    /// Passwords typed after `Event::NeedPassword`, and whether to
+    /// remember them for this computer.
+    pub password: mpsc::UnboundedSender<(String, bool)>,
     pub files: mpsc::UnboundedSender<FileCmd>,
     pub tunnels: mpsc::UnboundedSender<TunnelCmd>,
     /// Start (true) or stop recording this session.
@@ -152,7 +176,7 @@ async fn run(
     mut cmd_rx: mpsc::UnboundedReceiver<Msg>,
     mut file_rx: mpsc::UnboundedReceiver<FileCmd>,
     mut tun_rx: mpsc::UnboundedReceiver<TunnelCmd>,
-    mut pw_rx: mpsc::UnboundedReceiver<String>,
+    mut pw_rx: mpsc::UnboundedReceiver<(String, bool)>,
     mut rec_rx: mpsc::UnboundedReceiver<bool>,
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<String> {
@@ -225,11 +249,27 @@ async fn run(
         _ => bail!("the other side hung up"),
     };
     let hash = e.handshake_hash;
-    let proof = |pw: &str| Msg::Auth { proof: Some(crypto::password_proof(&crypto::password_verifier(&salt, pw.trim()), &hash).to_vec()), ask_approval: false };
+    let proof = |v: &[u8; 32]| Msg::Auth { proof: Some(crypto::password_proof(v, &hash).to_vec()), ask_approval: false };
+    let verifier = |pw: &str| crypto::password_verifier(&salt, pw.trim());
+    // The password to try first: the one given, else the one remembered
+    // for this computer (its verifier for this salt, never the password
+    // itself), else the default connection password. Only one goes without
+    // asking, so a wrong one costs a single try.
     let pw = password.trim();
-    if !pw.is_empty() && pw_ok {
-        e.tx.send(&proof(pw)).await?;
+    let saved = cfg.peers.get(&target).and_then(|p| p.saved_pw.as_ref()).filter(|s| s.salt == salt).and_then(|s| <[u8; 32]>::try_from(s.verifier.as_slice()).ok());
+    let mut trying = if !pw.is_empty() {
+        Some((verifier(pw), Tried::Given))
+    } else if let Some(v) = saved {
+        Some((v, Tried::Saved))
+    } else if !cfg.default_password.trim().is_empty() {
+        Some((verifier(&cfg.default_password), Tried::Default))
     } else {
+        None
+    };
+    if let (Some((v, _)), true) = (&trying, pw_ok) {
+        e.tx.send(&proof(v)).await?;
+    } else {
+        trying = None;
         if approval {
             e.tx.send(&Msg::Auth { proof: None, ask_approval: true }).await?;
             emit(Event::Status("Waiting for the other person to accept…".into()));
@@ -241,20 +281,53 @@ async fn run(
         }
     }
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(130);
+    let mut want_code = false;
+    let mut want_login = false;
     let (perms, displays, host_info) = loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => bail!("the other computer did not answer"),
-            Some(p) = pw_rx.recv(), if pw_ok => {
-                e.tx.send(&proof(&p)).await?;
+            Some((p, remember)) = pw_rx.recv(), if pw_ok || want_login => {
+                if want_login {
+                    let (user, password) = p.split_once('\n').unwrap_or((p.as_str(), ""));
+                    e.tx.send(&Msg::LinuxLogin { user: user.trim().to_string(), password: password.to_string() }).await?;
+                    emit(Event::Status("Starting the desktop on the other computer…".into()));
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+                    continue;
+                }
+                if want_code {
+                    // Here the box held a code and the tick means "trust this device".
+                    e.tx.send(&Msg::TwoFactorCode { code: p.trim().to_string(), trust: remember }).await?;
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+                    continue;
+                }
+                let v = verifier(&p);
+                e.tx.send(&proof(&v)).await?;
+                trying = Some((v, Tried::Typed { remember }));
                 deadline = tokio::time::Instant::now() + Duration::from_secs(130);
             }
             m = e.rx.recv() => match m? {
                 Some(Msg::AuthResult { ok: true, perms, displays, info, .. }) => break (perms, displays, info),
+                Some(Msg::LinuxLoginNeeded { error }) => {
+                    want_login = true;
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+                    emit(Event::NeedLinuxLogin { error });
+                }
+                Some(Msg::TwoFactor { wrong }) => {
+                    want_code = true;
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+                    emit(Event::NeedCode { error: wrong.then(|| "Wrong code".into()) });
+                }
                 Some(Msg::AuthResult { ok: false, reason, .. }) => {
                     let reason = reason.unwrap_or_else(|| "access denied".into());
                     // The host keeps the door open for another try.
                     if reason == "wrong password" && pw_ok {
-                        emit(Event::NeedPassword { waiting: approval, error: Some("Wrong password".into()) });
+                        // A remembered password that no longer works is forgotten.
+                        let tried = trying.take().map(|(_, t)| t);
+                        if tried == Some(Tried::Saved) {
+                            core.update_cfg(|c| if let Some(p) = c.peers.get_mut(&target) { p.saved_pw = None });
+                        }
+                        let typed = matches!(tried, Some(Tried::Given | Tried::Typed { .. }));
+                        emit(Event::NeedPassword { waiting: approval, error: typed.then(|| "Wrong password".into()) });
                     } else {
                         bail!("{reason}");
                     }
@@ -265,7 +338,14 @@ async fn run(
         }
     };
     info!("connected to {target}");
-    core.update_cfg(|c| c.remember_peer(&target, host_info.as_ref()));
+    let remember = matches!(trying, Some((_, Tried::Typed { remember: true })));
+    let verifier_used = trying.map(|(v, _)| v);
+    core.update_cfg(|c| {
+        c.remember_peer(&target, host_info.as_ref());
+        if let (true, Some(v), Some(p)) = (remember, verifier_used, c.peers.get_mut(&target)) {
+            p.saved_pw = Some(crate::config::SavedPassword { salt: salt.clone(), verifier: v.to_vec() });
+        }
+    });
     emit(Event::Connected { displays, perms, info: host_info, fingerprint: fp, key_changed, session: server_session });
 
     let mut tx = e.tx;
@@ -591,6 +671,10 @@ async fn run(
                     Msg::Chat(t) => emit(Event::Chat(t)),
                     Msg::TermData(d) => emit(Event::Term(d)),
                     Msg::TermExit { code, error } => emit(Event::TermExit { code, error }),
+                    Msg::PrintJob { name, data } => match tokio::task::spawn_blocking(move || crate::printer::print(&name, &data)).await? {
+                        Ok(f) => emit(Event::Printed { file: Some(f), error: None }),
+                        Err(e) => emit(Event::Printed { file: None, error: Some(format!("{e:#}")) }),
+                    },
                     Msg::Perms(p) => emit(Event::Perms(p)),
                     m @ (Msg::RootsList { .. } | Msg::DirEntries { .. } | Msg::FsOk { .. } | Msg::FsError { .. }) => emit(Event::Fs(m)),
                     Msg::FileError { xfer, msg } => {

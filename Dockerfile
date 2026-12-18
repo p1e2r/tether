@@ -16,15 +16,21 @@ COPY crates ./crates
 RUN sed -i 's#members = .*#members = ["crates/tether-proto", "crates/tether-web", "crates/tether-console", "crates/xtask"]#' Cargo.toml \
  && cargo run -q -p xtask -- web /web
 
-FROM debian:bookworm-slim
-# CA roots for outbound TLS (sign-in providers later), taken from the build image.
-COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-RUN useradd -r -u 10001 -d /data tether && mkdir -p /data && chown tether /data
+# An empty /data owned by the server's user, for the final image (it has no
+# shell to make one).
+FROM debian:bookworm-slim AS data
+RUN mkdir -p /data && chown 10001:10001 /data && chmod 700 /data
+
+# Distroless: glibc, CA roots and nothing else (no shell or package manager),
+# about 50 MB smaller than debian-slim. User 10001 as before, so existing
+# data volumes keep working.
+FROM gcr.io/distroless/cc-debian12
+COPY --from=data --chown=10001:10001 /data /data
 COPY --from=build /src/target/release/tetherd /usr/local/bin/tetherd
 COPY --from=web /web /usr/share/tether/web
-USER tether
+USER 10001:10001
 ENV TETHER_DATA=/data TETHER_BIND=0.0.0.0:21800
 VOLUME /data
 EXPOSE 21800 21800/udp
-HEALTHCHECK --interval=30s --timeout=3s CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/21800"]
+HEALTHCHECK --interval=30s --timeout=3s CMD ["/usr/local/bin/tetherd", "health"]
 ENTRYPOINT ["/usr/local/bin/tetherd"]

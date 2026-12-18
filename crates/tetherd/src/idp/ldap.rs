@@ -31,6 +31,9 @@ pub struct Config {
     pub bind_password: String,
     /// Where users are searched for.
     pub base_dn: String,
+    /// `subtree` (the search base and everything under it) or `one` (only
+    /// the entries directly under the search base).
+    pub scope: String,
     /// `{username}` is replaced by the (escaped) username.
     pub filter: String,
     /// Attributes for the full name and the email address.
@@ -50,6 +53,7 @@ impl Default for Config {
             bind_dn: String::new(),
             bind_password: String::new(),
             base_dn: String::new(),
+            scope: "subtree".into(),
             filter: "(&(objectClass=person)(uid={username}))".into(),
             attr_name: "cn".into(),
             attr_email: "mail".into(),
@@ -59,6 +63,11 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The search scope for user lookups (subtree unless set to one level).
+    pub fn search_scope(&self) -> Scope {
+        if self.scope == "one" { Scope::OneLevel } else { Scope::Subtree }
+    }
+
     /// A problem that stops these settings from working, if any.
     pub fn problem(&self) -> Option<&'static str> {
         let u = self.url.trim().to_ascii_lowercase();
@@ -70,6 +79,9 @@ impl Config {
         }
         if self.base_dn.trim().is_empty() {
             return Some("Set where users are searched for (the search base)");
+        }
+        if !matches!(self.scope.as_str(), "subtree" | "one") {
+            return Some("Pick how deep users are searched for");
         }
         if !self.filter.contains("{username}") {
             return Some("The filter must contain {username}");
@@ -190,7 +202,7 @@ pub async fn authenticate(cfg: &Config, username: &str, password: &str) -> Resul
     }
     let (rs, _) = ldap
         .with_timeout(t)
-        .search(cfg.base_dn.trim(), Scope::Subtree, &filter, attrs)
+        .search(cfg.base_dn.trim(), cfg.search_scope(), &filter, attrs)
         .await
         .and_then(|r| r.success())
         .map_err(|e| server("the user search failed", e))?;
@@ -242,7 +254,7 @@ pub async fn test(cfg: &Config, username: &str) -> Result<String, String> {
     } else {
         let filter = user_filter(&cfg.filter, username.trim());
         ldap.with_timeout(t)
-            .search(cfg.base_dn.trim(), Scope::Subtree, &filter, vec!["1.1"])
+            .search(cfg.base_dn.trim(), cfg.search_scope(), &filter, vec!["1.1"])
             .await
             .and_then(|r| r.success())
             .map(|(rs, _)| match rs.len() {
@@ -290,6 +302,17 @@ mod tests {
         c.starttls = true;
         assert!(c.problem().is_some());
         c.starttls = false;
+        assert_eq!(c.search_scope(), Scope::Subtree, "subtree by default");
+        c.scope = "one".into();
+        assert_eq!(c.search_scope(), Scope::OneLevel);
+        assert!(c.problem().is_none());
+        c.scope = "base".into();
+        assert!(c.problem().is_some(), "only subtree or one level");
+        c.scope = "subtree".into();
+        // Settings saved before the scope existed read as subtree.
+        let old: Config = serde_json::from_str(r#"{"enabled":true,"url":"ldap://x","base_dn":"dc=x"}"#).unwrap();
+        assert_eq!(old.scope, "subtree");
+        assert_eq!(old.search_scope(), Scope::Subtree);
         c.filter = "(uid=*)".into();
         assert!(c.problem().is_some());
         // The bind password never goes into the stored JSON.

@@ -8,8 +8,15 @@
 //!   the wasm-bindgen command that matches Cargo.lock when it's missing.
 //! - `cargo xtask deb VERSION BIN OUT`: the app's Debian package, with its
 //!   dependencies read from the libraries the binary links (dpkg-shlibdeps).
+//! - `cargo xtask rpm VERSION BIN OUT`: the app's RPM package (rpmbuild
+//!   finds its library dependencies).
+//! - `cargo xtask appimage VERSION BIN OUT`: the app as an AppImage, built by
+//!   `appimagetool` (on the PATH, or `APPIMAGETOOL`).
 //! - `cargo xtask windows-installer VERSION EXE OUT`: the Windows installer
 //!   (crates/tether-setup) with `EXE` inside it, plus its uninstaller.
+//! - `cargo xtask msi VERSION EXE OUT`: the Windows Installer package for
+//!   deploying to many computers, built by WiX (`wix` on the PATH). It
+//!   installs for everyone and adds the service unless `SERVICE=0`.
 //!
 //! Set `CARGO_LOCKED=--locked` to build with the exact Cargo.lock.
 
@@ -27,8 +34,11 @@ fn main() {
         ["web"] => web(&root().join("target/web")),
         ["web", out] => web(Path::new(out)),
         ["deb", version, bin, out] => deb(version, Path::new(bin), Path::new(out)),
+        ["rpm", version, bin, out] => rpm(version, Path::new(bin), Path::new(out)),
+        ["appimage", version, bin, out] => appimage(version, Path::new(bin), Path::new(out)),
         ["windows-installer", version, exe, out] => windows_installer(version, Path::new(exe), Path::new(out)),
-        _ => Err("usage: cargo xtask web [OUT] | deb VERSION BIN OUT | windows-installer VERSION EXE OUT".into()),
+        ["msi", version, exe, out] => msi(version, Path::new(exe), Path::new(out)),
+        _ => Err("usage: cargo xtask web [OUT] | deb|rpm|appimage VERSION BIN OUT | windows-installer|msi VERSION EXE OUT".into()),
     };
     if let Err(e) = done {
         eprintln!("xtask: {e}");
@@ -162,18 +172,42 @@ fn dir_size(path: &Path) -> u64 {
     }
 }
 
-fn deb(version: &str, bin: &Path, out: &Path) -> Result {
-    let root = root();
-    let arch = output(Command::new("dpkg").arg("--print-architecture"))?.trim().to_string();
-    let work = env::temp_dir().join(format!("tether-deb-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&work);
-    let pkg = work.join(format!("tether_{version}_{arch}"));
-    for d in ["DEBIAN", "usr/bin", "usr/share/applications", "usr/share/doc/tether", "../debian"] {
-        fs::create_dir_all(pkg.join(d)).map_err(|e| e.to_string())?;
+/// The app's mark until it has a logo (the same as the tray icon): a white
+/// "T" on a rounded square in the Material primary color.
+const ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="256" height="256"><rect width="32" height="32" rx="7" fill="#6750a4"/><path d="M8 7h16v4h-6v14h-4V11H8z" fill="#fff"/></svg>
+"##;
+
+fn mkdirs(base: &Path, dirs: &[&str]) -> Result {
+    for d in dirs {
+        fs::create_dir_all(base.join(d)).map_err(|e| format!("can't make {}: {e}", base.join(d).display()))?;
     }
-    install(bin, &pkg.join("usr/bin/tether"), 0o755)?;
-    install(&root.join("packaging/linux/tether.desktop"), &pkg.join("usr/share/applications/tether.desktop"), 0o644)?;
-    install(&root.join("LICENSE"), &pkg.join("usr/share/doc/tether/copyright"), 0o644)?;
+    Ok(())
+}
+
+/// The app's files under `usr/` in `dir`, as Linux packages install them.
+fn linux_tree(bin: &Path, dir: &Path) -> Result {
+    let root = root();
+    mkdirs(dir, &["usr/bin", "usr/share/applications", "usr/share/doc/tether", "usr/share/icons/hicolor/scalable/apps"])?;
+    install(bin, &dir.join("usr/bin/tether"), 0o755)?;
+    install(&root.join("packaging/linux/tether.desktop"), &dir.join("usr/share/applications/tether.desktop"), 0o644)?;
+    install(&root.join("LICENSE"), &dir.join("usr/share/doc/tether/copyright"), 0o644)?;
+    write(&dir.join("usr/share/icons/hicolor/scalable/apps/tether.svg"), ICON_SVG)
+}
+
+/// A scratch folder for one package build, emptied first.
+fn scratch(name: &str) -> Result<PathBuf> {
+    let work = env::temp_dir().join(format!("tether-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    Ok(work)
+}
+
+fn deb(version: &str, bin: &Path, out: &Path) -> Result {
+    let arch = output(Command::new("dpkg").arg("--print-architecture"))?.trim().to_string();
+    let work = scratch("deb")?;
+    let pkg = work.join(format!("tether_{version}_{arch}"));
+    mkdirs(&pkg, &["DEBIAN", "../debian"])?;
+    linux_tree(bin, &pkg)?;
     // dpkg-shlibdeps wants a debian/control next to it.
     write(&work.join("debian/control"), "Source: tether\n")?;
     let shlibs = output(Command::new("dpkg-shlibdeps").current_dir(&work).arg("-O").arg(pkg.join("usr/bin/tether")))?;
@@ -200,6 +234,157 @@ Description: Remote desktop: share this screen or control another computer
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let file = out.join(format!("tether_{version}_{arch}.deb"));
     run(Command::new("dpkg-deb").args(["--root-owner-group", "--build"]).arg(&pkg).arg(&file))?;
+    let _ = fs::remove_dir_all(&work);
+    println!("{}", file.display());
+    Ok(())
+}
+
+fn rpm(version: &str, bin: &Path, out: &Path) -> Result {
+    if version.contains('-') {
+        return Err(format!("RPM versions can't have a dash: {version}"));
+    }
+    let work = scratch("rpm")?;
+    let tree = work.join("tree");
+    linux_tree(bin, &tree)?;
+    let spec = work.join("tether.spec");
+    write(
+        &spec,
+        &format!(
+            "Name: tether
+Version: {version}
+Release: 1
+Summary: Remote desktop: share this screen or control another computer
+License: MIT
+URL: https://github.com/p1e2r/tether
+%global debug_package %{{nil}}
+%global _build_id_links none
+%global __strip /bin/true
+
+%description
+Tether connects to other computers by ID through your own self-hosted
+server, with screen sharing, remote control, file transfer, chat and more.
+
+%install
+cp -a {tree}/usr %{{buildroot}}/
+
+%files
+/usr/bin/tether
+/usr/share/applications/tether.desktop
+/usr/share/icons/hicolor/scalable/apps/tether.svg
+%license /usr/share/doc/tether/copyright
+",
+            tree = tree.display()
+        ),
+    )?;
+    let rpms = work.join("rpms");
+    run(Command::new("rpmbuild")
+        .arg("-bb")
+        .arg("--define")
+        .arg(format!("_topdir {}", work.join("top").display()))
+        .arg("--define")
+        .arg(format!("_rpmdir {}", rpms.display()))
+        .arg("--define")
+        .arg("_build_name_fmt %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm")
+        .arg(&spec))?;
+    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let mut made = None;
+    for e in fs::read_dir(&rpms).map_err(|e| e.to_string())?.flatten() {
+        let to = out.join(e.file_name());
+        fs::copy(e.path(), &to).map_err(|e| e.to_string())?;
+        made = Some(to);
+    }
+    let file = made.ok_or("rpmbuild made no package")?;
+    let _ = fs::remove_dir_all(&work);
+    println!("{}", file.display());
+    Ok(())
+}
+
+fn appimage(version: &str, bin: &Path, out: &Path) -> Result {
+    let arch = std::env::consts::ARCH;
+    let work = scratch("appimage")?;
+    let app = work.join("Tether.AppDir");
+    linux_tree(bin, &app)?;
+    install(&root().join("packaging/linux/tether.desktop"), &app.join("tether.desktop"), 0o644)?;
+    write(&app.join("tether.svg"), ICON_SVG)?;
+    write(&app.join(".DirIcon"), ICON_SVG)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("usr/bin/tether", app.join("AppRun")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let file = out.join(format!("tether-{version}-linux-{arch}.AppImage"));
+    let tool = env::var_os("APPIMAGETOOL").unwrap_or_else(|| "appimagetool".into());
+    run(Command::new(tool).env("ARCH", arch).env("VERSION", version).arg("--no-appstream").arg(&app).arg(&file))?;
+    let _ = fs::remove_dir_all(&work);
+    println!("{}", file.display());
+    Ok(())
+}
+
+/// Escapes text for an XML attribute.
+fn xml(text: &str) -> String {
+    text.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// The MSI's WiX source. Its UpgradeCode never changes, so a newer MSI
+/// replaces an older one.
+fn wxs(version: &str, exe: &Path, license: &Path) -> String {
+    format!(
+        r#"<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Tether" Manufacturer="Tether" Version="{version}" UpgradeCode="6c1f4f2e-8d0a-4b8e-9a43-2f6f2b0c7e11" Scope="perMachine" Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Tether is already installed." Schedule="afterInstallInitialize" />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="SERVICE" Value="1" Secure="yes" />
+    <Property Id="DESKTOPSHORTCUT" Value="0" Secure="yes" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/p1e2r/tether" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Tether">
+        <Component Id="App">
+          <File Id="TetherExe" Source="{exe}" KeyPath="yes" />
+          <File Id="License" Name="LICENSE.txt" Source="{license}" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenu">
+        <Shortcut Id="StartShortcut" Name="Tether" Target="[INSTALLFOLDER]tether.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM" Key="Software\Tether\Installer" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="Desktop" Condition="DESKTOPSHORTCUT = &quot;1&quot;">
+        <Shortcut Id="DesktopShortcut" Name="Tether" Target="[INSTALLFOLDER]tether.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM" Key="Software\Tether\Installer" Name="Desktop" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <Feature Id="Main">
+      <ComponentRef Id="App" />
+      <ComponentRef Id="StartMenu" />
+      <ComponentRef Id="Desktop" />
+    </Feature>
+    <CustomAction Id="InstallService" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]tether.exe&quot; --install-service" Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="UninstallService" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]tether.exe&quot; --uninstall-service" Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="UninstallService" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="InstallService" After="InstallFiles" Condition="NOT REMOVE AND SERVICE = &quot;1&quot;" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>
+"#,
+        version = xml(version),
+        exe = xml(&exe.display().to_string()),
+        license = xml(&license.display().to_string()),
+    )
+}
+
+fn msi(version: &str, exe: &Path, out: &Path) -> Result {
+    if !version.split('.').all(|p| p.parse::<u16>().is_ok()) {
+        return Err(format!("MSI versions are numbers only, like 1.2.3: {version}"));
+    }
+    let exe = exe.canonicalize().map_err(|e| format!("{}: {e}", exe.display()))?;
+    let work = scratch("msi")?;
+    let source = work.join("tether.wxs");
+    write(&source, &wxs(version, &exe, &root().join("LICENSE")))?;
+    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let file = out.join(format!("tether-{version}-windows-x86_64.msi"));
+    run(Command::new("wix").args(["build", "-arch", "x64", "-o"]).arg(&file).arg(&source))?;
     let _ = fs::remove_dir_all(&work);
     println!("{}", file.display());
     Ok(())
@@ -242,6 +427,12 @@ fn windows_installer(version: &str, exe: &Path, out: &Path) -> Result {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn msi_source() {
+        let w = super::wxs("1.2.3", std::path::Path::new("C:\\a&b\\tether.exe"), std::path::Path::new("LICENSE"));
+        assert!(w.contains(r#"Version="1.2.3""#) && w.contains("a&amp;b"));
+    }
+
     #[test]
     fn reads_versions_from_cargo_lock() {
         assert!(super::locked_version("wasm-bindgen").unwrap().starts_with("0.2."));

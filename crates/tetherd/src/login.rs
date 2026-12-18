@@ -340,5 +340,127 @@ pub fn full(st: &AppState, username: &str, pw: &str, code_in: Option<&str>, ip: 
     }
 }
 
+// --- two-step verification expiry ----------------------------------------------------
+
+/// The setting: days after which an app's login has to pass the second step
+/// again (RustDesk Pro's "2FA expiry"). Not set: 180; 0: never.
+pub const TWOFA_EXPIRY_KEY: &str = "twofa_expiry_days";
+pub const TWOFA_EXPIRY_DEFAULT: u32 = 180;
+
+pub fn twofa_expiry_days(st: &AppState) -> u32 {
+    st.db.setting(TWOFA_EXPIRY_KEY).ok().flatten().and_then(|v| v.trim().parse().ok()).unwrap_or(TWOFA_EXPIRY_DEFAULT)
+}
+
+pub fn set_twofa_expiry_days(st: &AppState, days: u32) -> anyhow::Result<()> {
+    st.db.set_setting(TWOFA_EXPIRY_KEY, Some(&days.to_string()))
+}
+
+/// Does a password login of `user` ask for a second step now (an
+/// authenticator, or an emailed code they or the admin turned on)?
+pub fn has_second_step(st: &AppState, user: &User) -> bool {
+    user.has_2fa() || ((user.email_login || idp::email_login_required(st)) && user.email_verified && !user.email.is_empty())
+}
+
+/// A login made at `created` is past an expiry of `days` days (0: never) at `now`.
+pub fn second_step_expired(created: i64, now: i64, days: u32) -> bool {
+    days > 0 && now.saturating_sub(created) >= days as i64 * 86_400
+}
+
+/// An app's login (device-login token) of a user with two-step verification
+/// that is older than the expiry: the app has to log in again, code included.
+pub fn device_login_expired(st: &AppState, tok: &crate::db::Token, user: &User) -> bool {
+    tok.kind == crate::db::TokenKind::Device && has_second_step(st, user) && second_step_expired(tok.created, crate::now() as i64, twofa_expiry_days(st))
+}
+
+/// End an expired app login: delete the token, log the app out, audit it.
+pub fn end_expired_device_login(st: &AppState, tok: &crate::db::Token, user: &User) {
+    let _ = st.db.delete_token(tok.id);
+    if let Some(dev) = &tok.device_id {
+        if st.db.device(dev).ok().flatten().is_some_and(|d| d.owner == Some(tok.user_id)) {
+            let _ = st.db.set_device_owner(dev, None);
+        }
+    }
+    st.hub.drop_account(tok.user_id, Some(tok.id));
+    st.audit(NewAudit {
+        category: "console",
+        action: "device_login_expired".into(),
+        device_id: tok.device_id.clone().unwrap_or_default(),
+        user: user.name.clone(),
+        detail: format!("signed-in device \"{}\": two-step verification is asked again after {} days", tok.name, twofa_expiry_days(st)),
+        ..Default::default()
+    });
+}
+
+/// End every expired app login (run every hour, and at each app connection
+/// through `bind_account`). Returns how many ended.
+pub fn expire_device_logins(st: &AppState) -> usize {
+    let days = twofa_expiry_days(st);
+    if days == 0 {
+        return 0;
+    }
+    let before = crate::now() as i64 - days as i64 * 86_400;
+    let mut n = 0;
+    for tok in st.db.device_tokens_created_before(before).unwrap_or_default() {
+        let Some(user) = st.db.user(tok.user_id).ok().flatten() else { continue };
+        if device_login_expired(st, &tok, &user) {
+            end_expired_device_login(st, &tok, &user);
+            n += 1;
+        }
+    }
+    if n > 0 {
+        crate::rendezvous::push_strategies(st);
+    }
+    n
+}
+
 pub const MUST_2FA: &str = "Your admin requires two-step verification: log in to the web console once and set it up first";
 pub const MUST_CHANGE: &str = "Log in to the web console once and choose a new password first";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Role, TokenKind};
+
+    #[test]
+    fn second_step_expiry() {
+        let day = 86_400;
+        assert!(!second_step_expired(0, 179 * day, 180));
+        assert!(second_step_expired(0, 180 * day, 180));
+        assert!(!second_step_expired(0, 10_000 * day, 0), "0 is never");
+        assert!(!second_step_expired(100, 50, 1), "a clock that went back isn't an expiry");
+
+        let st = crate::test_state();
+        assert_eq!(twofa_expiry_days(&st), 180, "180 days unless set");
+        let ana = st.db.create_user("ana", &auth::hash_password(&auth::random_password()), Role::User, false).unwrap();
+        let bob = st.db.create_user("bob", &auth::hash_password(&auth::random_password()), Role::User, false).unwrap();
+        st.db.set_totp(ana, Some("JBSWY3DPEHPK3PXP"), 0, &[]).unwrap();
+        for (u, raw) in [(ana, "ana-old"), (ana, "ana-new"), (bob, "bob-old")] {
+            st.db.create_token(u, TokenKind::Device, raw, &auth::hash_token(raw), "", None, Some(raw)).unwrap();
+        }
+        st.db.create_token(ana, TokenKind::Api, "ci", &auth::hash_token("ana-ci"), "", None, None).unwrap();
+        // Make the "old" logins and the API token 200 days old.
+        let old = crate::now() as i64 - 200 * day;
+        st.db.0.lock().unwrap().execute("UPDATE tokens SET created=?1 WHERE name IN ('ana-old','bob-old','ci')", [old]).unwrap();
+
+        let (tok, user) = st.db.check_token(&auth::hash_token("ana-old"), TokenKind::Device).unwrap().unwrap();
+        assert!(device_login_expired(&st, &tok, &user), "200 days old, with an authenticator");
+        let (tok, user) = st.db.check_token(&auth::hash_token("bob-old"), TokenKind::Device).unwrap().unwrap();
+        assert!(!device_login_expired(&st, &tok, &user), "no second step, nothing to ask again");
+        // Turning it off keeps every login.
+        set_twofa_expiry_days(&st, 0).unwrap();
+        assert_eq!(expire_device_logins(&st), 0);
+        set_twofa_expiry_days(&st, 365).unwrap();
+        assert_eq!(expire_device_logins(&st), 0, "200 days is within 365");
+        set_twofa_expiry_days(&st, 180).unwrap();
+        assert_eq!(expire_device_logins(&st), 1);
+        assert!(st.db.check_token(&auth::hash_token("ana-old"), TokenKind::Device).unwrap().is_none(), "ended");
+        assert!(st.db.check_token(&auth::hash_token("ana-new"), TokenKind::Device).unwrap().is_some(), "a recent login stays");
+        assert!(st.db.check_token(&auth::hash_token("bob-old"), TokenKind::Device).unwrap().is_some());
+        assert!(st.db.check_token(&auth::hash_token("ana-ci"), TokenKind::Api).unwrap().is_some(), "API tokens have their own expiry");
+        // An emailed code counts as a second step too.
+        st.db.set_user_email(bob, "bob@example.com", true).unwrap();
+        crate::idp::set_email_login_required(&st, true).unwrap();
+        assert!(has_second_step(&st, &st.db.user(bob).unwrap().unwrap()));
+        assert_eq!(expire_device_logins(&st), 1);
+    }
+}

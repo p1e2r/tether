@@ -7,8 +7,15 @@
 //! tether service install [--system [--user <name>]] [--print] | uninstall | start | stop | status
 //!                                start the host with the system (systemd, launchd,
 //!                                Windows service)
+//! tether --install-service      the same as `service install --system` (also --silent-install;
+//!                                the Windows installer takes /S for a silent install);
+//!                                --uninstall-service removes it
 //! tether set-server <url>        e.g. wss://remote.example.com or ws://192.168.1.10:21800
-//! tether set-password <pw>       permanent password for unattended access ("" clears it)
+//! tether --export-config         print the server config as one line (Settings > Network > Export)
+//! tether --config <line>         take the server from such a line or a ws:// / wss:// address;
+//!                                --import-config <file> reads it from a file
+//! tether --get-id                print this computer's ID
+//! tether set-password <pw>       permanent password for unattended access ("" clears it; also --password)
 //! tether direct-access on|off    let the local network connect by IP address (port 21801)
 //! tether discover                list tether computers on the local network
 //! tether wake <id or MAC>        send a Wake-on-LAN signal
@@ -18,7 +25,7 @@
 //!                                (no provider: list them; --no-browser: just print the URL)
 //! tether logout                  log out of the account
 //! tether whoami                  show the server, this computer's ID and the account
-//! tether change-id <new id>      pick a new ID (6 to 16 letters, digits, - or _)
+//! tether change-id <new id>      pick a new ID (6 to 16 letters, digits, - or _; also --set-id)
 //! tether book [add <id or IP> [--name n] [--tag t]... | remove <id> | tag <id> <t,t>]
 //!                                list or change the address book
 //! tether books [<book> [add <id> [--name n] [--tag t]... | remove <id>]]
@@ -27,11 +34,13 @@
 //!                [--address-book b [--address-book-tag t]... [--address-book-alias a]] [--note n]
 //!                                file this computer on the server (mass deployment;
 //!                                RustDesk's --assign spellings work too)
-//! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
+//! tether connect <id or IP> --password <pw> [--code n] [--linux-user name] [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--note text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                [--forward local_port:host:port]... [--record] [--privacy] [--wait seconds]
-//!                [--action lock|restart|ctrl-alt-del] [--resolution WxH] [--terminal command] [--camera]
+//!                [--action lock|restart|ctrl-alt-del|block-input|elevate] [--resolution WxH] [--terminal command] [--camera]
 //!                                connect without a window (scripting, tunnels and tests)
+//! tether printer install | uninstall
+//!                                add or remove the remote printer (Windows, as administrator)
 //! tether recordings [export <file.tether-rec> [out.avi] [--fps n]]
 //!                                list session recordings, or turn one into a video
 //! ```
@@ -40,6 +49,7 @@
 
 mod actions;
 mod audio;
+mod blockinput;
 mod books;
 mod capture;
 mod clipboard;
@@ -47,7 +57,10 @@ mod config;
 mod controller;
 mod files;
 mod follow;
+#[cfg(target_os = "linux")]
+mod headless;
 mod core;
+mod desktop;
 mod host;
 mod hostlock;
 mod i18n;
@@ -55,6 +68,7 @@ mod input;
 mod lan;
 mod punch;
 mod video;
+mod printer;
 mod privacy;
 mod recording;
 mod resolution;
@@ -63,8 +77,11 @@ mod sso;
 mod term;
 mod camera;
 mod tunnel;
+mod update;
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(target_os = "linux")]
+mod x11grab;
 mod ui;
 
 use anyhow::{bail, Context, Result};
@@ -105,6 +122,36 @@ fn main() -> Result<()> {
             r
         }
         Some("service") => service::cli(&args[1..]),
+        Some("printer") => match args.get(1).map(String::as_str) {
+            Some("install") => printer::install().map(|_| println!("{} added", printer::NAME)),
+            Some("uninstall") => printer::uninstall().map(|_| println!("{} removed", printer::NAME)),
+            _ => bail!("use: tether printer install | uninstall"),
+        },
+        Some("--install-service" | "--silent-install") => service::cli(&["install".into(), "--system".into()]),
+        Some("--uninstall-service") => service::cli(&["uninstall".into()]),
+        Some("get-id" | "--get-id") => {
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            let _ = rt.block_on(wait_online(&core));
+            let id = core.state.lock().unwrap().id.clone();
+            println!("{}", id.context("no ID yet: the server can't be reached")?);
+            Ok(())
+        }
+        Some("--config" | "--import-config") => {
+            let arg = args.get(1).context("usage: tether --config <server config> | --import-config <file>")?;
+            let text = if args[0] == "--import-config" { std::fs::read_to_string(arg).with_context(|| format!("can't read {arg}"))? } else { arg.clone() };
+            let mut c = config::Config::load()?;
+            if c.cli_locked() {
+                bail!("the server is managed by your organization");
+            }
+            c.server = config::Config::parse_server_config(&text).context("that isn't a server config: copy it from Settings > Network > Export, or give a ws:// or wss:// address")?;
+            c.save()?;
+            println!("server set to {}", c.server);
+            Ok(())
+        }
+        Some("--export-config") => {
+            println!("{}", config::Config::load()?.server_config_string());
+            Ok(())
+        }
         Some("recordings") => recordings_cli(&args[1..]),
         Some("set-server") => {
             let mut c = config::Config::load()?;
@@ -113,10 +160,10 @@ fn main() -> Result<()> {
             println!("server set to {}", c.server_base());
             Ok(())
         }
-        Some("set-password") => {
+        Some("set-password" | "--password") => {
             let mut c = config::Config::load()?;
             let pw = args.get(1).context("usage: tether set-password <password>")?;
-            if c.permanent_managed {
+            if c.permanent_managed || c.flag("disable-change-permanent-password") {
                 bail!("the permanent password is managed by your organization");
             }
             c.set_permanent(Some(pw.as_str()).filter(|p| !p.is_empty()));
@@ -126,7 +173,7 @@ fn main() -> Result<()> {
         }
         Some("direct-access") => {
             let mut c = config::Config::load()?;
-            if c.locked() || c.managed.allow_direct.is_some() {
+            if c.cli_locked() || c.managed.allow_direct.is_some() {
                 bail!("direct access is managed by your organization");
             }
             c.direct_access = match args.get(1).map(String::as_str) {
@@ -340,9 +387,13 @@ fn main() -> Result<()> {
             println!("account: {}", account.as_deref().unwrap_or("not logged in"));
             Ok(())
         }
-        Some("change-id") => {
+        Some("change-id" | "--set-id") => {
             let new_id = args.get(1).context("usage: tether change-id <new id>")?.clone();
-            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            let cfg = config::Config::load()?;
+            if cfg.flag("disable-change-id") {
+                bail!("this computer's ID can't be changed (your organization's setting)");
+            }
+            let core = core::Core::start(cfg, rt.handle().clone());
             let id = rt.block_on(async {
                 wait_online(&core).await?;
                 core.change_id(&new_id).await
@@ -572,6 +623,11 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
     let target = args.first().context("usage: tether connect <id> --password <pw>")?.clone();
     let password = flag(args, "--password").unwrap_or_default().to_string();
+    // A code from the other computer's authenticator app, when it asks for one.
+    let mut code = flag(args, "--code").map(str::to_string);
+    // Linux headless: the account to sign in to there (password from
+    // TETHER_LINUX_PASSWORD).
+    let mut linux_user = flag(args, "--linux-user").map(str::to_string);
     // Wait until we're registered so the host sees who we are.
     for _ in 0..100 {
         if core.state.lock().unwrap().link == core::Link::Online {
@@ -618,7 +674,9 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
         Some("lock") => Some(RemoteAction::LockScreen),
         Some("restart") => Some(RemoteAction::Restart),
         Some("ctrl-alt-del") => Some(RemoteAction::CtrlAltDel),
-        Some(a) => bail!("--action {a}: use lock, restart or ctrl-alt-del"),
+        Some("block-input") => Some(RemoteAction::BlockInputOn),
+        Some("elevate") => Some(RemoteAction::Elevate),
+        Some(a) => bail!("--action {a}: use lock, restart, ctrl-alt-del, block-input or elevate"),
     };
     let resolution = match flag(args, "--resolution") {
         None => None,
@@ -665,6 +723,21 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 if !waiting {
                     bail!("enter the other computer's password with --password");
                 }
+            }
+            controller::Event::NeedCode { error } => {
+                if let Some(e) = error {
+                    bail!("{e}");
+                }
+                let c = code.take().context("the other computer asks for a code from its authenticator app (--code)")?;
+                h.password.send((c, false))?;
+            }
+            controller::Event::NeedLinuxLogin { error } => {
+                if let Some(e) = error {
+                    bail!("{e}");
+                }
+                let u = linux_user.take().context("no desktop runs on the other computer; sign in to an account there with --linux-user (password in TETHER_LINUX_PASSWORD)")?;
+                let pw = std::env::var("TETHER_LINUX_PASSWORD").unwrap_or_default();
+                h.password.send((format!("{u}\n{pw}"), false))?;
             }
             controller::Event::Perms(p) => println!("permissions changed: {p:?}"),
             controller::Event::Connected { displays, fingerprint, info, perms, session, .. } => {
@@ -840,6 +913,10 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                     None => println!("{action:?} done"),
                 }
             }
+            controller::Event::Printed { file, error } => match error {
+                Some(e) => println!("couldn't print a job from the other computer: {e}"),
+                None => println!("printed a job from the other computer; copy in {}", file.map(|f| f.display().to_string()).unwrap_or_default()),
+            },
             controller::Event::Closed(r) => bail!("closed: {r}"),
         }
     }

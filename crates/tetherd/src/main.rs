@@ -14,13 +14,16 @@
 mod access;
 mod actions;
 mod adminroles;
+mod alarms;
 mod api;
 mod assign;
 mod auth;
+mod cli;
 mod db;
 mod geo;
 mod stun;
 mod idp;
+mod limits;
 mod login;
 mod policy;
 mod relay;
@@ -55,6 +58,8 @@ pub struct Config {
     /// What devices are told about the STUN port: `host:port`, or `:port`
     /// for the host they reached the server at.
     pub stun_public: Option<String>,
+    /// `TETHER_ALWAYS_USE_RELAY`: never help devices connect directly.
+    pub always_relay: bool,
 }
 
 pub struct AppState {
@@ -76,6 +81,10 @@ pub struct AppState {
     pub provision_key: ed25519_dalek::SigningKey,
     /// Tickets for the browser client at `/web/`.
     pub web: webclient::Tickets,
+    /// `TETHER_BLOCKLIST`: addresses refused by the rendezvous, relay and STUN.
+    pub blocklist: Arc<limits::Blocklist>,
+    /// Alarm counters and when each alarm was last emailed.
+    pub alarms: alarms::Alarms,
 }
 
 impl AppState {
@@ -103,8 +112,14 @@ impl AppState {
     }
 
     pub fn audit(&self, a: db::NewAudit) {
-        if let Err(e) = self.db.audit(a) {
-            error!("audit log: {e:#}");
+        let raised = self.alarms.derive(&a, now());
+        for a in std::iter::once(a).chain(raised) {
+            if a.category == "alarm" {
+                alarms::mail(self, &a);
+            }
+            if let Err(e) = self.db.audit(a) {
+                error!("audit log: {e:#}");
+            }
         }
     }
 }
@@ -114,9 +129,17 @@ pub type Shared = Arc<AppState>;
 /// A server state for unit tests: an in-memory database, a scratch data folder.
 #[cfg(test)]
 pub fn test_state() -> Shared {
+    test_state_with(|_| {})
+}
+
+/// [`test_state`] with some settings changed.
+#[cfg(test)]
+pub fn test_state_with(change: impl FnOnce(&mut Config)) -> Shared {
     let data_dir = std::env::temp_dir().join(format!("tetherd-test-{}", tether_proto::crypto::random_token()));
+    let mut cfg = Config { bind: SocketAddr::from(([127, 0, 0, 1], 0)), data_dir, public_url: None, relay_secret: "test".into(), stun_bind: None, stun_public: None, always_relay: false };
+    change(&mut cfg);
     Arc::new(AppState {
-        cfg: Config { bind: SocketAddr::from(([127, 0, 0, 1], 0)), data_dir, public_url: None, relay_secret: "test".into(), stun_bind: None, stun_public: None },
+        cfg,
         db: db::Db::open(std::path::Path::new(":memory:")).unwrap(),
         hub: rendezvous::Hub::default(),
         relay: Arc::new(relay::Relay::default()),
@@ -124,9 +147,11 @@ pub fn test_state() -> Shared {
         geo: geo::Geo::default(),
         limiter: auth::Limiter::default(),
         throttle: auth::Throttle::default(),
+        alarms: Default::default(),
         idp: idp::Runtime::default(),
         provision_key: ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
         web: webclient::Tickets::default(),
+        blocklist: Arc::new(limits::Blocklist::default()),
     })
 }
 
@@ -166,6 +191,7 @@ fn load_config() -> anyhow::Result<Config> {
         relay_secret,
         stun_bind,
         stun_public,
+        always_relay: limits::always_use_relay_env(),
     })
 }
 
@@ -249,10 +275,15 @@ async fn main() -> anyhow::Result<()> {
         "relay" => return relays::run_node().await,
         "" | "server" => {}
         "-h" | "--help" | "help" => {
-            println!("tetherd {}\n\nUsage:\n  tetherd           the server (rendezvous, relay, web console, API)\n  tetherd relay     a relay node (needs TETHER_RELAY_KEY and TETHER_SERVER)\n\nSee the README for the environment variables.", env!("CARGO_PKG_VERSION"));
+            println!("tetherd {}\n\n{}", env!("CARGO_PKG_VERSION"), cli::HELP);
             return Ok(());
         }
-        other => anyhow::bail!("unknown mode {other:?}: use `tetherd` or `tetherd relay`"),
+        c if cli::is_command(c) => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let code = tokio::task::spawn_blocking(move || cli::run(&mode, &args)).await??;
+            std::process::exit(code);
+        }
+        other => anyhow::bail!("unknown command {other:?}; see `tetherd help`"),
     }
     let cfg = load_config()?;
     let db = db::Db::open(&cfg.data_dir.join("tether.db"))?;
@@ -269,16 +300,23 @@ async fn main() -> anyhow::Result<()> {
         cfg,
         db,
         hub: rendezvous::Hub::default(),
-        relay: Arc::new(relay::Relay::default()),
+        relay: Arc::new(relay::Relay::from_env()),
         relays: relays::Registry::default(),
         geo,
         limiter: auth::Limiter::default(),
         throttle: auth::Throttle::default(),
+        alarms: Default::default(),
         idp: idp::Runtime::default(),
         provision_key,
         web: webclient::Tickets::default(),
+        blocklist: Arc::new(limits::Blocklist::from_env()),
     });
     first_admin(&st)?;
+    relays::apply_main_limits(&st);
+    if st.cfg.always_relay {
+        info!("TETHER_ALWAYS_USE_RELAY: every session goes through a relay (no direct or hole-punched connections)");
+    }
+    tokio::spawn(st.blocklist.clone().watch());
     let pruner = st.clone();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -287,6 +325,10 @@ async fn main() -> anyhow::Result<()> {
             let n = pruner.prune_logs();
             if n > 0 {
                 info!("log retention: removed {n} old audit entries");
+            }
+            let n = login::expire_device_logins(&pruner);
+            if n > 0 {
+                info!("two-step verification expiry: {n} app login(s) ended");
             }
         }
     });
@@ -300,7 +342,7 @@ async fn main() -> anyhow::Result<()> {
         }
     });
     if let Some(b) = st.cfg.stun_bind {
-        tokio::spawn(stun::serve(b));
+        tokio::spawn(stun::serve(b, st.blocklist.clone()));
     }
     let app = Router::new()
         .route("/api/health", get(|| async { "ok" }))

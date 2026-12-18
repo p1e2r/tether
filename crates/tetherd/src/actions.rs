@@ -74,6 +74,29 @@ pub fn device_info(st: &AppState, a: &Actor, id: &str, alias: &str, note: &str) 
     Ok(())
 }
 
+/// Set the username and hostname the console shows for a device, over what
+/// the device reports (empty goes back to the reported ones).
+pub fn device_names(st: &AppState, a: &Actor, id: &str, username: Option<&str>, hostname: Option<&str>) -> Res {
+    let d = device(st, a, id)?;
+    if !mine(a, &d) {
+        a.need(st, Perm::DevicesEditInfo, On::Device(&d))?;
+    }
+    let (u, h) = (username.map(str::trim), hostname.map(str::trim));
+    if u.is_some_and(|u| u.chars().count() > 64) || h.is_some_and(|h| h.chars().count() > 64) {
+        return Err("Names are up to 64 characters".into());
+    }
+    st.db.set_device_names(&d.id, u, h).map_err(internal)?;
+    let mut said = Vec::new();
+    if let Some(u) = u {
+        said.push(format!("username \"{u}\""));
+    }
+    if let Some(h) = h {
+        said.push(format!("hostname \"{h}\""));
+    }
+    a.audit(st, "device_update", &d.id, said.join(", "));
+    Ok(())
+}
+
 /// Give a device to a user (by name), or take it away (`None`). Admins
 /// and `devices.assign_to_user`.
 pub fn device_owner(st: &AppState, a: &Actor, id: &str, owner: Option<&str>) -> Res {
@@ -127,6 +150,11 @@ pub fn device_disabled(st: &AppState, a: &Actor, id: &str, disabled: bool) -> Re
 pub fn device_delete(st: &AppState, a: &Actor, id: &str) -> Res {
     let d = device(st, a, id)?;
     a.need(st, Perm::DevicesDelete, On::Device(&d))?;
+    // As in RustDesk Pro: disable first, so a device isn't deleted by
+    // mistake while it's in use.
+    if !d.disabled {
+        return Err("Disable the device before you delete it".into());
+    }
     st.db.delete_device(&d.id).map_err(internal)?;
     st.hub.disconnect(&d.id, "this device was removed from the server");
     a.audit(st, "device_delete", &d.id, format!("{} ({})", d.hostname, d.os));
@@ -155,6 +183,27 @@ pub fn kill_session(st: &AppState, a: &Actor, session: &str) -> Res {
         detail: format!("disconnected a {} session ({})", l.kind, a.via),
         ..Default::default()
     });
+    Ok(())
+}
+
+/// Write (or clear) a note on an audit record: full admins, a global admin
+/// role with Audit log > Edit, or an individual one on the user's own devices.
+pub fn set_audit_note(st: &AppState, a: &Actor, id: i64, note: &str) -> Res {
+    let scope = adminroles::audit_scope(st, a.user);
+    let row = st.db.audit_row(&scope, id).map_err(internal)?.ok_or("No such record")?;
+    let dev = if row.device_id.is_empty() { None } else { st.db.device(&row.device_id).ok().flatten() };
+    let ok = match &dev {
+        Some(d) => adminroles::can(st, a.user, Perm::AuditsEdit, On::Device(d)),
+        None => a.user.is_admin() || adminroles::Grants::of(st, a.user).global(Perm::AuditsEdit),
+    };
+    if !ok {
+        return Err("Only admins and roles with Audit log > Edit can write notes".into());
+    }
+    if note.chars().count() > 1000 {
+        return Err("A note is at most 1000 characters".into());
+    }
+    st.db.set_audit_note(id, note).map_err(internal)?;
+    a.audit(st, "audit_note", &row.device_id, format!("on record {id}"));
     Ok(())
 }
 

@@ -31,6 +31,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tether_proto::config::{ProvisionConfig, SignedProvision};
+use tether_proto::options::{self, Options};
 
 /// Largest logo kept (PNG).
 pub const MAX_LOGO: usize = 256 * 1024;
@@ -68,6 +69,8 @@ pub fn migrate(c: &Connection) -> Result<()> {
     )?;
     crate::db::add_column(c, "devices", "custom_client", "INTEGER")?;
     crate::db::add_column(c, "custom_clients", "direction", "TEXT NOT NULL DEFAULT 'both'")?;
+    crate::db::add_column(c, "custom_clients", "overrides", "TEXT NOT NULL DEFAULT ''")?;
+    crate::db::add_column(c, "custom_clients", "defaults", "TEXT NOT NULL DEFAULT ''")?;
     Ok(())
 }
 
@@ -188,9 +191,14 @@ pub struct CustomClient {
     pub enroll: String,
     pub created: i64,
     pub updated: i64,
+    /// RustDesk's option keys ([`tether_proto::options`]): override
+    /// settings (fixed) and default settings (until the user chooses).
+    /// `preset-*` keys are used here when a device enrolls.
+    pub overrides: Options,
+    pub defaults: Options,
 }
 
-const COLS: &str = "id, name, app_name, server, relay, strategy, device_group, password, settings, accent, logo, enroll, created, updated, direction";
+const COLS: &str = "id, name, app_name, server, relay, strategy, device_group, password, settings, accent, logo, enroll, created, updated, direction, overrides, defaults";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<CustomClient> {
     Ok(CustomClient {
@@ -209,6 +217,8 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<CustomClient> {
         created: r.get(12)?,
         updated: r.get(13)?,
         direction: Direction::parse(&r.get::<_, String>(14)?),
+        overrides: options::parse(&r.get::<_, String>(15)?).unwrap_or_default(),
+        defaults: options::parse(&r.get::<_, String>(16)?).unwrap_or_default(),
     })
 }
 
@@ -239,6 +249,11 @@ pub struct ClientInput {
     pub logo_base64: Option<String>,
     #[serde(skip)]
     pub logo: Option<Vec<u8>>,
+    /// `None` keeps what is stored.
+    #[serde(default)]
+    pub overrides: Option<Options>,
+    #[serde(default)]
+    pub defaults: Option<Options>,
 }
 
 /// `#rgb` / `#rrggbb` (with or without #) to `#rrggbb`, or "" for none.
@@ -319,6 +334,8 @@ impl ClientInput {
             accent: clean_accent(&self.accent)?,
             logo_base64: None,
             logo,
+            overrides: self.overrides.as_ref().map(|o| options::clean(o).map_err(|e| format!("Override settings: {e}"))).transpose()?,
+            defaults: self.defaults.as_ref().map(|o| options::clean(o).map_err(|e| format!("Default settings: {e}"))).transpose()?,
         })
     }
 }
@@ -354,8 +371,8 @@ impl Db {
         match id {
             None => {
                 c.execute(
-                    "INSERT INTO custom_clients (name, app_name, server, relay, strategy, device_group, password, settings, accent, logo, enroll, created, updated, direction)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13)",
+                    "INSERT INTO custom_clients (name, app_name, server, relay, strategy, device_group, password, settings, accent, logo, enroll, created, updated, direction, overrides, defaults)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15)",
                     params![
                         i.name,
                         i.app_name,
@@ -369,7 +386,9 @@ impl Db {
                         i.logo.as_deref().filter(|l| !l.is_empty()),
                         tether_proto::crypto::random_token(),
                         now,
-                        direction
+                        direction,
+                        i.overrides.as_ref().map(options::format).unwrap_or_default(),
+                        i.defaults.as_ref().map(options::format).unwrap_or_default()
                     ],
                 )?;
                 Ok(c.last_insert_rowid())
@@ -387,6 +406,12 @@ impl Db {
                 }
                 if let Some(l) = &i.logo {
                     c.execute("UPDATE custom_clients SET logo=?2 WHERE id=?1", params![id, Some(l.as_slice()).filter(|l| !l.is_empty())])?;
+                }
+                if let Some(o) = &i.overrides {
+                    c.execute("UPDATE custom_clients SET overrides=?2 WHERE id=?1", params![id, options::format(o)])?;
+                }
+                if let Some(o) = &i.defaults {
+                    c.execute("UPDATE custom_clients SET defaults=?2 WHERE id=?1", params![id, options::format(o)])?;
                 }
                 Ok(id)
             }
@@ -503,10 +528,99 @@ pub fn enroll(st: &Shared, device: &str, token: &str) {
                 detail: format!("custom client {}", cc.name),
                 ..Default::default()
             });
+            apply_presets(st, device, &cc);
             crate::rendezvous::push_strategies(st);
         }
         Ok(false) => {}
         Err(e) => tracing::warn!("enroll {device}: {e:#}"),
+    }
+}
+
+/// RustDesk's `preset-*` keys of a custom client, for a device that just
+/// enrolled with it: its user, strategy, device group, note and address
+/// book. Done as the custom client (audited); a name that doesn't exist on
+/// the server is skipped with a warning.
+fn apply_presets(st: &Shared, device: &str, cc: &CustomClient) {
+    let mut o = cc.defaults.clone();
+    o.extend(cc.overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let get = |k: &str| o.get(k).map(|v| v.trim()).filter(|v| !v.is_empty());
+    if !o.keys().any(|k| k.starts_with("preset-")) {
+        return;
+    }
+    let me = crate::db::User {
+        id: 0,
+        name: format!("custom client {}", cc.name),
+        role: crate::db::Role::Admin,
+        disabled: false,
+        must_change: false,
+        pw_hash: String::new(),
+        totp_secret: None,
+        totp_last_step: 0,
+        created: 0,
+        last_login: 0,
+        group: None,
+        email: String::new(),
+        email_verified: false,
+        email_login: false,
+        source: "local".into(),
+        display_name: String::new(),
+        require_2fa: false,
+    };
+    let a = crate::actions::Actor { user: &me, ip: "", via: "custom client" };
+    let ids = [device.to_string()];
+    let warn = |what: &str, e: String| tracing::warn!("device {device}, custom client {}: {what}: {e}", cc.name);
+    if let Some(u) = get("preset-user-name") {
+        if let Err(e) = crate::actions::device_owner(st, &a, device, Some(u)) {
+            warn("preset-user-name", e);
+        }
+    }
+    if let Some(name) = get("preset-strategy-name") {
+        match st.db.strategies().ok().and_then(|v| v.into_iter().find(|s| s.name.eq_ignore_ascii_case(name))) {
+            Some(s) => {
+                if let Err(e) = crate::policy::device_strategy(st, &a, &ids, Some(s.id)) {
+                    warn("preset-strategy-name", e);
+                }
+            }
+            None => warn("preset-strategy-name", format!("no strategy called {name}")),
+        }
+    }
+    if let Some(name) = get("preset-device-group-name") {
+        match st.db.device_groups().ok().and_then(|v| v.into_iter().find(|g| g.name.eq_ignore_ascii_case(name))) {
+            Some(g) => {
+                if let Err(e) = crate::policy::move_devices(st, &a, &ids, g.id) {
+                    warn("preset-device-group-name", e);
+                }
+            }
+            None => warn("preset-device-group-name", format!("no device group called {name}")),
+        }
+    }
+    if let Some(note) = get("preset-note") {
+        match crate::actions::device(st, &a, device) {
+            Ok(d) => {
+                if let Err(e) = crate::actions::device_info(st, &a, device, &d.alias, note) {
+                    warn("preset-note", e);
+                }
+            }
+            Err(e) => warn("preset-note", e),
+        }
+    }
+    if let Some(name) = get("preset-address-book-name") {
+        let book = st.db.shared_book_by_name(name).ok().flatten();
+        match book {
+            Some(b) => {
+                let entry = tether_proto::book::BookEntry {
+                    id: device.to_string(),
+                    alias: get("preset-address-book-alias").unwrap_or_default().to_string(),
+                    tags: get("preset-address-book-tag").map(|t| t.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()).unwrap_or_default(),
+                    note: get("preset-address-book-note").unwrap_or_default().to_string(),
+                    ..Default::default()
+                };
+                if let Err(e) = crate::policy::edit_book(st, &a, b.id, &[tether_proto::book::BookOp::Upsert(entry)]) {
+                    warn("preset-address-book-name", e);
+                }
+            }
+            None => warn("preset-address-book-name", format!("no address book called {name}")),
+        }
     }
 }
 
@@ -543,7 +657,14 @@ pub fn provision(st: &Shared, cc: &CustomClient) -> ProvisionConfig {
         logo_png: cc.logo.as_ref().map(|l| B64.encode(l)),
         client: Some(cc.name.clone()),
         issued: crate::now(),
+        overrides: for_app(&cc.overrides),
+        defaults: for_app(&cc.defaults),
     }
+}
+
+/// The options the app reads (not the server's `preset-*` ones).
+fn for_app(o: &Options) -> Options {
+    o.iter().filter(|(k, _)| options::key(k).is_some_and(|k| !k.preset)).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
 pub fn signed_file(st: &Shared, cc: &CustomClient) -> String {
@@ -839,6 +960,53 @@ mod tests {
         db.save_custom_client(Some(id), &input).unwrap();
         assert_eq!(db.device_direction("111222333").unwrap(), Direction::Incoming);
         assert_eq!(Direction::parse("nonsense"), Direction::Both);
+    }
+
+    #[test]
+    fn presets_at_enrollment() {
+        let st = crate::test_state();
+        let alice = st.db.create_user("alice", "x", crate::db::Role::User, false).unwrap();
+        let strat = st.db.create_strategy("Kiosk", &Default::default()).unwrap();
+        let group = st.db.create_group(true, "Office", "").unwrap();
+        let book = st.db.create_book("Fleet", alice).unwrap();
+        let opts = |t: &str| Some(options::parse(t).unwrap());
+        let input = ClientInput {
+            name: "Kiosk".into(),
+            app_name: "Acme".into(),
+            server: "wss://a.example.com".into(),
+            overrides: opts("hide-tray=Y\npreset-strategy-name=kiosk"),
+            defaults: opts("theme=dark\npreset-user-name=alice\npreset-device-group-name=office\npreset-note=Front desk\npreset-address-book-name=Fleet\npreset-address-book-tag=lobby, kiosk\npreset-address-book-alias=Desk 1"),
+            ..Default::default()
+        };
+        let id = st.db.save_custom_client(None, &input).unwrap();
+        let cc = st.db.custom_client(id).unwrap().unwrap();
+        assert_eq!(cc.overrides.get("hide-tray").map(String::as_str), Some("Y"));
+        // The app gets its own keys, not the server's.
+        let p = provision(&st, &cc);
+        assert!(p.overrides.contains_key("hide-tray") && !p.overrides.contains_key("preset-strategy-name"));
+        assert_eq!(p.defaults.keys().collect::<Vec<_>>(), ["theme"]);
+        {
+            let c = st.db.0.lock().unwrap();
+            c.execute(
+                "INSERT INTO devices (id, uuid, secret_hash, pubkey, hostname, os, username, version, last_ip, created, last_seen)
+                 VALUES ('111222333','u','h','k','pc','linux','me','0.1','1.2.3.4',0,0)",
+                [],
+            )
+            .unwrap();
+        }
+        enroll(&st, "111222333", &cc.enroll);
+        let d = st.db.device("111222333").unwrap().unwrap();
+        assert_eq!(d.owner, Some(alice));
+        assert_eq!(d.strategy, Some(strat));
+        assert_eq!(d.group, Some(group));
+        assert_eq!(d.note, "Front desk");
+        let b = st.db.book_content(book).unwrap();
+        let e = b.entries.iter().find(|e| e.id == "111222333").unwrap();
+        assert_eq!(e.alias, "Desk 1");
+        assert_eq!(e.tags, ["lobby", "kiosk"]);
+        // Bad keys are refused.
+        let bad = ClientInput { overrides: opts("preset-note=x"), defaults: Some([("nope".to_string(), "1".to_string())].into()), ..input };
+        assert!(bad.clean(&st).is_err());
     }
 
     #[test]

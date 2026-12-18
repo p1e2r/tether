@@ -23,6 +23,9 @@ pub fn name(a: RemoteAction) -> &'static str {
         RemoteAction::PrivacyOn => "privacy_on",
         RemoteAction::PrivacyOff => "privacy_off",
         RemoteAction::SwitchSides => "switch_sides",
+        RemoteAction::BlockInputOn => "block_input_on",
+        RemoteAction::BlockInputOff => "block_input_off",
+        RemoteAction::Elevate => "elevate",
     }
 }
 
@@ -44,7 +47,8 @@ pub fn run(a: RemoteAction) -> Result<()> {
             restart()
         }
         RemoteAction::CtrlAltDel => ctrl_alt_del(),
-        RemoteAction::PrivacyOn | RemoteAction::PrivacyOff | RemoteAction::SwitchSides => bail!("not an action"),
+        RemoteAction::Elevate => elevate(),
+        RemoteAction::PrivacyOn | RemoteAction::PrivacyOff | RemoteAction::SwitchSides | RemoteAction::BlockInputOn | RemoteAction::BlockInputOff => bail!("not an action"),
     }
 }
 
@@ -163,4 +167,47 @@ fn ctrl_alt_del() -> Result<()> {
     }
     info!("sent Ctrl+Alt+Del");
     Ok(())
+}
+
+/// Start this app again with administrator rights: Windows asks the person
+/// at the computer (UAC). Once they say yes this process ends, and the new
+/// one takes over sharing the screen.
+#[cfg(windows)]
+fn elevate() -> Result<()> {
+    use windows::{
+        core::{HSTRING, PCWSTR},
+        Win32::UI::{
+            Shell::{IsUserAnAdmin, ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+    if AS_SERVICE.load(Ordering::Relaxed) || unsafe { IsUserAnAdmin().as_bool() } {
+        bail!("Tether already runs with administrator rights on that computer");
+    }
+    let exe = std::env::current_exe()?;
+    let args: Vec<String> = std::env::args().skip(1).map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a }).collect();
+    let (file, params, verb) = (HSTRING::from(exe.as_os_str()), HSTRING::from(args.join(" ")), HSTRING::from("runas"));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    if unsafe { ShellExecuteExW(&mut info) }.is_err() {
+        bail!("the person at that computer didn't allow administrator rights");
+    }
+    info!("started again with administrator rights; this one ends now");
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::process::exit(0);
+    });
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn elevate() -> Result<()> {
+    bail!("asking for administrator rights is only for Windows computers")
 }

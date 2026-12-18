@@ -18,11 +18,11 @@ snow.workspace = true
 rand.workspace = true
 sha2.workspace = true
 hmac.workspace = true
+sha1 = "0.10"
 base64.workspace = true
 hex.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 tokio = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }

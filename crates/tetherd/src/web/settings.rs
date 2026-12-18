@@ -122,6 +122,41 @@ pub async fn general(State(st): State<Shared>, c: Console, headers: HeaderMap) -
                 }
             }
             div.card {
+                h3 { "Alarm emails" }
+                p.muted { "Who gets an email when the server raises an alarm: wrong passwords or codes on a device, an address outside a device's IP whitelist, or many failed logins. The same alarm is emailed at most once every 10 minutes. Email has to be set up under Email." }
+                form method="post" action="/settings/alarms" {
+                    (view::csrf(&c.csrf))
+                    div.field {
+                        label for="am" { "Send alarms to" }
+                        input #am type="text" name="emails" value=(crate::alarms::recipients(&st).join(", ")) placeholder="security@example.com, admin@example.com";
+                        span.help { "Addresses separated by commas. Empty sends none." }
+                    }
+                    div.row.end { button.btn type="submit" { "Save" } }
+                }
+            }
+            div.card {
+                h3 { "Address books" }
+                p.muted { "Users who aren't admins can share their shared address books with their own user group and the users in it. Tick this to let them share with other groups, other users and everyone too." }
+                form method="post" action="/settings/books" {
+                    (view::csrf(&c.csrf))
+                    label.check { input type="checkbox" name="other_groups" value="1" checked[crate::policy::share_other_groups(&st)]; " Allow non-admins to share address books with other groups" }
+                    div.row.end { button.btn type="submit" { "Save" } }
+                }
+            }
+            div.card {
+                h3 { "Two-step verification expiry" }
+                p.muted { "Apps stay logged in. For users with two-step verification (an authenticator or emailed codes), an app's login ends after this many days and the app logs in again, code included. Console sessions end within 7 days anyway." }
+                form method="post" action="/settings/twofa" {
+                    (view::csrf(&c.csrf))
+                    div.field {
+                        label for="tfa" { "Ask for the two-step code again after (days)" }
+                        input #tfa type="number" name="days" min="0" max="3650" value=(crate::login::twofa_expiry_days(&st));
+                        span.help { "0 never asks again. RustDesk's default is 180." }
+                    }
+                    div.row.end { button.btn type="submit" { "Save" } }
+                }
+            }
+            div.card {
                 h3 { "Ways to sign in" }
                 dl.kv {
                     dt { "Password" } dd { (on_off(true)) }
@@ -190,6 +225,69 @@ pub async fn retention_save(State(st): State<Shared>, c: Console, axum::Form(f):
     audit(&st, &c, "settings_changed", if days == 0 { "log retention: keep everything".into() } else { format!("log retention: {days} days") });
     let gone = st.prune_logs();
     let msg = if gone > 0 { format!("Saved; {gone} older entries were deleted") } else { "Saved".into() };
+    flash_to(&st, &c, true, &msg, "/settings")
+}
+
+pub async fn alarms_save(State(st): State<Shared>, c: Console, axum::Form(f): Form) -> Response {
+    if let Some(r) = admins(&st, &c) {
+        return r;
+    }
+    if let Err(r) = check_csrf(&c, &f) {
+        return r;
+    }
+    let raw = field(&f, "emails");
+    let mut list = Vec::new();
+    for part in raw.split([',', ';', ' ', '\n']).map(str::trim).filter(|p| !p.is_empty()) {
+        match crate::idp::mail::normalize_email(part) {
+            Some(e) if !list.contains(&e) => list.push(e),
+            Some(_) => {}
+            None => return flash_to(&st, &c, false, &format!("{part} isn't an email address"), "/settings"),
+        }
+    }
+    if list.len() > 20 {
+        return flash_to(&st, &c, false, "Up to 20 addresses", "/settings");
+    }
+    let v = list.join(",");
+    if st.db.set_setting(crate::alarms::MAIL_KEY, Some(v.as_str()).filter(|v| !v.is_empty())).is_err() {
+        return flash_to(&st, &c, false, "The server couldn't save it", "/settings");
+    }
+    audit(&st, &c, "settings_changed", if list.is_empty() { "alarm emails: off".into() } else { format!("alarm emails: {}", list.join(", ")) });
+    let note = if !list.is_empty() && !crate::idp::smtp_config(&st).usable() { "Saved. Email isn't set up yet, so nothing is sent until it is." } else { "Saved" };
+    flash_to(&st, &c, true, note, "/settings")
+}
+
+pub async fn books_save(State(st): State<Shared>, c: Console, axum::Form(f): Form) -> Response {
+    if let Some(r) = admins(&st, &c) {
+        return r;
+    }
+    if let Err(r) = check_csrf(&c, &f) {
+        return r;
+    }
+    let on = field(&f, "other_groups") == "1";
+    if st.db.set_setting(crate::policy::SHARE_OTHER_GROUPS, on.then_some("1")).is_err() {
+        return flash_to(&st, &c, false, "The server couldn't save it", "/settings");
+    }
+    audit(&st, &c, "settings_changed", format!("non-admins may share address books with other groups: {}", if on { "yes" } else { "no" }));
+    flash_to(&st, &c, true, "Saved", "/settings")
+}
+
+pub async fn twofa_save(State(st): State<Shared>, c: Console, axum::Form(f): Form) -> Response {
+    if let Some(r) = admins(&st, &c) {
+        return r;
+    }
+    if let Err(r) = check_csrf(&c, &f) {
+        return r;
+    }
+    let days = match field(&f, "days").trim().parse::<u32>() {
+        Ok(d) if d <= 3650 => d,
+        _ => return flash_to(&st, &c, false, "Days is a whole number from 0 (never) to 3650", "/settings"),
+    };
+    if crate::login::set_twofa_expiry_days(&st, days).is_err() {
+        return flash_to(&st, &c, false, "The server couldn't save it", "/settings");
+    }
+    audit(&st, &c, "settings_changed", if days == 0 { "two-step verification expiry: never".into() } else { format!("two-step verification expiry: {days} days") });
+    let ended = crate::login::expire_device_logins(&st);
+    let msg = if ended > 0 { format!("Saved; {ended} app login(s) older than that ended") } else { "Saved".into() };
     flash_to(&st, &c, true, &msg, "/settings")
 }
 
@@ -515,6 +613,13 @@ pub async fn ldap(State(st): State<Shared>, c: Console) -> Response {
                     input #lbase type="text" name="base_dn" value=(l.base_dn) placeholder="ou=people,dc=example,dc=com" maxlength="500" spellcheck="false";
                 }
                 div.field {
+                    label for="lsc" { "Search scope" }
+                    select #lsc name="scope" {
+                        option value="subtree" selected[l.scope != "one"] { "Subtree (the search base and everything under it)" }
+                        option value="one" selected[l.scope == "one"] { "One level (only entries directly under the search base)" }
+                    }
+                }
+                div.field {
                     label for="lf" { "Filter" }
                     input #lf type="text" name="filter" value=(l.filter) maxlength="500" spellcheck="false";
                     span.help { "{username} is replaced (escaped). Active Directory: " code { "(&(objectClass=user)(sAMAccountName={username}))" } }
@@ -522,6 +627,7 @@ pub async fn ldap(State(st): State<Shared>, c: Console) -> Response {
                 div.field { label for="ln" { "Name attribute" } input #ln type="text" name="attr_name" value=(l.attr_name) placeholder="cn" maxlength="64"; }
                 div.field { label for="le" { "Email attribute" } input #le type="text" name="attr_email" value=(l.attr_email) placeholder="mail" maxlength="64"; }
             }
+            p.small.muted { "When LDAP sign-in is on, saving also tries the settings (connect, bind account, search base) and says if that fails; the settings are saved either way." }
             div.row.end { button.btn type="submit" { "Save" } }
         }
         form.card.span method="post" action="/settings/ldap/test" {
@@ -555,6 +661,7 @@ pub async fn ldap_save(State(st): State<Shared>, c: Console, axum::Form(f): Form
         bind_dn: field(&f, "bind_dn").trim().to_string(),
         bind_password: if pw.is_empty() { old.bind_password.clone() } else { pw.to_string() },
         base_dn: field(&f, "base_dn").trim().to_string(),
+        scope: if field(&f, "scope") == "one" { "one".into() } else { "subtree".into() },
         filter: field(&f, "filter").trim().to_string(),
         attr_name: field(&f, "attr_name").trim().to_string(),
         attr_email: field(&f, "attr_email").trim().to_string(),
@@ -572,11 +679,19 @@ pub async fn ldap_save(State(st): State<Shared>, c: Console, axum::Form(f): Form
     if idp::save_ldap(&st, &l, new_pw).is_err() {
         return flash_to(&st, &c, false, "The server couldn't save it", "/settings/ldap");
     }
-    let mut detail = format!("{}: {} base {}", if l.enabled { "on" } else { "off" }, l.url, l.base_dn);
+    let mut detail = format!("{}: {} base {} ({})", if l.enabled { "on" } else { "off" }, l.url, l.base_dn, if l.scope == "one" { "one level" } else { "subtree" });
     if !pw.is_empty() {
         detail.push_str(", bind password set");
     }
     audit(&st, &c, "ldap_settings_changed", detail);
+    // Try the new settings now, so a typo shows here rather than at someone's
+    // login. They're saved either way (the directory may be down for a moment).
+    if l.enabled {
+        if let Err(e) = ldap::test(&l, "").await {
+            return flash_to(&st, &c, false, &format!("Saved, but the settings didn't work: {e}"), "/settings/ldap");
+        }
+        return flash_to(&st, &c, true, "Saved and checked: connected, the bind account logged in and the search base exists", "/settings/ldap");
+    }
     flash_to(&st, &c, true, "Saved", "/settings/ldap")
 }
 
@@ -627,8 +742,23 @@ pub async fn email(State(st): State<Shared>, c: Console) -> Response {
                         label for="mf" { "From" }
                         input #mf type="text" name="from" value=(m.from) placeholder="Tether <tether@example.com>" maxlength="200";
                     }
-                    div.field { label for="mu" { "Username" } input #mu type="text" name="username" value=(m.username) maxlength="200" autocomplete="off" spellcheck="false"; span.help { "Empty: no login." } }
-                    (secret_field("mw", "password", "Password", !m.password.is_empty(), ""))
+                    div.field {
+                        label for="ma" { "Login" }
+                        select #ma name="auth" {
+                            option value="password" selected[!m.oauth()] { "Username and password" }
+                            option value="m365" selected[m.oauth()] { "Microsoft 365 (OAuth 2.0)" }
+                        }
+                        span.help { "Microsoft 365: server smtp.office365.com, port 587, STARTTLS." }
+                    }
+                    div.field { label for="mu" { "Username" } input #mu type="text" name="username" value=(m.username) maxlength="200" autocomplete="off" spellcheck="false"; span.help { "Empty: no login. Microsoft 365: the mailbox that sends." } }
+                    (secret_field("mw", "password", "Password", !m.password.is_empty(), "Not used with Microsoft 365."))
+                }
+                h3.section { "Microsoft 365" }
+                p.small.muted { "For Login: Microsoft 365. An Entra ID app with the Office 365 Exchange Online application permission SMTP.SendAsApp (admin consent), allowed to send as the mailbox. Tether gets a token with the app's client ID and secret and logs in with XOAUTH2." }
+                div.form-grid {
+                    div.field { label for="mtn" { "Tenant ID" } input #mtn type="text" name="tenant_id" value=(m.tenant_id) placeholder="00000000-0000-0000-0000-000000000000" maxlength="100" spellcheck="false"; }
+                    div.field { label for="mci" { "Client ID" } input #mci type="text" name="client_id" value=(m.client_id) placeholder="00000000-0000-0000-0000-000000000000" maxlength="200" spellcheck="false"; }
+                    (secret_field("mcs", "client_secret", "Client secret", !m.client_secret.is_empty(), ""))
                 }
                 label.check { input type="checkbox" name="insecure" value="1" checked[m.insecure]; span { "Don't check the server's certificate" span.sub { "Testing only." } } }
                 div.row.end { button.btn type="submit" { "Save" } }
@@ -683,6 +813,7 @@ pub async fn email_save(State(st): State<Shared>, c: Console, axum::Form(f): For
     }
     let old = idp::smtp_config(&st);
     let pw = field(&f, "password");
+    let cs = field(&f, "client_secret").trim();
     let mut m = mail::SmtpConfig {
         enabled: checked(&f, "enabled"),
         host: field(&f, "host").trim().to_string(),
@@ -692,8 +823,15 @@ pub async fn email_save(State(st): State<Shared>, c: Console, axum::Form(f): For
         password: if pw.is_empty() { old.password.clone() } else { pw.to_string() },
         from: field(&f, "from").trim().to_string(),
         insecure: checked(&f, "insecure"),
+        auth: if field(&f, "auth") == "m365" { "m365".into() } else { "password".into() },
+        tenant_id: field(&f, "tenant_id").trim().to_string(),
+        client_id: field(&f, "client_id").trim().to_string(),
+        client_secret: if cs.is_empty() { old.client_secret.clone() } else { cs.to_string() },
     };
-    if m.username.is_empty() {
+    if m.oauth() && m.host.is_empty() {
+        m.host = mail::M365_HOST.into();
+    }
+    if m.username.is_empty() || m.oauth() {
         m.password.clear();
     }
     if m.enabled {
@@ -701,13 +839,19 @@ pub async fn email_save(State(st): State<Shared>, c: Console, axum::Form(f): For
             return flash_to(&st, &c, false, p, "/settings/email");
         }
     }
-    let new_pw = if m.username.is_empty() { Some("") } else { (!pw.is_empty()).then_some(pw) };
-    if idp::save_smtp(&st, &m, new_pw).is_err() {
+    let new_pw = if m.username.is_empty() || m.oauth() { Some("") } else { (!pw.is_empty()).then_some(pw) };
+    if idp::save_smtp(&st, &m, new_pw).is_err() || (!cs.is_empty() && idp::save_smtp_client_secret(&st, cs).is_err()) {
         return flash_to(&st, &c, false, "The server couldn't save it", "/settings/email");
     }
     let mut detail = format!("{}: {}:{} ({}), from {}", if m.enabled { "on" } else { "off" }, m.host, m.port, m.security, m.from);
-    if !pw.is_empty() {
+    if m.oauth() {
+        detail.push_str(&format!(", Microsoft 365 OAuth 2.0 (tenant {}, client {})", m.tenant_id, m.client_id));
+    }
+    if !pw.is_empty() && !m.oauth() {
         detail.push_str(", password set");
+    }
+    if !cs.is_empty() {
+        detail.push_str(", client secret set");
     }
     audit(&st, &c, "smtp_settings_changed", detail);
     flash_to(&st, &c, true, "Saved", "/settings/email")

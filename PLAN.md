@@ -32,9 +32,9 @@ which it gets from the server, and shows its fingerprint.
 - [x] End-to-end encryption with key pinning
 - [x] Screen sharing (changed-tile JPEG streaming, adaptive flow control)
 - [x] Mouse and keyboard control
-- [ ] Multiple monitors
+- [x] Multiple monitors
 - [x] View-only sessions
-- [ ] Quality and frame rate settings
+- [x] Quality and frame rate settings
 - [x] Relay fallback that works through NAT and firewalls
 - [x] Direct LAN connections
 - [x] LAN discovery
@@ -105,7 +105,7 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
       generator, web client, recording, audio, privacy mode, service install.
 - [x] **Web client upgrade**: screens, chat, files and clipboard in the
       browser client.
-- [ ] **Round 7, RustDesk only**: drop what RustDesk doesn't have (LDAP group
+- [x] **Round 7, RustDesk only**: drop what RustDesk doesn't have (LDAP group
       mapping and admins group, switching users to LDAP, LDAP auto-create
       switch, preauthorized sessions, a separate chat permission, remote log
       out). Add RustDesk Pro's smaller pieces: invite by email, force logout,
@@ -123,7 +123,7 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
       window, zoom cursor, keyboard mode, full screen, pin toolbar, all
       displays in separate windows. Relative mouse isn't possible yet (GPUI
       has no pointer lock).
-- [ ] **Round 10, client options**: the rest of RustDesk's client settings
+- [x] **Round 10, client options**: the rest of RustDesk's client settings
       and custom client keys: verification method, numeric one-time
       password, unlock settings with a PIN, trusted devices, ID whitelist,
       idle disconnect, remember password, default connect password, proxy,
@@ -132,7 +132,7 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
       (`--get-id`, `--set-id`, `--silent-install`, `--import-config`,
       `--deploy`), config export and import, MSI installer, deb, rpm and
       AppImage packages.
-- [ ] **Round 11, console parity**: control role states and per-user
+- [x] **Round 11, console parity**: control role states and per-user
       roles, the remaining permission switches, audit authentication column,
       file log, more alarms and alarm emails, address book passwords,
       Everyone and Full Control sharing, recycle bin, tag colours, device
@@ -141,22 +141,28 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
       lists, `ALWAYS_USE_RELAY`, server utility commands. Drop the built-in
       "View only" and "Support without files" roles and the separate view
       permission, which RustDesk doesn't have.
-- [ ] **Round 12, Windows and Linux extras**: request elevation and
+- [x] **Round 12, Windows and Linux extras**: request elevation and
       portable elevation, block user input, login screen and UAC capture,
       remote printer, RDP shortcut, Linux DRM capture for the login screen,
       Linux headless (virtual display). Windows virtual display needs a
-      signed driver and stays out unless that becomes possible.
-- [ ] **Round 13, UI cleanup and polish**: go through every screen of the
+      signed driver and stays out unless that becomes possible. Done, with
+      the X11 login screen instead of DRM capture; see UNFINISHED.md.
+- [x] **Round 13, UI cleanup and polish**: go through every screen of the
       app, the web console and the web client. Consistent spacing, sizes,
       icons and wording; empty, loading and error states; dialogs and menus
       that line up; keyboard focus and shortcuts; light and dark themes
-      checked side by side; screenshots before and after in the PR.
-- [ ] **Round 14 (final), optimization**: measure, then make it faster and
+      checked side by side; screenshots before and after in the PR. Done
+      for the app; the web console was checked page by page as text only
+      (no browser here); see UNFINISHED.md.
+- [x] **Round 14 (final), optimization**: measure, then make it faster and
       lighter. Capture and encode time per frame, frame latency, bandwidth
       per codec, CPU and memory of the host, the app and the server, app
       start time, binary and Docker image sizes, release build settings
       (LTO, codegen units, stripping), and the server's database queries.
-      Numbers before and after go in the PR.
+      Numbers before and after go in the PR. Done: audit log indexes, the
+      app without unused icon fonts (115 to 79 MB), a distroless server
+      image, and a faster Linux X11 capture (a still screen from 48% to 9%
+      of a core); see UNFINISHED.md.
 
 Mobile apps stay out, because the app is built on GPUI. The full comparison
 with RustDesk is in `rustdesk-gap.md` in the project files: the round 7 list

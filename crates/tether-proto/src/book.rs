@@ -9,7 +9,7 @@ pub const MAX_ENTRIES: usize = 5000;
 /// Most tags one book may have.
 pub const MAX_TAGS: usize = 200;
 
-/// One computer in an address book. No passwords: those stay on each device.
+/// One computer in an address book.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookEntry {
     /// The computer's ID (or an IP address for direct LAN connections).
@@ -21,6 +21,10 @@ pub struct BookEntry {
     pub tags: Vec<String>,
     #[serde(default)]
     pub note: String,
+    /// This computer's password, shared with everyone who can read the book
+    /// (RustDesk's device password in a shared book). Empty: the book's.
+    #[serde(default)]
+    pub password: String,
 }
 
 /// The contents of a book: its tags (in the order they were made) and entries
@@ -29,6 +33,12 @@ pub struct BookEntry {
 pub struct Book {
     pub tags: Vec<String>,
     pub entries: Vec<BookEntry>,
+    /// Tag colours as 0xRRGGBB (tags without one use the default colour).
+    #[serde(default)]
+    pub colors: Vec<(String, u32)>,
+    /// The book's password, for every computer in it without its own.
+    #[serde(default)]
+    pub password: String,
 }
 
 /// A change to a book.
@@ -44,6 +54,8 @@ pub enum BookOp {
     RenameTag { from: String, to: String },
     /// Delete a tag; the entries that had it stay.
     RemoveTag(String),
+    /// Give a tag a colour (0xRRGGBB); `None` goes back to the default.
+    SetTagColor { tag: String, color: Option<u32> },
 }
 
 /// What the account may do with a book, as the server reports it.
@@ -58,6 +70,9 @@ pub struct BookInfo {
     pub owner: String,
     /// Goes up with every change.
     pub rev: i64,
+    /// Full control: may also rename, share and delete it.
+    #[serde(default)]
+    pub full: bool,
 }
 
 /// The server's answer to a book request.
@@ -88,9 +103,45 @@ pub fn entry_id(s: &str) -> Option<String> {
     ok.then(|| s.to_string())
 }
 
+/// The tag colours the console and the apps offer (0xRRGGBB).
+pub const TAG_COLORS: [(&str, u32); 12] = [
+    ("Red", 0xE53935),
+    ("Pink", 0xD81B60),
+    ("Purple", 0x8E24AA),
+    ("Indigo", 0x3949AB),
+    ("Blue", 0x1E88E5),
+    ("Cyan", 0x00ACC1),
+    ("Teal", 0x00897B),
+    ("Green", 0x43A047),
+    ("Lime", 0xC0CA33),
+    ("Amber", 0xFFB300),
+    ("Orange", 0xFB8C00),
+    ("Brown", 0x6D4C41),
+];
+
+/// The offered colour nearest to `c` (its index in [`TAG_COLORS`]).
+pub fn nearest_color(c: u32) -> usize {
+    let d = |a: u32| {
+        let ch = |x: u32, s: u32| ((x >> s) & 0xff) as i32;
+        (0..3).map(|i| (ch(a, i * 8) - ch(c, i * 8)).pow(2)).sum::<i32>()
+    };
+    (0..TAG_COLORS.len()).min_by_key(|&i| d(TAG_COLORS[i].1)).unwrap_or(0)
+}
+
 impl Book {
     pub fn entry(&self, id: &str) -> Option<&BookEntry> {
         self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// A tag's colour, if it has one.
+    pub fn color(&self, tag: &str) -> Option<u32> {
+        self.colors.iter().find(|(t, _)| t == tag).map(|(_, c)| *c)
+    }
+
+    /// The password to try for an entry: its own, else the book's.
+    pub fn password_for(&self, id: &str) -> Option<&str> {
+        let own = self.entry(id).map(|e| e.password.as_str()).filter(|p| !p.is_empty());
+        own.or(Some(self.password.as_str()).filter(|p| !p.is_empty()))
     }
 
     fn add_tag(&mut self, t: &str) -> Result<(), &'static str> {
@@ -118,7 +169,7 @@ impl Book {
                 if tags.len() > 50 {
                     return Err("too many tags on one computer");
                 }
-                let entry = BookEntry { id: id.clone(), alias: clean(&e.alias, 64), tags, note: clean(&e.note, 500) };
+                let entry = BookEntry { id: id.clone(), alias: clean(&e.alias, 64), tags, note: clean(&e.note, 500), password: e.password.chars().take(128).collect() };
                 let new_tags = entry.tags.iter().filter(|t| !self.tags.contains(t)).count();
                 if self.tags.len() + new_tags > MAX_TAGS {
                     return Err("too many tags in this address book");
@@ -151,8 +202,12 @@ impl Book {
                 }
                 if self.tags.contains(&to) {
                     self.tags.retain(|t| t != from);
+                    self.colors.retain(|(t, _)| t != from);
                 } else if let Some(t) = self.tags.iter_mut().find(|t| *t == from) {
                     *t = to.clone();
+                    if let Some(c) = self.colors.iter_mut().find(|(t, _)| t == from) {
+                        c.0 = to.clone();
+                    }
                 }
                 for e in &mut self.entries {
                     if e.tags.contains(from) {
@@ -163,7 +218,17 @@ impl Book {
                     }
                 }
             }
+            BookOp::SetTagColor { tag, color } => {
+                if !self.tags.contains(tag) {
+                    return Err("there's no such tag");
+                }
+                self.colors.retain(|(t, _)| t != tag);
+                if let Some(c) = color {
+                    self.colors.push((tag.clone(), c & 0xFF_FFFF));
+                }
+            }
             BookOp::RemoveTag(t) => {
+                self.colors.retain(|(x, _)| x != t);
                 self.tags.retain(|x| x != t);
                 for e in &mut self.entries {
                     e.tags.retain(|x| x != t);
@@ -179,7 +244,7 @@ mod tests {
     use super::*;
 
     fn e(id: &str, alias: &str, tags: &[&str]) -> BookEntry {
-        BookEntry { id: id.into(), alias: alias.into(), tags: tags.iter().map(|t| t.to_string()).collect(), note: String::new() }
+        BookEntry { id: id.into(), alias: alias.into(), tags: tags.iter().map(|t| t.to_string()).collect(), ..Default::default() }
     }
 
     #[test]
