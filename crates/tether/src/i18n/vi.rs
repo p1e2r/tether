@@ -500,4 +500,8 @@ pub const T: &[(&str, &str)] = &[
     ("{0} {1} is available", "{0} {1} đã có"),
     ("Other settings", "Cài đặt khác"),
     ("This app logs in with single sign-on only, and the server has none set up.", "Ứng dụng này chỉ đăng nhập bằng đăng nhập một lần, và máy chủ chưa thiết lập."),
+    ("Block the user's input", "Chặn thao tác của người dùng"),
+    ("Change this computer's settings", "Thay đổi cài đặt của máy này"),
+    ("Remote printer", "Máy in từ xa"),
+    ("These permissions are managed by your organization", "Các quyền này do tổ chức của bạn quản lý"),
 ];

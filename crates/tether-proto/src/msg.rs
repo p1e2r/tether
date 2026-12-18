@@ -43,6 +43,18 @@ pub struct Permissions {
     /// settings saved before it follow `view`.
     #[serde(default)]
     pub camera: bool,
+    /// Block the host's own mouse and keyboard while the session goes on.
+    /// Added in round 11; settings saved before it follow `input`.
+    #[serde(default)]
+    pub block_input: bool,
+    /// Change this computer's settings from the session (RustDesk's remote
+    /// configuration modification). Added in round 11.
+    #[serde(default)]
+    pub remote_config: bool,
+    /// Print on the controller's printer (RustDesk's remote printer). Added
+    /// in round 11; settings saved before it follow `view`.
+    #[serde(default)]
+    pub printer: bool,
 }
 
 impl Permissions {
@@ -58,6 +70,9 @@ impl Permissions {
         privacy: true,
         terminal: true,
         camera: true,
+        block_input: true,
+        remote_config: true,
+        printer: true,
     };
     pub const NONE: Permissions = Permissions {
         view: false,
@@ -71,6 +86,9 @@ impl Permissions {
         privacy: false,
         terminal: false,
         camera: false,
+        block_input: false,
+        remote_config: false,
+        printer: false,
     };
     /// Chat comes with every session that shows the screen or files, as in
     /// RustDesk, where it isn't a permission of its own.
@@ -90,6 +108,9 @@ impl Permissions {
             privacy: self.privacy && o.privacy,
             terminal: self.terminal && o.terminal,
             camera: self.camera && o.camera,
+            block_input: self.block_input && o.block_input,
+            remote_config: self.remote_config && o.remote_config,
+            printer: self.printer && o.printer,
         }
     }
     /// Everything either side allows.
@@ -106,10 +127,13 @@ impl Permissions {
             privacy: self.privacy || o.privacy,
             terminal: self.terminal || o.terminal,
             camera: self.camera || o.camera,
+            block_input: self.block_input || o.block_input,
+            remote_config: self.remote_config || o.remote_config,
+            printer: self.printer || o.printer,
         }
     }
     /// The permissions as (field name, label, value), in display order.
-    pub fn fields(self) -> [(&'static str, &'static str, bool); 11] {
+    pub fn fields(self) -> [(&'static str, &'static str, bool); 14] {
         [
             ("view", "See the screen", self.view),
             ("input", "Mouse and keyboard", self.input),
@@ -122,6 +146,9 @@ impl Permissions {
             ("privacy", "Privacy mode (blank the screen)", self.privacy),
             ("terminal", "Terminal", self.terminal),
             ("camera", "Camera", self.camera),
+            ("block_input", "Block the user's input", self.block_input),
+            ("remote_config", "Change this computer's settings", self.remote_config),
+            ("printer", "Remote printer", self.printer),
         ]
     }
     /// Set one permission by its field name (see `fields`); false if unknown.
@@ -138,6 +165,9 @@ impl Permissions {
             "privacy" => &mut self.privacy,
             "terminal" => &mut self.terminal,
             "camera" => &mut self.camera,
+            "block_input" => &mut self.block_input,
+            "remote_config" => &mut self.remote_config,
+            "printer" => &mut self.printer,
             _ => return false,
         };
         *f = on;
@@ -155,6 +185,9 @@ impl Permissions {
                 privacy: false,
                 terminal: false,
                 camera: false,
+                block_input: false,
+                remote_config: false,
+                printer: false,
                 ..self
             },
             SessionKind::Terminal => Permissions {

@@ -500,4 +500,8 @@ pub const T: &[(&str, &str)] = &[
     ("{0} {1} is available", "{0} {1}을(를) 사용할 수 있습니다"),
     ("Other settings", "기타 설정"),
     ("This app logs in with single sign-on only, and the server has none set up.", "이 앱은 싱글 사인온으로만 로그인하지만 서버에 설정된 것이 없습니다."),
+    ("Block the user's input", "사용자 입력 차단"),
+    ("Change this computer's settings", "이 컴퓨터의 설정 변경"),
+    ("Remote printer", "원격 프린터"),
+    ("These permissions are managed by your organization", "이 권한은 조직에서 관리합니다"),
 ];

@@ -45,6 +45,7 @@ pub async fn run(
     controller: Controller,
     kind: SessionKind,
     server_perms: Permissions,
+    force: Permissions,
     controller_pubkey: Option<Vec<u8>>,
 ) {
     let who = controller.id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| controller.ip.clone());
@@ -68,7 +69,7 @@ pub async fn run(
             transport::handshake(sink, stream, &keypair, false, pinned).await
         };
         let (e, direct) = first_ok(relayed, punched).await?;
-        serve(&core, &to_server, &session, &controller, Some(kind), server_perms, e, direct).await
+        serve(&core, &to_server, &session, &controller, Some(kind), (server_perms, force), e, direct).await
     };
     match joined.await {
         Ok(true) => {
@@ -116,7 +117,7 @@ async fn serve(
     session: &str,
     controller: &Controller,
     expected: Option<SessionKind>,
-    server_perms: Permissions,
+    (server_perms, force): (Permissions, Permissions),
     mut e: transport::Established,
     direct: bool,
 ) -> Result<bool> {
@@ -129,9 +130,10 @@ async fn serve(
     }
     let who = format!("{name}{}", from_id.as_deref().map(|i| format!(" ({})", tether_proto::id::pretty(i))).unwrap_or_default());
     let refuse = |reason: &str| Msg::AuthResult { ok: false, reason: Some(reason.into()), perms: Permissions::NONE, displays: vec![], info: None };
-    // What the session may do: the server's control role, this computer's
-    // managed settings and the kind of session, whichever allows least.
-    let perms = Permissions::ALL.intersect(server_perms).intersect(cfg.host_perms()).for_kind(kind);
+    // What the session may do: this computer's own permission settings plus
+    // what the control role turns on, then capped by the control role, the
+    // managed settings and the kind of session.
+    let perms = cfg.local_perms().union(force).intersect(server_perms).intersect(cfg.host_perms()).for_kind(kind);
     let refused = if !cfg.incoming_allowed() {
         Some("this computer doesn't accept incoming sessions (managed by its organization)")
     } else if !cfg.ip_allowed(&controller.ip) {
@@ -992,7 +994,7 @@ pub async fn run_direct(core: CoreRef, to_server: mpsc::UnboundedSender<ToServer
     let res = async {
         let (sink, stream) = transport::tcp_frames(tcp);
         let e = transport::handshake(sink, stream, &core.cfg().keypair, false, None).await?;
-        serve(&core, &to_server, &session, &controller, None, Permissions::ALL, e, true).await
+        serve(&core, &to_server, &session, &controller, None, (Permissions::ALL, Permissions::NONE), e, true).await
     };
     match res.await {
         Ok(true) => {

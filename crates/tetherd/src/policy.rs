@@ -98,10 +98,11 @@ pub fn user_group_options(st: &AppState, a: &Actor, id: i64, same_group: bool, m
         None => None,
     };
     st.db.set_user_group_options(id, same_group, member_role).map_err(internal)?;
-    a.audit(st, "group_update", "", match (same_group, role) {
-        (false, _) => format!("user group \"{name}\": members don't reach each other's devices"),
-        (true, Some(r)) => format!("user group \"{name}\": members reach each other's devices as \"{}\"", r.name),
-        (true, None) => format!("user group \"{name}\": members reach each other's devices with full control"),
+    let _ = role;
+    a.audit(st, "group_update", "", if same_group {
+        format!("user group \"{name}\": members reach each other's devices")
+    } else {
+        format!("user group \"{name}\": members don't reach each other's devices")
     });
     Ok(())
 }
@@ -135,6 +136,21 @@ pub fn move_users(st: &AppState, a: &Actor, users: &[i64], group: i64) -> Res<us
     }
     let n = st.db.set_users_group(users, Some(group)).map_err(internal)?;
     a.audit(st, "group_members", "", format!("{} → user group \"{gname}\"", names.join(", ")));
+    crate::rendezvous::push_strategies(st);
+    Ok(n)
+}
+
+/// Give users' devices a strategy of their own, or take it off (admins and
+/// `users.change_strategy`).
+pub fn user_strategy(st: &AppState, a: &Actor, users: &[i64], strategy: Option<i64>) -> Res<usize> {
+    a.need(st, Perm::UsersChangeStrategy, On::Any)?;
+    let s = strategy_name(st, strategy)?;
+    let mut names = Vec::new();
+    for u in users {
+        names.push(crate::actions::target_for(st, a, *u, Perm::UsersChangeStrategy)?.name);
+    }
+    let n = st.db.set_users_strategy(users, strategy).map_err(internal)?;
+    a.audit(st, "strategy_assign", "", format!("devices of {}: {s}", names.join(", ")));
     crate::rendezvous::push_strategies(st);
     Ok(n)
 }
@@ -183,29 +199,78 @@ fn perms_text(p: &Permissions) -> String {
     if on.is_empty() { "nothing".into() } else { on.join(", ") }
 }
 
-pub fn create_role(st: &AppState, a: &Actor, name: &str, perms: Permissions) -> Res<i64> {
+fn role_text(perms: &Permissions, force: &Permissions, enabled: bool) -> String {
+    let forced = perms_text(&force.intersect(*perms));
+    let off: Vec<&str> = perms.fields().iter().filter(|f| !f.2).map(|f| f.0).collect();
+    format!(
+        "{}enable {forced}; disable {}",
+        if enabled { "" } else { "(off) " },
+        if off.is_empty() { "nothing".to_string() } else { off.join(", ") }
+    )
+}
+
+pub fn create_role(st: &AppState, a: &Actor, name: &str, perms: Permissions, force: Permissions, enabled: bool) -> Res<i64> {
     a.need(st, Perm::ControlRolesEdit, On::Any)?;
     let name = name_of(name, "role")?;
-    let id = st.db.create_role(&name, &perms).map_err(taken)?;
-    a.audit(st, "role_create", "", format!("\"{name}\": {}", perms_text(&perms)));
+    if crate::store::RESERVED_ROLES.iter().any(|(_, n)| n.eq_ignore_ascii_case(&name)) {
+        return Err(format!("\"{name}\" is a reserved role name"));
+    }
+    let perms = Permissions { view: true, ..perms };
+    let id = st.db.create_role(&name, &perms, &force, enabled).map_err(taken)?;
+    a.audit(st, "role_create", "", format!("\"{name}\": {}", role_text(&perms, &force, enabled)));
     Ok(id)
 }
 
-pub fn update_role(st: &AppState, a: &Actor, id: i64, name: &str, perms: Permissions) -> Res {
+pub fn update_role(st: &AppState, a: &Actor, id: i64, name: &str, perms: Permissions, force: Permissions, enabled: bool) -> Res {
     a.need(st, Perm::ControlRolesEdit, On::Any)?;
     let old = role(st, id)?;
-    let name = name_of(name, "role")?;
-    st.db.update_role(id, &name, &perms).map_err(taken)?;
-    a.audit(st, "role_update", "", format!("\"{}\"{}: {}", old.name, if old.name != name { format!(" renamed to \"{name}\"") } else { String::new() }, perms_text(&perms)));
+    let name = if old.reserved.is_some() { old.name.clone() } else { name_of(name, "role")? };
+    if old.reserved.is_none() && crate::store::RESERVED_ROLES.iter().any(|(_, n)| n.eq_ignore_ascii_case(&name)) {
+        return Err(format!("\"{name}\" is a reserved role name"));
+    }
+    let perms = Permissions { view: true, ..perms };
+    st.db.update_role(id, &name, &perms, &force, enabled).map_err(taken)?;
+    a.audit(
+        st,
+        "role_update",
+        "",
+        format!("\"{}\"{}: {}", old.name, if old.name != name { format!(" renamed to \"{name}\"") } else { String::new() }, role_text(&perms, &force, enabled)),
+    );
     Ok(())
+}
+
+/// Give users a control role (`None`: Default).
+pub fn set_users_role(st: &AppState, a: &Actor, users: &[i64], role_id: Option<i64>) -> Res<usize> {
+    a.need(st, Perm::UsersChangeControlRole, On::Any)?;
+    let rname = match role_id {
+        Some(r) => {
+            let r = role(st, r)?;
+            if r.reserved.as_deref() == Some("not_logged") {
+                return Err("\"Not Logged\" is for people who aren't logged in".into());
+            }
+            // Default is stored as no role of their own.
+            if r.reserved.is_some() { None } else { Some(r) }
+        }
+        None => None,
+    };
+    let mut names = Vec::new();
+    for u in users {
+        names.push(crate::actions::target_for(st, a, *u, Perm::UsersChangeControlRole)?.name);
+    }
+    let n = st.db.set_users_role(users, rname.as_ref().map(|r| r.id)).map_err(internal)?;
+    a.audit(st, "user_role", "", format!("{} → control role \"{}\"", names.join(", "), rname.map(|r| r.name).unwrap_or_else(|| "Default".into())));
+    Ok(n)
 }
 
 pub fn delete_role(st: &AppState, a: &Actor, id: i64) -> Res {
     a.need(st, Perm::ControlRolesEdit, On::Any)?;
     let r = role(st, id)?;
+    if r.reserved.is_some() {
+        return Err(format!("\"{}\" is reserved and can't be deleted (turn it off instead)", r.name));
+    }
     let uses = st.db.role_uses(id).map_err(internal)?;
     if uses > 0 {
-        return Err(format!("\"{}\" is used by {uses} access rule{} or group{}; change those first", r.name, if uses == 1 { "" } else { "s" }, if uses == 1 { "" } else { "s" }));
+        return Err(format!("\"{}\" is the control role of {uses} user{}; change theirs first", r.name, if uses == 1 { "" } else { "s" }));
     }
     st.db.delete_role(id).map_err(internal)?;
     a.audit(st, "role_delete", "", format!("\"{}\"", r.name));
@@ -220,7 +285,8 @@ pub fn rule_text(st: &AppState, user_group: i64, target: Target, role_id: i64) -
         Target::UserGroup(g) => format!("devices of user group \"{}\"", group_name(st, false, g)?),
         Target::DeviceGroup(g) => format!("device group \"{}\"", group_name(st, true, g)?),
     };
-    Ok(format!("\"{from}\" → {to} as \"{}\"", role(st, role_id)?.name))
+    let _ = role_id;
+    Ok(format!("\"{from}\" → {to}"))
 }
 
 pub fn put_rule(st: &AppState, a: &Actor, user_group: i64, target: Target, role_id: i64) -> Res<i64> {

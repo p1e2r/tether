@@ -132,6 +132,13 @@ pub struct Config {
     /// Only let people in while this app's window is open.
     #[serde(default)]
     pub only_window_open: bool,
+    /// What people who connect may do here (RustDesk's Permissions:
+    /// full access, screen share or custom).
+    #[serde(default)]
+    pub access_mode: AccessMode,
+    /// The custom choice, used when `access_mode` is `Custom`.
+    #[serde(default = "own_perms_default")]
+    pub own_perms: Permissions,
     /// Tried first when connecting to a computer with no remembered
     /// password (RustDesk's "Default connection password").
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -160,6 +167,53 @@ pub struct Config {
 fn six() -> u8 {
     6
 }
+
+/// The permissions this computer gives people who connect, before the
+/// server's control role and strategy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessMode {
+    /// Everything.
+    #[default]
+    Full,
+    /// Seeing the screen only.
+    View,
+    /// The ticked permissions.
+    Custom,
+}
+
+impl AccessMode {
+    pub const ALL: [AccessMode; 3] = [AccessMode::Full, AccessMode::View, AccessMode::Custom];
+    pub fn label(self) -> &'static str {
+        match self {
+            AccessMode::Full => "Full access",
+            AccessMode::View => "Screen share",
+            AccessMode::Custom => "Custom",
+        }
+    }
+}
+
+/// RustDesk's defaults: everything on but changing this computer's settings.
+pub fn own_perms_default() -> Permissions {
+    Permissions { remote_config: false, ..Permissions::ALL }
+}
+
+/// RustDesk's option key for each of this computer's permissions.
+pub const PERM_KEYS: [(&str, &str); 13] = [
+    ("enable-keyboard", "input"),
+    ("enable-clipboard", "clipboard"),
+    ("enable-file-transfer", "file_transfer"),
+    ("enable-camera", "camera"),
+    ("enable-terminal", "terminal"),
+    ("enable-audio", "audio"),
+    ("enable-tunnel", "tunnel"),
+    ("enable-remote-restart", "actions"),
+    ("enable-record-session", "recording"),
+    ("enable-block-input", "block_input"),
+    ("allow-remote-config-modification", "remote_config"),
+    ("enable-remote-printer", "printer"),
+    ("enable-privacy-mode", "privacy"),
+];
 
 /// Which password lets an incoming session in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -623,6 +677,8 @@ impl Config {
                 settings_pin: None,
                 idle_minutes: 0,
                 only_window_open: false,
+                access_mode: AccessMode::Full,
+                own_perms: own_perms_default(),
                 default_password: String::new(),
                 two_factor: None,
                 two_factor_step: 0,
@@ -895,7 +951,18 @@ impl Config {
             }
             "codec-preference" => self.codec = if v == "h264" { CodecPref::H264 } else { CodecPref::Auto },
             "enable-open-new-connections-in-tabs" => self.new_window = !yes,
-            _ => {}
+            "access-mode" => {
+                self.access_mode = match v {
+                    "view" => AccessMode::View,
+                    "custom" => AccessMode::Custom,
+                    _ => AccessMode::Full,
+                }
+            }
+            k => {
+                if let Some((_, field)) = PERM_KEYS.iter().find(|(name, _)| *name == k) {
+                    self.own_perms.set(field, yes);
+                }
+            }
         }
     }
 
@@ -998,6 +1065,16 @@ impl Config {
 
     pub fn always_notify(&self) -> bool {
         self.managed.always_notify == Some(true)
+    }
+
+    /// What this computer's own permission settings give (the control role
+    /// may turn more on, and the strategy and role may take some away).
+    pub fn local_perms(&self) -> Permissions {
+        match self.access_mode {
+            AccessMode::Full => Permissions::ALL,
+            AccessMode::View => Permissions { view: true, ..Permissions::NONE },
+            AccessMode::Custom => Permissions { view: true, ..self.own_perms },
+        }
     }
 
     /// What controllers may do at most on this computer.

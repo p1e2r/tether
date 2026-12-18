@@ -500,4 +500,8 @@ pub const T: &[(&str, &str)] = &[
     ("{0} {1} is available", "{0} {1} が利用可能です"),
     ("Other settings", "その他の設定"),
     ("This app logs in with single sign-on only, and the server has none set up.", "このアプリはシングルサインオンでのみログインしますが、サーバーに設定がありません。"),
+    ("Block the user's input", "ユーザーの入力をブロック"),
+    ("Change this computer's settings", "このコンピューターの設定を変更"),
+    ("Remote printer", "リモートプリンター"),
+    ("These permissions are managed by your organization", "これらの権限は組織によって管理されています"),
 ];

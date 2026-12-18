@@ -276,6 +276,10 @@ pub enum FromServer {
         perms: Permissions,
         /// Controller's public key so the host can check it in the Noise handshake.
         controller_pubkey: Option<Vec<u8>>,
+        /// What the controller's control role turns on whatever this
+        /// computer's own permission settings say ("Enable" in the role).
+        /// `perms` still caps it. Added in round 11.
+        force: Permissions,
     },
     StrategyUpdate(Strategy),
     /// Admin closed a session from the console.

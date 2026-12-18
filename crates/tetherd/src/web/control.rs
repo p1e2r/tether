@@ -14,7 +14,7 @@ use crate::{
     adminroles::{self, Grants, On, Perm},
     db::Scope,
     policy,
-    store::{Role, StrategyRow},
+    store::{Role, RoleState, StrategyRow},
     Shared,
 };
 use axum::{
@@ -65,13 +65,6 @@ fn id_of(s: &str) -> Option<i64> {
     s.trim().parse().ok()
 }
 
-fn role_name(roles: &[Role], id: Option<i64>) -> String {
-    match id {
-        None => "Full control".into(),
-        Some(id) => roles.iter().find(|r| r.id == id).map(|r| r.name.clone()).unwrap_or_else(|| "?".into()),
-    }
-}
-
 fn strategy_name(list: &[StrategyRow], id: Option<i64>) -> Markup {
     match id.and_then(|id| list.iter().find(|s| s.id == id)) {
         Some(s) => html! { a.chip.primary href={ "/strategies/" (s.id) } { (icon_small("tune")) (s.name) } },
@@ -99,7 +92,6 @@ pub async fn groups(State(st): State<Shared>, c: Console) -> Response {
     let (edit_u, edit_d) = (gr.can(Perm::UserGroupsEdit, On::Any), gr.can(Perm::DeviceGroupsEdit, On::Any));
     let ugs = st.db.user_groups().unwrap_or_default();
     let dgs = st.db.device_groups().unwrap_or_default();
-    let roles = st.db.roles().unwrap_or_default();
     let strategies = st.db.strategies().unwrap_or_default();
     let body = html! {
         p.muted.narrow {
@@ -143,7 +135,7 @@ pub async fn groups(State(st): State<Shared>, c: Console) -> Response {
                                 @if !g.note.is_empty() { span.sub { (g.note) } }
                             }
                             td { (g.members) }
-                            td { @if g.same_group { span.chip.ok { (role_name(&roles, g.member_role)) } } @else { span.muted { "No" } } }
+                            td { @if g.same_group { span.chip.ok { "Yes" } } @else { span.muted { "No" } } }
                             td { (strategy_name(&strategies, g.strategy)) }
                             td.actions { a.btn.text.small href={ "/groups/user/" (g.id) } { "Manage" } }
                         }
@@ -200,7 +192,6 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
     let edit = gr.can(if device { Perm::DeviceGroupsEdit } else { Perm::UserGroupsEdit }, On::Any);
     let set_strategy = gr.can(if device { Perm::DeviceGroupsChangeStrategy } else { Perm::UserGroupsEdit }, On::Any);
     let strategies = st.db.strategies().unwrap_or_default();
-    let roles = st.db.roles().unwrap_or_default();
     let base = format!("/groups/{kind}/{id}");
     let (name, note, builtin, strategy, count) = if device {
         match st.db.device_group(id).ok().flatten() {
@@ -236,7 +227,7 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
                 dl.kv {
                     dt { (if device { "Devices" } else { "Members" }) } dd { (count) }
                     dt { "Strategy" } dd { (strategy_name(&strategies, strategy)) }
-                    @if let Some(g) = &ug { dt { "Each other's devices" } dd { @if g.same_group { (role_name(&roles, g.member_role)) } @else { "No" } } }
+                    @if let Some(g) = &ug { dt { "Each other's devices" } dd { @if g.same_group { "Yes" } @else { "No" } } }
                     @if !note.is_empty() { dt { "Note" } dd { (note) } }
                 }
             }
@@ -252,17 +243,10 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
             @if let (true, Some(g)) = (edit, &ug) {
                 div.card {
                     h3 { "Members reach each other's devices" }
-                    p.muted { "When on, every member may connect to the devices the other members own, with the role below." }
+                    p.muted { "When on, every member may connect to the devices the other members own, with their own control role." }
                     form method="post" action={ (base) "/options" } {
                         (view::csrf(&c.csrf))
                         label.check { input type="checkbox" name="same_group" value="1" checked[g.same_group]; span { "On" } }
-                        div.field {
-                            label for="mr" { "Control role" }
-                            select #mr name="member_role" {
-                                option value="" selected[g.member_role.is_none()] { "Full control" }
-                                @for r in &roles { @if r.name != "Full control" { option value=(r.id) selected[g.member_role == Some(r.id)] { (r.name) } } }
-                            }
-                        }
                         div.row.end { button.btn.tonal type="submit" { "Save" } }
                     }
                 }
@@ -291,7 +275,6 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
                                     Target::DeviceGroup(_) => { "this group's devices" }
                                     Target::UserGroup(t) => { "the devices of \"" (ug_name(t)) "\"" }
                                 }
-                                " as \"" (role_name(&roles, Some(r.role))) "\""
                             }
                         }
                     }
@@ -366,7 +349,7 @@ pub async fn group_action(State(st): State<Shared>, c: Console, Path((kind, id, 
     let action2 = action.clone();
     let r = run(&st, &c, move |st, a| match action2.as_str() {
         "info" => policy::update_group(st, a, device, id, field(&f2, "name"), field(&f2, "note")).map(|_| "Saved"),
-        "options" => policy::user_group_options(st, a, id, field(&f2, "same_group") == "1", id_of(field(&f2, "member_role"))).map(|_| "Saved"),
+        "options" => policy::user_group_options(st, a, id, field(&f2, "same_group") == "1", None).map(|_| "Saved"),
         "strategy" => policy::group_strategy(st, a, device, id, id_of(field(&f2, "strategy"))).map(|_| "Strategy assigned; online devices have it now"),
         "delete" => policy::delete_group(st, a, device, id).map(|_| "Group deleted"),
         _ => Err("Unknown action".into()),
@@ -389,10 +372,24 @@ pub async fn users_bulk(State(st): State<Shared>, c: Console, axum::Form(f): Mul
     if ids.is_empty() {
         return flash_to(&st, &c, false, "Tick the users to move first", &back);
     }
-    let Some(group) = id_of(field(&one, "group")) else { return flash_to(&st, &c, false, "Pick a group", &back) };
-    let r = run(&st, &c, move |st, a| policy::move_users(st, a, &ids, group)).await;
+    let n = ids.len();
+    let s = if n == 1 { "" } else { "s" };
+    let r = match field(&one, "do") {
+        "role" => {
+            let role = id_of(field(&one, "control_role"));
+            run(&st, &c, move |st, a| policy::set_users_role(st, a, &ids, role)).await.map(|_| format!("Control role set for {n} user{s}"))
+        }
+        "strategy" => {
+            let strategy = id_of(field(&one, "strategy"));
+            run(&st, &c, move |st, a| policy::user_strategy(st, a, &ids, strategy)).await.map(|_| format!("Strategy set for {n} user{s}"))
+        }
+        _ => match id_of(field(&one, "group")) {
+            Some(group) => run(&st, &c, move |st, a| policy::move_users(st, a, &ids, group)).await.map(|_| format!("Moved {n} user{s}")),
+            None => Err("Pick a group".into()),
+        },
+    };
     match r {
-        Ok(n) => flash_to(&st, &c, true, &format!("Moved {n} user{}", if n == 1 { "" } else { "s" }), &back),
+        Ok(m) => flash_to(&st, &c, true, &m, &back),
         Err(e) => flash_to(&st, &c, false, &e, &back),
     }
 }
@@ -430,13 +427,26 @@ pub async fn devices_bulk(State(st): State<Shared>, c: Console, axum::Form(f): M
 /// The bulk bar above the Users list.
 pub fn users_bulk_bar(st: &Shared, csrf: &str) -> Markup {
     let ugs = st.db.user_groups().unwrap_or_default();
+    let roles = st.db.roles().unwrap_or_default();
+    let strategies = st.db.strategies().unwrap_or_default();
     html! {
         form #bulk .bulk method="post" action="/users/bulk" {
             (view::csrf(csrf))
             span.lbl { "Ticked users:" }
             label.sr for="bg" { "User group" }
             select #bg name="group" { @for g in &ugs { option value=(g.id) { (g.name) } } }
-            button.btn.tonal.small type="submit" { (icon("group")) "Move to group" }
+            button.btn.tonal.small type="submit" name="do" value="group" { (icon("group")) "Move to group" }
+            label.sr for="br" { "Control role" }
+            select #br name="control_role" {
+                @for r in &roles {
+                    @if r.reserved.as_deref() == Some("default") { option value="" { (r.name) } }
+                    @else if r.reserved.is_none() { option value=(r.id) { (r.name) } }
+                }
+            }
+            button.btn.tonal.small type="submit" name="do" value="role" { "Set control role" }
+            label.sr for="strategy" { "Strategy" }
+            (strategy_select("strategy", &strategies, None, "No strategy"))
+            button.btn.tonal.small type="submit" name="do" value="strategy" { "Set strategy" }
         }
     }
 }
@@ -481,6 +491,54 @@ pub fn user_group_card(st: &Shared, csrf: &str, user_id: i64, group: Option<i64>
                     select #ug name="group" { @for g in &ugs { option value=(g.id) selected[current == Some(g.id)] { (g.name) } } }
                 }
                 div.row.end { button.btn.tonal type="submit" { "Save group" } }
+            }
+        }
+    }
+}
+
+/// The control role card on a user's page.
+pub fn user_role_card(st: &Shared, csrf: &str, user_id: i64) -> Markup {
+    let roles = st.db.roles().unwrap_or_default();
+    let current = st.db.user_role(user_id).ok().flatten();
+    html! {
+        div.card {
+            h3 { "Control role" }
+            p.muted { "What they may do in a session on someone else's computer. Default is used when they have none, or theirs is off." }
+            form method="post" action="/users/bulk" {
+                (view::csrf(csrf))
+                input type="hidden" name="sel" value=(user_id);
+                input type="hidden" name="back" value={ "/users/" (user_id) };
+                input type="hidden" name="do" value="role";
+                div.field {
+                    label for="ucr" { "Role" }
+                    select #ucr name="control_role" {
+                        @for r in &roles {
+                            @if r.reserved.as_deref() == Some("default") { option value="" selected[current.is_none()] { (r.name) } }
+                            @else if r.reserved.is_none() { option value=(r.id) selected[current == Some(r.id)] { (r.name) @if !r.enabled { " (off)" } } }
+                        }
+                    }
+                }
+                div.row.end { button.btn.tonal type="submit" { "Save role" } }
+            }
+        }
+    }
+}
+
+/// The strategy card on a user's page: settings for the devices they own.
+pub fn user_strategy_card(st: &Shared, csrf: &str, user_id: i64) -> Markup {
+    let strategies = st.db.strategies().unwrap_or_default();
+    let current = st.db.user_strategy(user_id).ok().flatten();
+    html! {
+        div.card {
+            h3 { "Strategy" }
+            p.muted { "Settings for the devices they own. A device's own strategy wins over this; this wins over the device group's, the user group's and the server default." }
+            form method="post" action="/users/bulk" {
+                (view::csrf(csrf))
+                input type="hidden" name="sel" value=(user_id);
+                input type="hidden" name="back" value={ "/users/" (user_id) };
+                input type="hidden" name="do" value="strategy";
+                div.field { label for="strategy" { "Strategy" } (strategy_select("strategy", &strategies, current, "None")) }
+                div.row.end { button.btn.tonal type="submit" { "Assign" } }
             }
         }
     }
@@ -546,9 +604,40 @@ fn perm_checks(prefix: &str, p: &Permissions) -> Markup {
 }
 
 /// A control role's permissions as one line (read-only view).
-fn perms_line(p: &Permissions) -> String {
-    let on: Vec<&str> = p.fields().into_iter().filter(|f| f.2).map(|f| f.1).collect();
-    if on.is_empty() { "Nothing".into() } else { on.join(", ") }
+fn role_line(r: &Role) -> String {
+    let pick = |want: RoleState| -> Vec<&'static str> {
+        r.perms.fields().into_iter().filter(|f| f.0 != "view" && r.state(f.0) == want).map(|f| f.1).collect()
+    };
+    let (on, off) = (pick(RoleState::Enable), pick(RoleState::Disable));
+    let mut parts = Vec::new();
+    if !on.is_empty() {
+        parts.push(format!("Enable: {}", on.join(", ")));
+    }
+    if !off.is_empty() {
+        parts.push(format!("Disable: {}", off.join(", ")));
+    }
+    if parts.is_empty() { "Everything follows the client's settings".into() } else { parts.join(". ") }
+}
+
+/// One select per permission: use client settings, enable or disable.
+fn role_states(r: Option<&Role>) -> Markup {
+    html! {
+        div.states {
+            @for (name, label, _) in Permissions::ALL.fields() {
+                @if name != "view" {
+                    @let now = r.map(|r| r.state(name)).unwrap_or(RoleState::Client);
+                    div.field.inline {
+                        label { (label) }
+                        select name={ "s_" (name) } {
+                            @for st in [RoleState::Client, RoleState::Enable, RoleState::Disable] {
+                                option value=(format!("{st:?}").to_lowercase()) selected[st == now] { (st.label()) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn perms_from_form(prefix: &str, f: &HashMap<String, String>) -> Permissions {
@@ -557,6 +646,19 @@ fn perms_from_form(prefix: &str, f: &HashMap<String, String>) -> Permissions {
         p.set(name, field(f, &format!("{prefix}{name}")) == "1");
     }
     p
+}
+
+fn states_from_form(f: &HashMap<String, String>) -> Result<(Permissions, Permissions), String> {
+    let mut states = std::collections::BTreeMap::new();
+    for (name, _, _) in Permissions::NONE.fields() {
+        if name == "view" {
+            continue;
+        }
+        if let Some(st) = RoleState::parse(field(f, &format!("s_{name}"))) {
+            states.insert(name.to_string(), st);
+        }
+    }
+    Role::from_states(&states)
 }
 
 pub async fn access(State(st): State<Shared>, c: Console) -> Response {
@@ -579,11 +681,11 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
             ol.explain {
                 li { "Admins may reach every device, with full control. Owners have full control of their own devices." }
                 li { "A user group can let its members reach each other's devices (on the group's page)." }
-                li { "The rules below let a user group reach a device group, or the devices of another user group, with a control role. Several matching rules add up." }
+                li { "The rules below let a user group reach a device group, or the devices of another user group. Several matching rules add up." }
                 li { "Anyone else logged in is refused on managed devices (ones with an owner or in a device group other than Default)." }
                 li { "Someone not logged in is let through to the device's password unless its strategy requires a login." }
             }
-            p.muted { "The device then allows only what both the role and its own settings allow." }
+            p.muted { "What a session may do then comes from the controller's control role (below): each permission follows the connected computer's own setting, or is turned on or off whatever it says." }
         }
         @if see_rules {
         h3.section { "Access rules" }
@@ -602,10 +704,6 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
                         optgroup label="User groups" { @for g in &ugs { option value={ "u" (g.id) } { "Devices owned by " (g.name) } } }
                     }
                 }
-                div.field {
-                    label for="rr" { "As" }
-                    select #rr name="role" { @for r in &roles { option value=(r.id) { (r.name) } } }
-                }
                 div.field { label { "\u{00a0}" } button.btn type="submit" { (icon("add")) "Add rule" } }
             }
         } }
@@ -613,7 +711,7 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
             @if rules.is_empty() { div.empty { "No access rules yet: only admins, owners and same-group members reach managed devices." } }
             @else {
                 table {
-                    thead { tr { th { "Members of" } th { "May reach" } th { "Control role" } th { "Added" } th {} } }
+                    thead { tr { th { "Members of" } th { "May reach" } th { "Added" } th {} } }
                     tbody {
                         @for r in &rules {
                             tr {
@@ -624,7 +722,6 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
                                         Target::UserGroup(g) => { "Devices owned by " a href={ "/groups/user/" (g) } { (ug_name(g)) } }
                                     }
                                 }
-                                td { (role_name(&roles, Some(r.role))) }
                                 td { (when(r.created)) }
                                 td.actions {
                                     @if edit_rules {
@@ -642,23 +739,32 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
         }
         @if see_roles {
         h3.section { "Control roles" }
-        p.muted { "What a controller may do once connected. Roles are used by access rules and by user groups whose members reach each other's devices." }
+        p.muted {
+            "What a controller may do once connected, as in RustDesk. Each user has one (on their page); \"Default\" is for everyone without one, "
+            "or whose role is off, and \"Not Logged\" for people not logged in to this server. A role that is off leaves everything to the connected computer."
+        }
         @if !edit_roles { (read_only("the control roles")) }
         div.cards {
             @for r in &roles {
                 @if !edit_roles {
                     div.card {
-                        h3 { (r.name) }
-                        p { (perms_line(&r.perms)) }
+                        h3 { (r.name) @if !r.enabled { " " span.chip { "Off" } } }
+                        p { (role_line(r)) }
                     }
                 } @else { div.card {
                     form method="post" action={ "/access/roles/" (r.id) "/save" } {
                         (view::csrf(&c.csrf))
-                        div.field { label for={ "rn" (r.id) } { "Name" } input id={ "rn" (r.id) } type="text" name="name" value=(r.name) required maxlength="64"; }
-                        (perm_checks("p_", &r.perms))
+                        @if r.reserved.is_some() {
+                            h3 { (r.name) }
+                            input type="hidden" name="name" value=(r.name);
+                        } @else {
+                            div.field { label for={ "rn" (r.id) } { "Name" } input id={ "rn" (r.id) } type="text" name="name" value=(r.name) required maxlength="64"; }
+                        }
+                        label.check { input type="checkbox" name="enabled" value="1" checked[r.enabled]; span { "On" } }
+                        (role_states(Some(r)))
                         div.row.end { button.btn.tonal type="submit" { "Save" } }
                     }
-                    @if !r.builtin {
+                    @if r.reserved.is_none() {
                         form.row.end method="post" action={ "/access/roles/" (r.id) "/delete" } data-confirm="Delete this role?" {
                             (view::csrf(&c.csrf)) button.btn.danger-text.small type="submit" { (icon("delete")) "Delete role" }
                         }
@@ -670,7 +776,8 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
                 form method="post" action="/access/roles" {
                     (view::csrf(&c.csrf))
                     div.field { label for="nrn" { "Name" } input #nrn type="text" name="name" required maxlength="64" placeholder="Helpdesk"; }
-                    (perm_checks("p_", &Permissions { view: true, ..Permissions::NONE }))
+                    input type="hidden" name="enabled" value="1";
+                    (role_states(None))
                     div.row.end { button.btn type="submit" { (icon("add")) "Add role" } }
                 }
             } }
@@ -690,9 +797,10 @@ pub async fn rule_create(State(st): State<Shared>, c: Console, axum::Form(f): Fo
         (Some("u"), Some(g)) => Target::UserGroup(g),
         _ => return flash_to(&st, &c, false, "Pick what they may reach", "/access"),
     };
-    let (Some(ug), Some(role)) = (id_of(field(&f, "user_group")), id_of(field(&f, "role"))) else {
-        return flash_to(&st, &c, false, "Pick a group and a role", "/access");
+    let Some(ug) = id_of(field(&f, "user_group")) else {
+        return flash_to(&st, &c, false, "Pick a group", "/access");
     };
+    let role = st.db.reserved_role("default").ok().flatten().map(|r| r.id).unwrap_or(0);
     let r = run(&st, &c, move |st, a| policy::put_rule(st, a, ug, target, role)).await;
     done(&st, &c, r, "Rule saved", "/access", "/access")
 }
@@ -709,9 +817,13 @@ pub async fn role_create(State(st): State<Shared>, c: Console, axum::Form(f): Fo
     if let Err(r) = check_csrf(&c, &f) {
         return r;
     }
-    let p = perms_from_form("p_", &f);
+    let (p, force) = match states_from_form(&f) {
+        Ok(x) => x,
+        Err(e) => return flash_to(&st, &c, false, &e, "/access"),
+    };
+    let on = field(&f, "enabled") == "1";
     let name = field(&f, "name").to_string();
-    let r = run(&st, &c, move |st, a| policy::create_role(st, a, &name, p)).await;
+    let r = run(&st, &c, move |st, a| policy::create_role(st, a, &name, p, force, on)).await;
     done(&st, &c, r, "Role added", "/access", "/access")
 }
 
@@ -719,10 +831,11 @@ pub async fn role_action(State(st): State<Shared>, c: Console, Path((id, action)
     if let Err(r) = check_csrf(&c, &f) {
         return r;
     }
-    let p = perms_from_form("p_", &f);
+    let states = states_from_form(&f);
+    let on = field(&f, "enabled") == "1";
     let name = field(&f, "name").to_string();
     let r = run(&st, &c, move |st, a| match action.as_str() {
-        "save" => policy::update_role(st, a, id, &name, p).map(|_| "Role saved"),
+        "save" => states.and_then(|(p, force)| policy::update_role(st, a, id, &name, p, force, on)).map(|_| "Role saved"),
         "delete" => policy::delete_role(st, a, id).map(|_| "Role deleted"),
         _ => Err("Unknown action".into()),
     })

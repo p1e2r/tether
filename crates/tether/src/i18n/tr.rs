@@ -500,4 +500,8 @@ pub const T: &[(&str, &str)] = &[
     ("{0} {1} is available", "{0} {1} kullanılabilir"),
     ("Other settings", "Diğer ayarlar"),
     ("This app logs in with single sign-on only, and the server has none set up.", "Bu uygulama yalnızca çoklu oturum açma ile giriş yapar ve sunucuda ayarlanmış bir tane yok."),
+    ("Block the user's input", "Kullanıcının girişini engelle"),
+    ("Change this computer's settings", "Bu bilgisayarın ayarlarını değiştir"),
+    ("Remote printer", "Uzak yazıcı"),
+    ("These permissions are managed by your organization", "Bu izinler kuruluşunuz tarafından yönetiliyor"),
 ];

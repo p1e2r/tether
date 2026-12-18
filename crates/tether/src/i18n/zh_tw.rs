@@ -500,4 +500,8 @@ pub const T: &[(&str, &str)] = &[
     ("{0} {1} is available", "{0} {1} 已可用"),
     ("Other settings", "其他設定"),
     ("This app logs in with single sign-on only, and the server has none set up.", "此應用程式只能透過單一登入登入，而伺服器尚未設定。"),
+    ("Block the user's input", "阻擋使用者輸入"),
+    ("Change this computer's settings", "變更此電腦的設定"),
+    ("Remote printer", "遠端印表機"),
+    ("These permissions are managed by your organization", "這些權限由你的組織管理"),
 ];

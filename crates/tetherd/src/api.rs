@@ -382,6 +382,12 @@ struct UserUpdate {
     group: Option<i64>,
     /// Require two-step verification.
     require_2fa: Option<bool>,
+    /// Control role id (null: Default).
+    #[serde(default, deserialize_with = "some")]
+    control_role: Option<Option<i64>>,
+    /// Strategy for the devices they own (null: none).
+    #[serde(default, deserialize_with = "some")]
+    strategy: Option<Option<i64>>,
 }
 
 async fn force_logout(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
@@ -402,6 +408,16 @@ async fn update_user(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, 
             return refused(m);
         }
     }
+    if let Some(r) = b.control_role {
+        if let Err(m) = policy::set_users_role(&st, &u.actor(), &[id], r) {
+            return refused(m);
+        }
+    }
+    if let Some(s) = b.strategy {
+        if let Err(m) = policy::user_strategy(&st, &u.actor(), &[id], s) {
+            return refused(m);
+        }
+    }
     match actions::target_for(&st, &u.actor(), id, Perm::UsersView) {
         Ok(x) => Json(x).into_response(),
         Err(m) => refused(m),
@@ -414,7 +430,7 @@ struct GroupBody {
     note: Option<String>,
     /// User groups: members reach each other's devices.
     same_group: Option<bool>,
-    /// User groups: their role then (`null`: full control).
+    /// Ignored since round 11 (each user's control role decides).
     #[serde(default, deserialize_with = "some")]
     member_role: Option<Option<i64>>,
     /// Strategy for the group's devices (`null`: none).
@@ -595,20 +611,30 @@ async fn device_group_members(State(st): State<Shared>, u: ApiUser, Path(id): Pa
 #[derive(Deserialize)]
 struct RoleBody {
     name: Option<String>,
-    /// Permission names to true or false; unnamed ones keep their value
-    /// (off for a new role).
+    /// Permission names to "client" (use the connected computer's setting),
+    /// "enable" or "disable"; unnamed ones keep their state ("client" for a
+    /// new role).
     #[serde(default)]
-    perms: std::collections::BTreeMap<String, bool>,
+    states: std::collections::BTreeMap<String, String>,
+    enabled: Option<bool>,
 }
 
-fn perms_from(base: tether_proto::msg::Permissions, m: &std::collections::BTreeMap<String, bool>) -> actions::Res<tether_proto::msg::Permissions> {
-    let mut p = base;
-    for (k, v) in m {
-        if !p.set(k, *v) {
-            return Err(format!("Unknown permission \"{k}\" (known: {})", p.fields().iter().map(|f| f.0).collect::<Vec<_>>().join(", ")));
+fn states_from(base: Option<&crate::store::Role>, m: &std::collections::BTreeMap<String, String>) -> actions::Res<(tether_proto::msg::Permissions, tether_proto::msg::Permissions)> {
+    use crate::store::RoleState;
+    let mut all = std::collections::BTreeMap::new();
+    for (name, _, _) in tether_proto::msg::Permissions::ALL.fields() {
+        if name != "view" {
+            all.insert(name.to_string(), base.map(|r| r.state(name)).unwrap_or(RoleState::Client));
         }
     }
-    Ok(p)
+    for (k, v) in m {
+        let st = RoleState::parse(v).ok_or_else(|| format!("\"{k}\" is client, enable or disable"))?;
+        if !all.contains_key(k) {
+            return Err(format!("Unknown permission \"{k}\" (known: {})", all.keys().cloned().collect::<Vec<_>>().join(", ")));
+        }
+        all.insert(k.clone(), st);
+    }
+    crate::store::Role::from_states(&all)
 }
 
 const ROLES_READ: &[Perm] = &[Perm::ControlRolesView, Perm::ControlRolesEdit];
@@ -628,7 +654,7 @@ async fn role(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Resp
 }
 
 async fn create_role(State(st): State<Shared>, u: ApiUser, Json(b): Json<RoleBody>) -> Response {
-    let r = perms_from(tether_proto::msg::Permissions::NONE, &b.perms).and_then(|p| policy::create_role(&st, &u.actor(), b.name.as_deref().unwrap_or(""), p));
+    let r = states_from(None, &b.states).and_then(|(p, force)| policy::create_role(&st, &u.actor(), b.name.as_deref().unwrap_or(""), p, force, b.enabled.unwrap_or(true)));
     match r {
         Ok(id) => done(policy::role(&st, id)),
         Err(m) => refused(m),
@@ -639,8 +665,8 @@ async fn update_role(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, 
     let r = (|| {
         adminroles::need(&st, &u.user, Perm::ControlRolesEdit, On::Any)?;
         let old = policy::role(&st, id)?;
-        let p = perms_from(old.perms, &b.perms)?;
-        policy::update_role(&st, &u.actor(), id, b.name.as_deref().unwrap_or(&old.name), p)
+        let (p, force) = states_from(Some(&old), &b.states)?;
+        policy::update_role(&st, &u.actor(), id, b.name.as_deref().unwrap_or(&old.name), p, force, b.enabled.unwrap_or(old.enabled))
     })();
     match r {
         Ok(()) => done(policy::role(&st, id)),
@@ -670,7 +696,9 @@ struct RuleBody {
     device_group: Option<i64>,
     /// ...or the devices owned by this user group's members.
     target_user_group: Option<i64>,
-    role: i64,
+    /// Ignored since round 11 (the user's control role decides).
+    #[serde(default)]
+    role: Option<i64>,
 }
 
 async fn create_rule(State(st): State<Shared>, u: ApiUser, Json(b): Json<RuleBody>) -> Response {
@@ -679,7 +707,8 @@ async fn create_rule(State(st): State<Shared>, u: ApiUser, Json(b): Json<RuleBod
         (None, Some(g)) => Target::UserGroup(g),
         _ => return err(StatusCode::BAD_REQUEST, "give device_group or target_user_group"),
     };
-    match policy::put_rule(&st, &u.actor(), b.user_group, target, b.role) {
+    let role = b.role.or_else(|| st.db.reserved_role("default").ok().flatten().map(|r| r.id)).unwrap_or(0);
+    match policy::put_rule(&st, &u.actor(), b.user_group, target, role) {
         Ok(id) => match st.db.rule(id) {
             Ok(Some(r)) => Json(r).into_response(),
             _ => Json(json!({ "id": id })).into_response(),

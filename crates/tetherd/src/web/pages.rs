@@ -781,6 +781,8 @@ pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
             } }
             @if !adminroles::roles_line(&st, u.id).is_empty() { div.card { h3 { "Admin roles" } p { (adminroles::roles_line(&st, u.id)) } @if g.admin() { p { a.btn.text.small href="/admin-roles" { "Manage admin roles" } } } } }
             @if may(Perm::UsersChangeGroup) { (super::control::user_group_card(&st, &c.csrf, u.id, u.group)) }
+            @if may(Perm::UsersChangeControlRole) && !u.is_admin() { (super::control::user_role_card(&st, &c.csrf, u.id)) }
+            @if may(Perm::UsersChangeStrategy) { (super::control::user_strategy_card(&st, &c.csrf, u.id)) }
             @if may(Perm::UsersEditEmail) { (super::identity::user_card(&st, &c, &u)) }
             @if may(Perm::UsersEditPassword) { div.card {
                 h3 { (if u.has_password() { "Reset password" } else { "Set a password" }) }

@@ -859,13 +859,18 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
     let strategy = st.db.effective_strategy(&target)?;
     let decision =
         access::decide(facts.who.as_ref(), &facts.dev, strategy.require_login == Some(true), strategy.allow_incoming != Some(false), &facts.grants);
-    let (role, _granted, why) = match decision {
+    let (granted_perms, _granted, why) = match decision {
         Decision::Deny(why) => {
             deny(&why);
             return Ok(());
         }
         Decision::Allow { perms, granted, why } => (perms, granted, why),
     };
+    // The controller's control role: admins and owners get everything,
+    // anyone else their role (Default, or Not Logged).
+    let full = facts.who.as_ref().is_some_and(|w| w.admin || facts.dev.owner == Some(w.user_id));
+    let (role_perms, force) = if full { (Permissions::ALL, Permissions::NONE) } else { st.db.control_role(facts.who.as_ref().map(|w| w.user_id))? };
+    let role = granted_perms.intersect(role_perms);
     if let Some(why) = access::kind_refused(kind, role) {
         deny(why);
         return Ok(());
@@ -900,6 +905,7 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         kind,
         perms,
         controller_pubkey: me.pubkey.clone(),
+        force: force.intersect(perms),
     });
     drop(online);
     info!("session {}: {:?} -> {target} ({kind:?}) via relay {}", &session[..8], me.id, relay.name);

@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     books::Which,
-    config::{Accept, Peer, Quality, ThemePref, Verify},
+    config::{Accept, AccessMode, PERM_KEYS, Peer, Quality, ThemePref, Verify},
     core::{CoreRef, Link},
 };
 use crate::i18n::{n_, tr, trf};
@@ -2204,6 +2204,37 @@ impl MainWindow {
                 body = body.child(updates);
             }
             Section::Security => {
+                // RustDesk's Permissions: what people who connect may do.
+                let access_fixed = locked || cfg.option_fixed("access-mode").is_some();
+                let mut modes = div().flex().flex_wrap().gap_4();
+                for (n, mode) in AccessMode::ALL.into_iter().enumerate() {
+                    modes = modes.child(radio(t, ("access", n), tr(mode.label()), cfg.access_mode == mode).disabled(access_fixed).on_change(cx.listener(
+                        move |this, _: &bool, _, cx| {
+                            this.core.update_cfg(|c| c.access_mode = mode);
+                            cx.notify();
+                        },
+                    )));
+                }
+                let mut access = Self::card(t, tr("Permissions")).child(modes);
+                if cfg.access_mode == AccessMode::Custom {
+                    let mut ticks = div().flex().flex_col().gap_1().pl(px(32.));
+                    for (name, label, on) in cfg.own_perms.fields().into_iter().filter(|f| f.0 != "view") {
+                        let fixed = locked || PERM_KEYS.iter().any(|(k, f)| *f == name && cfg.option_fixed(k).is_some());
+                        ticks = ticks.child(checkbox(t, SharedString::from(format!("perm-{name}")), tr(label), on).disabled(fixed).on_change(cx.listener(
+                            move |this, s: &CheckboxState, _, cx| {
+                                let on = *s == CheckboxState::Checked;
+                                this.core.update_cfg(|c| {
+                                    c.own_perms.set(name, on);
+                                });
+                                cx.notify();
+                            },
+                        )));
+                    }
+                    access = access.child(ticks);
+                }
+                if access_fixed && !locked {
+                    access = access.child(managed_note(tr("These permissions are managed by your organization")));
+                }
                 let mut approve = Self::card(t, tr("Accept incoming connections"));
                 for (n, (mode, label)) in [
                     (Accept::Password, tr("Accept sessions via password")),
@@ -2572,7 +2603,7 @@ impl MainWindow {
                                 }))),
                         )
                 };
-                body = body.child(approve).child(verify).child(pw).child(otp).child(tfa).child(sessions).child(wl).child(defpw).when(!cfg.flag("disable-unlock-pin"), |b| b.child(pin));
+                body = body.child(access).child(approve).child(verify).child(pw).child(otp).child(tfa).child(sessions).child(wl).child(defpw).when(!cfg.flag("disable-unlock-pin"), |b| b.child(pin));
             }
             Section::Network => {
                 let card = Self::card(t, tr("ID / Relay server"))

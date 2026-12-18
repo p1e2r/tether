@@ -500,4 +500,8 @@ pub const T: &[(&str, &str)] = &[
     ("{0} {1} is available", "{0} {1} tersedia"),
     ("Other settings", "Pengaturan lain"),
     ("This app logs in with single sign-on only, and the server has none set up.", "Aplikasi ini hanya masuk dengan single sign-on, dan server belum menyiapkannya."),
+    ("Block the user's input", "Blokir input pengguna"),
+    ("Change this computer's settings", "Ubah pengaturan komputer ini"),
+    ("Remote printer", "Printer jarak jauh"),
+    ("These permissions are managed by your organization", "Izin ini dikelola oleh organisasi Anda"),
 ];
