@@ -415,6 +415,13 @@ impl Session {
                 }
                 self.resolutions.insert(display, (current, list));
             }
+            Event::Printed { file, error } => {
+                return Some(match (file, error) {
+                    (_, Some(e)) => trf("Couldn't print the document from the other computer: {0}", &[&e]),
+                    (Some(f), None) => trf("Printed a document from the other computer (copy in {0})", &[&f.display().to_string()]),
+                    (None, None) => return None,
+                });
+            }
             Event::Privacy { on, error } => {
                 self.privacy = on;
                 if let Some(e) = error {

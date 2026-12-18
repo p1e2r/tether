@@ -530,9 +530,39 @@ async fn serve(
         let idle = (cfg.idle_minutes > 0).then(|| Duration::from_secs(u64::from(cfg.idle_minutes) * 60));
         let mut last_active = tokio::time::Instant::now();
         let mut idle_check = tokio::time::interval(Duration::from_secs(15));
+        // The remote printer (Windows hosts): jobs printed here go to the controller.
+        let printing = cfg!(windows) && kind == SessionKind::Control && perms.printer;
+        if printing {
+            static INSTALLED: std::sync::Once = std::sync::Once::new();
+            INSTALLED.call_once(|| {
+                std::thread::spawn(|| {
+                    if let Err(e) = crate::printer::install() {
+                        warn!("remote printer: {e:#}");
+                    }
+                });
+            });
+        }
+        let mut print_check = tokio::time::interval(Duration::from_secs(1));
+        let mut print_seen = None;
         loop {
             tokio::select! {
                 _ = cancel.notified() => break,
+                _ = print_check.tick(), if printing => {
+                    if live.lock().unwrap().printer {
+                        let mut seen = print_seen.take();
+                        let (job, seen) = tokio::task::spawn_blocking(move || (crate::printer::take_job(&mut seen), seen)).await?;
+                        print_seen = seen;
+                        match job {
+                            Some(Ok(data)) => {
+                                info!("sending a print job ({} KB) to {who}", data.len() >> 10);
+                                audit(AuditEvent::Action { session: session.to_string(), action: "remote_print".into(), error: None });
+                                tx.send(&Msg::PrintJob { name: "Print".into(), data }).await?;
+                            }
+                            Some(Err(e)) => warn!("remote printer: {e:#}"),
+                            None => {}
+                        }
+                    }
+                }
                 _ = idle_check.tick(), if idle.is_some() => {
                     if idle.is_some_and(|d| last_active.elapsed() >= d) {
                         info!("closing the session with {who}: no activity for {} minutes", cfg.idle_minutes);

@@ -200,7 +200,7 @@ impl CmWindow {
 
     fn perm_grid(&self, it: &Item, t: Theme, cx: &mut Context<Self>) -> Div {
         type Get = fn(&mut Permissions) -> &mut bool;
-        let rows: [(&str, &str, Get); 9] = [
+        let rows: [(&str, &str, Get); 10] = [
             ("keyboard", n_("Keyboard & mouse"), |p| &mut p.input),
             ("clipboard", n_("Clipboard"), |p| &mut p.clipboard),
             ("volume-2", n_("Sound"), |p| &mut p.audio),
@@ -209,6 +209,7 @@ impl CmWindow {
             ("record", n_("Recording"), |p| &mut p.recording),
             ("eye-off", n_("Privacy mode"), |p| &mut p.privacy),
             ("keyboard-off", n_("Block user input"), |p| &mut p.block_input),
+            ("printer", n_("Remote printer"), |p| &mut p.printer),
             ("power", n_("Remote restart"), |p| &mut p.actions),
         ];
         let mut tiles = Vec::new();

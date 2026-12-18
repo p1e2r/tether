@@ -37,8 +37,10 @@
 //! tether connect <id or IP> --password <pw> [--code n] [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--note text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                [--forward local_port:host:port]... [--record] [--privacy] [--wait seconds]
-//!                [--action lock|restart|ctrl-alt-del] [--resolution WxH] [--terminal command] [--camera]
+//!                [--action lock|restart|ctrl-alt-del|block-input] [--resolution WxH] [--terminal command] [--camera]
 //!                                connect without a window (scripting, tunnels and tests)
+//! tether printer install | uninstall
+//!                                add or remove the remote printer (Windows, as administrator)
 //! tether recordings [export <file.tether-rec> [out.avi] [--fps n]]
 //!                                list session recordings, or turn one into a video
 //! ```
@@ -63,6 +65,7 @@ mod input;
 mod lan;
 mod punch;
 mod video;
+mod printer;
 mod privacy;
 mod recording;
 mod resolution;
@@ -114,6 +117,11 @@ fn main() -> Result<()> {
             r
         }
         Some("service") => service::cli(&args[1..]),
+        Some("printer") => match args.get(1).map(String::as_str) {
+            Some("install") => printer::install().map(|_| println!("{} added", printer::NAME)),
+            Some("uninstall") => printer::uninstall().map(|_| println!("{} removed", printer::NAME)),
+            _ => bail!("use: tether printer install | uninstall"),
+        },
         Some("--install-service" | "--silent-install") => service::cli(&["install".into(), "--system".into()]),
         Some("--uninstall-service") => service::cli(&["uninstall".into()]),
         Some("get-id" | "--get-id") => {
@@ -658,7 +666,8 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
         Some("lock") => Some(RemoteAction::LockScreen),
         Some("restart") => Some(RemoteAction::Restart),
         Some("ctrl-alt-del") => Some(RemoteAction::CtrlAltDel),
-        Some(a) => bail!("--action {a}: use lock, restart or ctrl-alt-del"),
+        Some("block-input") => Some(RemoteAction::BlockInputOn),
+        Some(a) => bail!("--action {a}: use lock, restart, ctrl-alt-del or block-input"),
     };
     let resolution = match flag(args, "--resolution") {
         None => None,
@@ -887,6 +896,10 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                     None => println!("{action:?} done"),
                 }
             }
+            controller::Event::Printed { file, error } => match error {
+                Some(e) => println!("couldn't print a job from the other computer: {e}"),
+                None => println!("printed a job from the other computer; copy in {}", file.map(|f| f.display().to_string()).unwrap_or_default()),
+            },
             controller::Event::Closed(r) => bail!("closed: {r}"),
         }
     }

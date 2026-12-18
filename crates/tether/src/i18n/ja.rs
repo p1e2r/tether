@@ -528,4 +528,6 @@ pub const T: &[(&str, &str)] = &[
     ("The other computer's mouse and keyboard work again", "相手のコンピューターのマウスとキーボードが再び使えます"),
     ("Their input is blocked", "相手の入力をブロック中"),
     ("Your mouse and keyboard are blocked", "マウスとキーボードがブロックされています"),
+    ("Couldn't print the document from the other computer: {0}", "相手のコンピューターの文書を印刷できませんでした: {0}"),
+    ("Printed a document from the other computer (copy in {0})", "相手のコンピューターの文書を印刷しました（コピー: {0}）"),
 ];

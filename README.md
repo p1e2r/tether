@@ -699,8 +699,9 @@ tether change-id <new id>      pick a new ID
 tether books [<book> [add <id> [--name n] [--tag t] | remove <id>]]   the server's address books
 tether service install [--system [--user <name>]] [--print] | uninstall | start | stop | status
                                start the host with the system (see below)
+tether printer install | uninstall   add the remote printer (Windows, as administrator)
 tether connect <id> --password <pw> [--record] [--privacy] [--wait seconds]
-               [--action lock|restart|ctrl-alt-del]
+               [--action lock|restart|ctrl-alt-del|block-input]
 tether recordings              list session recordings
 tether recordings export <file.tether-rec> [out.avi] [--fps n]   turn one into a video
 ```

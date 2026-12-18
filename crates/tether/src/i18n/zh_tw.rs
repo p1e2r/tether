@@ -528,4 +528,6 @@ pub const T: &[(&str, &str)] = &[
     ("The other computer's mouse and keyboard work again", "對方電腦的滑鼠和鍵盤已恢復"),
     ("Their input is blocked", "對方輸入已封鎖"),
     ("Your mouse and keyboard are blocked", "你的滑鼠和鍵盤已被封鎖"),
+    ("Couldn't print the document from the other computer: {0}", "無法列印來自對方電腦的文件：{0}"),
+    ("Printed a document from the other computer (copy in {0})", "已列印來自對方電腦的文件（副本在 {0}）"),
 ];

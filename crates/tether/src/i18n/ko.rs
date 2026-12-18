@@ -528,4 +528,6 @@ pub const T: &[(&str, &str)] = &[
     ("The other computer's mouse and keyboard work again", "상대 컴퓨터의 마우스와 키보드가 다시 작동합니다"),
     ("Their input is blocked", "상대 입력 차단됨"),
     ("Your mouse and keyboard are blocked", "마우스와 키보드가 차단되었습니다"),
+    ("Couldn't print the document from the other computer: {0}", "상대 컴퓨터의 문서를 인쇄할 수 없습니다: {0}"),
+    ("Printed a document from the other computer (copy in {0})", "상대 컴퓨터의 문서를 인쇄했습니다(사본: {0})"),
 ];

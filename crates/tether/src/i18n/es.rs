@@ -528,4 +528,6 @@ pub const T: &[(&str, &str)] = &[
     ("The other computer's mouse and keyboard work again", "El ratón y el teclado del otro equipo vuelven a funcionar"),
     ("Their input is blocked", "Su entrada está bloqueada"),
     ("Your mouse and keyboard are blocked", "Tu ratón y teclado están bloqueados"),
+    ("Couldn't print the document from the other computer: {0}", "No se pudo imprimir el documento del otro equipo: {0}"),
+    ("Printed a document from the other computer (copy in {0})", "Se imprimió un documento del otro equipo (copia en {0})"),
 ];

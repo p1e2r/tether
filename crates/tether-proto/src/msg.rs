@@ -645,6 +645,12 @@ pub enum Msg {
         code: String,
         trust: bool,
     },
+    /// Host -> controller: a document printed on the host's remote printer,
+    /// as PDF, for the controller to print (RustDesk's remote printer).
+    PrintJob {
+        name: String,
+        data: Vec<u8>,
+    },
 }
 
 /// Sound in sessions: Opus at this rate, in frames of this many samples per channel.

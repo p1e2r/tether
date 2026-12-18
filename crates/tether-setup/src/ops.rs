@@ -211,6 +211,11 @@ pub fn install(i: &Install) -> Result<(), String> {
         shortcut(&places.desktop, &app, dir)?;
     }
     register(i.all_users, dir)?;
+    // The remote printer needs administrator rights to add, so it comes
+    // with an install for everyone. Not adding it doesn't stop the install.
+    if i.all_users {
+        quiet(&app, &[OsStr::new("printer"), OsStr::new("install")]);
+    }
     if i.service {
         if !quiet(&app, &[OsStr::new("service"), OsStr::new("install")]) {
             return Err(format!("{0} is installed, but the service didn't install. Open {0} and turn on the service in Settings.", brand().name));
@@ -229,6 +234,9 @@ fn uninstall(dir: &Path, all_users: bool) -> Result<(), String> {
             stop_service();
             sc(&["delete", SERVICE]);
         }
+    }
+    if all_users {
+        quiet(&app, &[OsStr::new("printer"), OsStr::new("uninstall")]);
     }
     close_tether();
     std::thread::sleep(Duration::from_millis(300));

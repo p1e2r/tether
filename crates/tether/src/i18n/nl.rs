@@ -528,4 +528,6 @@ pub const T: &[(&str, &str)] = &[
     ("The other computer's mouse and keyboard work again", "Muis en toetsenbord van de andere computer werken weer"),
     ("Their input is blocked", "Hun invoer is geblokkeerd"),
     ("Your mouse and keyboard are blocked", "Uw muis en toetsenbord zijn geblokkeerd"),
+    ("Couldn't print the document from the other computer: {0}", "Kan het document van de andere computer niet afdrukken: {0}"),
+    ("Printed a document from the other computer (copy in {0})", "Document van de andere computer afgedrukt (kopie in {0})"),
 ];

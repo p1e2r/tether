@@ -80,6 +80,9 @@ pub enum Event {
     Term(Vec<u8>),
     /// The shell over there ended, or couldn't start (why).
     TermExit { code: Option<i32>, error: Option<String> },
+    /// A document from the other computer's remote printer was printed here
+    /// (and kept at `file`), or why not.
+    Printed { file: Option<PathBuf>, error: Option<String> },
     Closed(String),
 }
 
@@ -651,6 +654,10 @@ async fn run(
                     Msg::Chat(t) => emit(Event::Chat(t)),
                     Msg::TermData(d) => emit(Event::Term(d)),
                     Msg::TermExit { code, error } => emit(Event::TermExit { code, error }),
+                    Msg::PrintJob { name, data } => match tokio::task::spawn_blocking(move || crate::printer::print(&name, &data)).await? {
+                        Ok(f) => emit(Event::Printed { file: Some(f), error: None }),
+                        Err(e) => emit(Event::Printed { file: None, error: Some(format!("{e:#}")) }),
+                    },
                     Msg::Perms(p) => emit(Event::Perms(p)),
                     m @ (Msg::RootsList { .. } | Msg::DirEntries { .. } | Msg::FsOk { .. } | Msg::FsError { .. }) => emit(Event::Fs(m)),
                     Msg::FileError { xfer, msg } => {

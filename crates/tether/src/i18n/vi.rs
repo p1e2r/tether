@@ -528,4 +528,6 @@ pub const T: &[(&str, &str)] = &[
     ("The other computer's mouse and keyboard work again", "Chuột và bàn phím của máy kia đã hoạt động lại"),
     ("Their input is blocked", "Thao tác của họ đang bị chặn"),
     ("Your mouse and keyboard are blocked", "Chuột và bàn phím của bạn đang bị chặn"),
+    ("Couldn't print the document from the other computer: {0}", "Không in được tài liệu từ máy kia: {0}"),
+    ("Printed a document from the other computer (copy in {0})", "Đã in tài liệu từ máy kia (bản sao ở {0})"),
 ];

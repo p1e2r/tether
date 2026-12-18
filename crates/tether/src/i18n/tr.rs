@@ -528,4 +528,6 @@ pub const T: &[(&str, &str)] = &[
     ("The other computer's mouse and keyboard work again", "Diğer bilgisayarın faresi ve klavyesi yeniden çalışıyor"),
     ("Their input is blocked", "Girişleri engellendi"),
     ("Your mouse and keyboard are blocked", "Fareniz ve klavyeniz engellendi"),
+    ("Couldn't print the document from the other computer: {0}", "Diğer bilgisayardaki belge yazdırılamadı: {0}"),
+    ("Printed a document from the other computer (copy in {0})", "Diğer bilgisayardan bir belge yazdırıldı (kopyası: {0})"),
 ];
