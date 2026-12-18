@@ -75,6 +75,10 @@ pub struct Config {
     /// Open each remote session in a window of its own instead of a tab.
     #[serde(default)]
     pub new_window: bool,
+    /// Open each of the other computer's displays in a window of its own
+    /// (RustDesk's "Show displays as individual windows").
+    #[serde(default)]
+    pub displays_in_windows: bool,
     /// Answer "who's there?" from other tether apps on the local network.
     #[serde(default = "yes")]
     pub lan_discovery: bool,
@@ -444,6 +448,7 @@ impl Config {
                 ip_whitelist: Vec::new(),
                 ask_for_note: false,
                 new_window: false,
+                displays_in_windows: false,
                 lan_discovery: true,
                 punch: true,
                 account_token: None,

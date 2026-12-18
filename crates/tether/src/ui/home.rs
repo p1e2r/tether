@@ -1906,6 +1906,15 @@ impl MainWindow {
                                 this.core.update_cfg(|c| c.new_window = on);
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        checkbox(t, "displays-in-windows", "Show the other computer's displays in separate windows", cfg.displays_in_windows)
+                            .disabled(locked)
+                            .on_change(cx.listener(|this, on: &CheckboxState, _, cx| {
+                                let on = *on == CheckboxState::Checked;
+                                this.core.update_cfg(|c| c.displays_in_windows = on);
+                                cx.notify();
+                            })),
                     ),
                 );
                 let note_managed = cfg.managed.ask_for_note.is_some();

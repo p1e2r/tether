@@ -65,6 +65,13 @@ pub struct Session {
     image: Option<Arc<RenderImage>>,
     displays: Vec<DisplayInfo>,
     display: u8,
+    /// The display this window was opened for, when each display has a
+    /// window of its own.
+    want_display: Option<u8>,
+    /// Open the other displays in windows of their own once connected.
+    split_displays: bool,
+    /// Displays still to open in windows of their own.
+    spawn_displays: Vec<u8>,
     perms: Permissions,
     pub(super) info: Option<HostInfo>,
     key_changed: bool,
@@ -250,6 +257,17 @@ impl Session {
                 self.closed = None;
                 self.need_pw = None;
                 self.display = displays.iter().find(|d| d.primary).map(|d| d.index).unwrap_or(0);
+                if let Some(d) = self.want_display.filter(|d| displays.iter().any(|x| x.index == *d)) {
+                    if d != self.display {
+                        self.display = d;
+                        self.send(Msg::SelectDisplay(d));
+                    }
+                } else if self.want_display.is_none() && !back && matches!(self.kind, SessionKind::Control | SessionKind::View) && self.split_displays {
+                    // The first window keeps the main display; each other
+                    // display opens in a window of its own.
+                    let main = self.display;
+                    self.spawn_displays = displays.iter().map(|d| d.index).filter(|i| *i != main).collect();
+                }
                 self.displays = displays;
                 self.perms = perms;
                 self.info = info;
@@ -680,12 +698,19 @@ impl RemoteWindow {
 
     fn poll(&mut self, cx: &mut Context<Self>) {
         let mut notes = Vec::new();
+        let mut split = Vec::new();
         for t in &mut self.tabs {
             while let Ok(ev) = t.handle.events.try_recv() {
                 if let Some(n) = t.apply(ev) {
                     notes.push(n);
                 }
             }
+            for d in t.spawn_displays.drain(..) {
+                split.push((t.target.clone(), t.password.clone(), t.kind, d));
+            }
+        }
+        for (target, password, kind, d) in split {
+            super::open_display_window(cx, target, password, kind, d);
         }
         if let Some(n) = notes.pop() {
             self.toast(n, cx);
@@ -776,10 +801,16 @@ impl RemoteWindow {
 
     /// Start a session in a new tab (or in place of tab `at`).
     pub fn add(&mut self, target: String, password: String, kind: SessionKind, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_at(target, password, kind, None, window, cx)
+        self.add_at(target, password, kind, None, None, window, cx)
     }
 
-    fn add_at(&mut self, target: String, password: String, kind: SessionKind, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Start a session in a new tab that shows display `display`.
+    pub fn add_display(&mut self, target: String, password: String, kind: SessionKind, display: u8, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_at(target, password, kind, None, Some(display), window, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_at(&mut self, target: String, password: String, kind: SessionKind, at: Option<usize>, want_display: Option<u8>, window: &mut Window, cx: &mut Context<Self>) {
         let wake = Arc::new(Mutex::new(self.wake.clone()));
         let w = wake.clone();
         let handle = controller::start(self.core.clone(), target.clone(), password.clone(), kind, true, move || {
@@ -822,6 +853,9 @@ impl RemoteWindow {
             image: None,
             displays: vec![],
             display: 0,
+            want_display,
+            split_displays: self.core.cfg().displays_in_windows,
+            spawn_displays: Vec::new(),
             perms: Permissions::NONE,
             info: None,
             key_changed: false,
@@ -1078,8 +1112,10 @@ impl RemoteWindow {
             cx.drop_image(img, Some(window));
         }
         let (target, password, kind) = (old.target.clone(), old.password.clone(), old.kind);
+        // Come back on the same display, and don't open the others again.
+        let display = old.connected.then_some(old.display).or(old.want_display);
         drop(old);
-        self.add_at(target, password, kind, Some(i), window, cx);
+        self.add_at(target, password, kind, Some(i), display, window, cx);
     }
 
     // --- views --------------------------------------------------------------

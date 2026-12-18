@@ -195,6 +195,13 @@ pub fn open_session(cx: &mut App, target: String, password: String, kind: Sessio
     .detach();
 }
 
+/// Open display `display` of a computer in a window of its own (RustDesk's
+/// "Show displays as individual windows").
+pub fn open_display_window(cx: &mut App, target: String, password: String, kind: SessionKind, display: u8) {
+    let core = cx.global::<Windows>().core.clone();
+    open_remote_window(cx, core, false, "Remote Desktop", move |v, window, cx| v.add_display(target, password, kind, display, window, cx)).detach();
+}
+
 /// Open a window of sessions and fill it with `fill`.
 fn open_remote_window(
     cx: &mut App,
