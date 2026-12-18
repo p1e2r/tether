@@ -1,0 +1,16 @@
+[package]
+name = "tether-console"
+description = "The web console's few behaviours in the browser (WebAssembly): asks before destructive actions, Copy buttons, closes menus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.130"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+  "Clipboard", "Document", "Element", "Event", "EventTarget", "HtmlElement", "Navigator", "Node", "NodeList", "Window",
+] }

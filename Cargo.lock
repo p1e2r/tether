@@ -8400,6 +8400,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tether-console"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "tether-proto"
 version = "0.1.0"
 dependencies = [

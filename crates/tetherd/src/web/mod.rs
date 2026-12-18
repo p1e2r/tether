@@ -4,8 +4,10 @@
 //!
 //! Server-rendered HTML, a session cookie (HttpOnly, SameSite=Strict, Secure
 //! over HTTPS) backed by a server-side session table, and a CSRF token in
-//! every form. The only script is `/static/console.js`, which asks before
-//! destructive actions; everything works without it.
+//! every form. The only script is the console's small Rust module (built to
+//! WebAssembly, served from `/web/assets/`), which asks before destructive
+//! actions and copies values; everything works without it. The stylesheet is
+//! Rust too (`style.rs`).
 
 mod adminroles;
 mod control;
@@ -15,6 +17,7 @@ mod pages;
 mod relays;
 mod settings;
 mod sso;
+mod style;
 mod webclient;
 pub mod view;
 pub use custom::attachment;
@@ -46,8 +49,7 @@ const LOGIN_CSRF_COOKIE: &str = "tether_login";
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/", get(|| async { Redirect::to("/devices") }))
-        .route("/static/console.css", get(|| async { asset("text/css; charset=utf-8", include_str!("../../assets/console.css")) }))
-        .route("/static/console.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("../../assets/console.js")) }))
+        .route("/static/console.css", get(|| async { asset("text/css; charset=utf-8", style::css()) }))
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/login", get(pages::login_form).post(pages::login_submit))
         .route("/login/2fa", get(pages::second_step_form).post(pages::second_step_submit))
@@ -81,7 +83,6 @@ pub fn routes() -> Router<Shared> {
         .route("/settings/web", get(webclient::settings).post(webclient::settings_save))
         .route("/web", get(webclient::redirect))
         .route("/web/", get(webclient::index))
-        .route("/web/app.js", get(webclient::app_js))
         .route("/web/assets/{file}", get(webclient::asset))
         .route("/logout", post(pages::logout))
         .route("/devices", get(pages::devices))

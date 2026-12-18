@@ -17,8 +17,6 @@ use axum::{
 use maud::{html, Markup, DOCTYPE};
 use std::collections::HashMap;
 
-const APP_JS: &str = include_str!("../../assets/web-client.js");
-
 fn client(ticket: &str, prefill: &str, ready: bool) -> Markup {
     html! {
         div #web.web-client data-ticket=(ticket) data-id=(prefill) {
@@ -99,7 +97,7 @@ fn client(ticket: &str, prefill: &str, ready: bool) -> Markup {
                         canvas #w-canvas tabindex="0" width="1280" height="720" {}
                     }
                 }
-                script type="module" src="/web/app.js" {}
+                script type="module" src="/web/assets/web-client.js" {}
             }
         }
     }
@@ -192,17 +190,6 @@ pub async fn index(
         }
         Err(_) => Redirect::to("/login").into_response(),
     }
-}
-
-pub async fn app_js() -> Response {
-    let mut r = APP_JS.into_response();
-    let h = r.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/javascript; charset=utf-8"),
-    );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    r
 }
 
 pub async fn asset(State(st): State<Shared>, Path(file): Path<String>) -> Response {

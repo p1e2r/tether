@@ -7,13 +7,14 @@ COPY crates ./crates
 RUN sed -i 's#members = .*#members = ["crates/tether-proto", "crates/tetherd"]#' Cargo.toml \
  && cargo build --release -p tetherd
 
-# The web client: crates/tether-web built to WebAssembly.
+# The web client and the console's script: crates/tether-web and
+# crates/tether-console built to WebAssembly.
 FROM rust:1-bookworm AS web
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY packaging/web ./packaging/web
-RUN sed -i 's#members = .*#members = ["crates/tether-proto", "crates/tether-web"]#' Cargo.toml \
+RUN sed -i 's#members = .*#members = ["crates/tether-proto", "crates/tether-web", "crates/tether-console"]#' Cargo.toml \
  && sh packaging/web/build.sh /web
 
 FROM debian:bookworm-slim
