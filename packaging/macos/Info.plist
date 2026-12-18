@@ -11,6 +11,7 @@
   <key>CFBundleShortVersionString</key><string>APP_VERSION</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Tether uses the microphone for voice calls you start or answer.</string>
   <key>NSAudioCaptureUsageDescription</key><string>Tether sends this computer's sound to the person connected to it.</string>
   <key>NSHumanReadableCopyright</key><string>MIT License, Tether contributors</string>
 </dict>
