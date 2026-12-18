@@ -122,6 +122,19 @@ pub async fn general(State(st): State<Shared>, c: Console, headers: HeaderMap) -
                 }
             }
             div.card {
+                h3 { "Two-step verification expiry" }
+                p.muted { "Apps stay logged in. For users with two-step verification (an authenticator or emailed codes), an app's login ends after this many days and the app logs in again, code included. Console sessions end within 7 days anyway." }
+                form method="post" action="/settings/twofa" {
+                    (view::csrf(&c.csrf))
+                    div.field {
+                        label for="tfa" { "Ask for the two-step code again after (days)" }
+                        input #tfa type="number" name="days" min="0" max="3650" value=(crate::login::twofa_expiry_days(&st));
+                        span.help { "0 never asks again. RustDesk's default is 180." }
+                    }
+                    div.row.end { button.btn type="submit" { "Save" } }
+                }
+            }
+            div.card {
                 h3 { "Ways to sign in" }
                 dl.kv {
                     dt { "Password" } dd { (on_off(true)) }
@@ -190,6 +203,26 @@ pub async fn retention_save(State(st): State<Shared>, c: Console, axum::Form(f):
     audit(&st, &c, "settings_changed", if days == 0 { "log retention: keep everything".into() } else { format!("log retention: {days} days") });
     let gone = st.prune_logs();
     let msg = if gone > 0 { format!("Saved; {gone} older entries were deleted") } else { "Saved".into() };
+    flash_to(&st, &c, true, &msg, "/settings")
+}
+
+pub async fn twofa_save(State(st): State<Shared>, c: Console, axum::Form(f): Form) -> Response {
+    if let Some(r) = admins(&st, &c) {
+        return r;
+    }
+    if let Err(r) = check_csrf(&c, &f) {
+        return r;
+    }
+    let days = match field(&f, "days").trim().parse::<u32>() {
+        Ok(d) if d <= 3650 => d,
+        _ => return flash_to(&st, &c, false, "Days is a whole number from 0 (never) to 3650", "/settings"),
+    };
+    if crate::login::set_twofa_expiry_days(&st, days).is_err() {
+        return flash_to(&st, &c, false, "The server couldn't save it", "/settings");
+    }
+    audit(&st, &c, "settings_changed", if days == 0 { "two-step verification expiry: never".into() } else { format!("two-step verification expiry: {days} days") });
+    let ended = crate::login::expire_device_logins(&st);
+    let msg = if ended > 0 { format!("Saved; {ended} app login(s) older than that ended") } else { "Saved".into() };
     flash_to(&st, &c, true, &msg, "/settings")
 }
 

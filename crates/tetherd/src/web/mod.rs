@@ -64,6 +64,7 @@ pub fn routes() -> Router<Shared> {
         .route("/account/identities/{id}/unlink", post(sso::unlink))
         .route("/settings", get(settings::general).post(settings::general_save))
         .route("/settings/retention", post(settings::retention_save))
+        .route("/settings/twofa", post(settings::twofa_save))
         .route("/settings/sso", get(settings::sso))
         .route("/settings/sso/{id}", get(settings::sso_edit).post(settings::sso_save))
         .route("/settings/sso/{id}/delete", post(settings::sso_delete))

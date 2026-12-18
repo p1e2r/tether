@@ -243,6 +243,14 @@ The app logs in under Settings › Account (or `tether login`). The computer is
 then managed by that user: it shows up under their devices, and the people it
 connects to see the account name in their accept prompt.
 
+Two-step verification expiry (as in RustDesk Pro): an app stays logged in,
+but for a user with two-step verification (an authenticator, or emailed
+codes), the app's login ends after 180 days and the app has to log in again,
+code included. Settings › General › Two-step verification expiry changes the
+number of days (0: never). The server checks every hour and whenever an app
+connects; each ended login is in the audit log (`device_login_expired`).
+Console sessions end within 7 days anyway.
+
 ## Sign-in options
 
 Besides Tether's own usernames and passwords, the console (Settings, admins)

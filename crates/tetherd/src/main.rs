@@ -288,6 +288,10 @@ async fn main() -> anyhow::Result<()> {
             if n > 0 {
                 info!("log retention: removed {n} old audit entries");
             }
+            let n = login::expire_device_logins(&pruner);
+            if n > 0 {
+                info!("two-step verification expiry: {n} app login(s) ended");
+            }
         }
     });
     let watcher = st.clone();

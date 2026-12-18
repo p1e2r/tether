@@ -374,6 +374,10 @@ fn on_ctl(tx: &mpsc::UnboundedSender<FromServer>, me: &mut Me, c: Ctl) -> Flow {
 /// Look up a device-login token and bind the device to its account.
 fn bind_account(st: &Shared, device_id: Option<&str>, token: &str) -> Option<Account> {
     let (tok, user) = st.db.check_token(&auth::hash_token(token), TokenKind::Device).ok()??;
+    if crate::login::device_login_expired(st, &tok, &user) {
+        crate::login::end_expired_device_login(st, &tok, &user);
+        return None;
+    }
     if let Some(dev) = device_id {
         // A login belongs to the device it was made on.
         if tok.device_id.as_deref().is_some_and(|d| d != dev) {

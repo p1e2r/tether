@@ -798,6 +798,14 @@ impl Db {
         Ok(())
     }
 
+    /// Device-login tokens made before `before` (for the two-step expiry).
+    pub fn device_tokens_created_before(&self, before: i64) -> Result<Vec<Token>> {
+        let c = self.0.lock().unwrap();
+        let mut stmt = c.prepare(&format!("SELECT {TOKEN_COLS} FROM tokens WHERE kind='device' AND created<=?1"))?;
+        let rows = stmt.query_map([before], token_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn delete_token(&self, id: i64) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute("DELETE FROM tokens WHERE id=?1", [id])?;
