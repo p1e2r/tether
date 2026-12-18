@@ -24,7 +24,6 @@ pub struct Permissions {
     pub clipboard: bool,
     pub file_transfer: bool,
     pub tunnel: bool,
-    pub chat: bool,
     pub audio: bool,
     pub actions: bool,
     pub recording: bool,
@@ -41,7 +40,6 @@ impl Permissions {
         clipboard: true,
         file_transfer: true,
         tunnel: true,
-        chat: true,
         audio: true,
         actions: true,
         recording: true,
@@ -53,12 +51,16 @@ impl Permissions {
         clipboard: false,
         file_transfer: false,
         tunnel: false,
-        chat: false,
         audio: false,
         actions: false,
         recording: false,
         privacy: false,
     };
+    /// Chat comes with every session that shows the screen or files, as in
+    /// RustDesk, where it isn't a permission of its own.
+    pub fn chat(self) -> bool {
+        self.view || self.file_transfer
+    }
     pub fn intersect(self, o: Permissions) -> Permissions {
         Permissions {
             view: self.view && o.view,
@@ -66,7 +68,6 @@ impl Permissions {
             clipboard: self.clipboard && o.clipboard,
             file_transfer: self.file_transfer && o.file_transfer,
             tunnel: self.tunnel && o.tunnel,
-            chat: self.chat && o.chat,
             audio: self.audio && o.audio,
             actions: self.actions && o.actions,
             recording: self.recording && o.recording,
@@ -81,7 +82,6 @@ impl Permissions {
             clipboard: self.clipboard || o.clipboard,
             file_transfer: self.file_transfer || o.file_transfer,
             tunnel: self.tunnel || o.tunnel,
-            chat: self.chat || o.chat,
             audio: self.audio || o.audio,
             actions: self.actions || o.actions,
             recording: self.recording || o.recording,
@@ -89,14 +89,13 @@ impl Permissions {
         }
     }
     /// The permissions as (field name, label, value), in display order.
-    pub fn fields(self) -> [(&'static str, &'static str, bool); 10] {
+    pub fn fields(self) -> [(&'static str, &'static str, bool); 9] {
         [
             ("view", "See the screen", self.view),
             ("input", "Mouse and keyboard", self.input),
             ("clipboard", "Clipboard", self.clipboard),
             ("file_transfer", "File transfer", self.file_transfer),
             ("tunnel", "TCP tunnels", self.tunnel),
-            ("chat", "Chat", self.chat),
             ("audio", "Audio", self.audio),
             ("actions", "Ctrl+Alt+Del, lock, restart", self.actions),
             ("recording", "Recording", self.recording),
@@ -111,7 +110,6 @@ impl Permissions {
             "clipboard" => &mut self.clipboard,
             "file_transfer" => &mut self.file_transfer,
             "tunnel" => &mut self.tunnel,
-            "chat" => &mut self.chat,
             "audio" => &mut self.audio,
             "actions" => &mut self.actions,
             "recording" => &mut self.recording,
@@ -135,7 +133,6 @@ impl Permissions {
             },
             SessionKind::FileTransfer => Permissions {
                 file_transfer: self.file_transfer,
-                chat: self.chat,
                 ..Permissions::NONE
             },
             SessionKind::Tunnel => Permissions {
@@ -213,7 +210,6 @@ pub enum RemoteAction {
     CtrlAltDel,
     LockScreen,
     Restart,
-    LogOut,
     /// Blank the host's physical screen while connected (privacy mode).
     PrivacyOn,
     PrivacyOff,
@@ -259,9 +255,6 @@ pub enum Msg {
         password: bool,
         /// The host user can click Accept.
         approval: bool,
-        /// The server already authorised this controller (access control) and
-        /// the host strategy allows it without password.
-        preauthorized: bool,
     },
     /// Controller -> host.
     Auth {

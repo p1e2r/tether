@@ -36,16 +36,6 @@ pub struct Config {
     /// Attributes for the full name and the email address.
     pub attr_name: String,
     pub attr_email: String,
-    /// Where groups are searched for (by `member`, `uniqueMember` or
-    /// `memberUid`); "" uses the user's `memberOf` only.
-    pub group_base: String,
-    /// LDAP group DN → Tether user group name, one per line as `DN = name`.
-    pub group_map: String,
-    /// Members of this group are Tether admins; others are users. "" leaves
-    /// roles alone.
-    pub admin_group: String,
-    /// Make a Tether user at the first LDAP login.
-    pub auto_create: bool,
     pub timeout_secs: u64,
 }
 
@@ -63,28 +53,12 @@ impl Default for Config {
             filter: "(&(objectClass=person)(uid={username}))".into(),
             attr_name: "cn".into(),
             attr_email: "mail".into(),
-            group_base: String::new(),
-            group_map: String::new(),
-            admin_group: String::new(),
-            auto_create: true,
             timeout_secs: 8,
         }
     }
 }
 
 impl Config {
-    /// `(group DN, Tether group name)` pairs from `group_map`.
-    pub fn mappings(&self) -> Vec<(String, String)> {
-        self.group_map
-            .lines()
-            .filter_map(|l| {
-                let (dn, name) = l.rsplit_once('=').filter(|(dn, _)| dn.contains('='))?;
-                let (dn, name) = (dn.trim(), name.trim());
-                (!dn.is_empty() && !name.is_empty()).then(|| (dn.to_string(), name.to_string()))
-            })
-            .collect()
-    }
-
     /// A problem that stops these settings from working, if any.
     pub fn problem(&self) -> Option<&'static str> {
         let u = self.url.trim().to_ascii_lowercase();
@@ -128,26 +102,12 @@ pub fn user_filter(template: &str, username: &str) -> String {
     template.replace("{username}", &escape_filter(username))
 }
 
-/// DNs compare without case and spaces around commas and `=`.
-pub fn dn_eq(a: &str, b: &str) -> bool {
-    let norm = |s: &str| s.split(',').map(|p| p.split('=').map(|x| x.trim().to_lowercase()).collect::<Vec<_>>().join("=")).collect::<Vec<_>>().join(",");
-    norm(a) == norm(b)
-}
-
 /// A user the directory vouched for.
 #[derive(Debug, Clone, Default)]
 pub struct DirUser {
     pub dn: String,
     pub name: String,
     pub email: String,
-    /// DNs of the groups the user is in.
-    pub groups: Vec<String>,
-}
-
-impl DirUser {
-    pub fn in_group(&self, dn: &str) -> bool {
-        self.groups.iter().any(|g| dn_eq(g, dn))
-    }
 }
 
 #[derive(Debug)]
@@ -246,14 +206,6 @@ pub async fn authenticate(cfg: &Config, username: &str, password: &str) -> Resul
             return Err(Fail::Denied("more than one directory entry matches"));
         }
     };
-    let mut groups: Vec<String> = entry.attrs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("memberOf")).flat_map(|(_, v)| v.clone()).collect();
-    if !cfg.group_base.trim().is_empty() {
-        let dn = escape_filter(&entry.dn);
-        let gf = format!("(|(member={dn})(uniqueMember={dn})(memberUid={}))", escape_filter(username));
-        if let Ok(r) = ldap.with_timeout(t).search(cfg.group_base.trim(), Scope::Subtree, &gf, vec!["1.1"]).await.and_then(|r| r.success()) {
-            groups.extend(r.0.into_iter().map(|e| SearchEntry::construct(e).dn));
-        }
-    }
     // Now the password: bind as the user.
     let ok = ldap.with_timeout(t).simple_bind(&entry.dn, password).await;
     let _ = ldap.unbind().await;
@@ -263,7 +215,7 @@ pub async fn authenticate(cfg: &Config, username: &str, password: &str) -> Resul
         Ok(r) => return Err(Fail::Denied(if r.rc == 53 { "the directory refused the login (account locked or disabled?)" } else { "the directory refused the login" })),
         Err(e) => return Err(server("the directory didn't answer the login", e)),
     }
-    Ok(DirUser { name: first(&entry, &cfg.attr_name), email: first(&entry, &cfg.attr_email), dn: entry.dn, groups })
+    Ok(DirUser { name: first(&entry, &cfg.attr_name), email: first(&entry, &cfg.attr_email), dn: entry.dn })
 }
 
 /// Try the bind account and the search base (Settings › LDAP › Test).
@@ -343,19 +295,6 @@ mod tests {
         // The bind password never goes into the stored JSON.
         let json = serde_json::to_string(&Config { bind_password: "hunter2-secret".into(), ..Default::default() }).unwrap();
         assert!(!json.contains("hunter2-secret") && !json.contains("bind_password"), "{json}");
-    }
-
-    #[test]
-    fn group_mappings_and_dns() {
-        let c = Config { group_map: "cn=support,ou=groups,dc=example,dc=com = Support\n\nbad line\ncn=ops,dc=example,dc=com=Ops team".into(), ..Default::default() };
-        assert_eq!(
-            c.mappings(),
-            vec![("cn=support,ou=groups,dc=example,dc=com".into(), "Support".into()), ("cn=ops,dc=example,dc=com".into(), "Ops team".into())]
-        );
-        assert!(dn_eq("CN=Support, OU=Groups,DC=example,DC=com", "cn=support,ou=groups,dc=example,dc=com"));
-        assert!(!dn_eq("cn=support,dc=example,dc=com", "cn=sales,dc=example,dc=com"));
-        let u = DirUser { groups: vec!["cn=Admins,dc=example,dc=com".into()], ..Default::default() };
-        assert!(u.in_group("cn=admins, dc=example, dc=com"));
     }
 
     #[tokio::test]

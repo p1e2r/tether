@@ -44,6 +44,15 @@ impl Core {
         }
     }
 
+    /// `tether assign`: file this computer under a user, strategy, device
+    /// group and address book with an admin's API token.
+    pub async fn assign(&self, a: tether_proto::rendezvous::Assign) -> Result<String> {
+        match self.sso_call(|req| ToServer::Assign { req, assign: a }).await? {
+            FromServer::Assigned { result, .. } => result.map_err(|e| anyhow!(e)),
+            _ => Err(anyhow!("unexpected answer")),
+        }
+    }
+
     /// The server's "Sign in with ..." buttons.
     pub async fn sso_providers(&self) -> Result<Vec<SsoButton>> {
         match self.sso_call(|req| ToServer::SsoProviders { req }).await? {

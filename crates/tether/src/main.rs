@@ -23,10 +23,14 @@
 //!                                list or change the address book
 //! tether books [<book> [add <id> [--name n] [--tag t]... | remove <id>]]
 //!                                the server's address books (when logged in)
+//! tether assign --token <api token> [--user u] [--strategy s] [--device-group g]
+//!                [--address-book b [--address-book-tag t]... [--address-book-alias a]] [--note n]
+//!                                file this computer on the server (mass deployment;
+//!                                RustDesk's --assign spellings work too)
 //! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                [--forward local_port:host:port]... [--record] [--privacy] [--wait seconds]
-//!                [--action lock|restart|log-out|ctrl-alt-del]
+//!                [--action lock|restart|ctrl-alt-del]
 //!                                connect without a window (scripting, tunnels and tests)
 //! tether recordings [export <file.tether-rec> [out.avi] [--fps n]]
 //!                                list session recordings, or turn one into a video
@@ -337,6 +341,16 @@ fn main() -> Result<()> {
             println!("this computer's ID is now {}", tether_proto::id::pretty(&id));
             Ok(())
         }
+        Some("assign") | Some("--assign") => {
+            let a = assign_args(&args[1..])?;
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            let done = rt.block_on(async {
+                wait_online(&core).await?;
+                core.assign(a).await
+            })?;
+            println!("assigned: {done}");
+            Ok(())
+        }
         Some("connect") => {
             let core = core::Core::start(config::Config::load()?, rt.handle().clone());
             rt.block_on(headless_connect(core, &args[1..]))
@@ -347,6 +361,36 @@ fn main() -> Result<()> {
         }
         Some(other) => bail!("unknown command {other:?}; try `tether help`"),
     }
+}
+
+/// `tether assign --token T [--user u] [--strategy s] [--device-group g]
+/// [--address-book b [--address-book-tag t]... [--address-book-alias a]] [--note n]`.
+/// RustDesk's spellings (`--user_name`, `--strategy_name`, ...) work too.
+fn assign_args(args: &[String]) -> Result<tether_proto::rendezvous::Assign> {
+    let mut a = tether_proto::rendezvous::Assign { token: std::env::var("TETHER_TOKEN").unwrap_or_default(), ..Default::default() };
+    let mut it = args.iter();
+    while let Some(k) = it.next() {
+        let k = k.replace('_', "-");
+        let mut v = || it.next().cloned().with_context(|| format!("{k} needs a value"));
+        match k.as_str() {
+            "--token" => a.token = v()?,
+            "--user" | "--user-name" => a.user = Some(v()?),
+            "--strategy" | "--strategy-name" => a.strategy = Some(v()?),
+            "--device-group" | "--device-group-name" => a.device_group = Some(v()?),
+            "--address-book" | "--address-book-name" => a.book = Some(v()?),
+            "--address-book-tag" => a.book_tag.push(v()?),
+            "--address-book-alias" => a.book_alias = Some(v()?),
+            "--note" => a.note = Some(v()?),
+            other => bail!("unknown option {other:?} for assign; try `tether help`"),
+        }
+    }
+    if a.token.trim().is_empty() {
+        bail!("give an API token with --token (or TETHER_TOKEN); make one in the console under your account");
+    }
+    if a.book.is_none() && (!a.book_tag.is_empty() || a.book_alias.is_some()) {
+        bail!("--address-book-tag and --address-book-alias go with --address-book");
+    }
+    Ok(a)
 }
 
 async fn headless_host(core: core::CoreRef, service: bool) -> Result<()> {
@@ -558,9 +602,8 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
         None => None,
         Some("lock") => Some(RemoteAction::LockScreen),
         Some("restart") => Some(RemoteAction::Restart),
-        Some("log-out") => Some(RemoteAction::LogOut),
         Some("ctrl-alt-del") => Some(RemoteAction::CtrlAltDel),
-        Some(a) => bail!("--action {a}: use lock, restart, log-out or ctrl-alt-del"),
+        Some(a) => bail!("--action {a}: use lock, restart or ctrl-alt-del"),
     };
     let mut pending = 0usize;
     let mut canvas: Option<image::RgbaImage> = None;
@@ -735,6 +778,36 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 }
             }
             controller::Event::Closed(r) => bail!("closed: {r}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod assign_tests {
+    use super::assign_args;
+    fn s(v: &[&str]) -> Vec<String> { v.iter().map(|x| x.to_string()).collect() }
+
+    #[test]
+    fn both_spellings() {
+        let a = assign_args(&s(&["--token", "tth_x", "--user_name", "ana", "--strategy", "Kiosk", "--device_group_name", "Lab",
+            "--address-book", "Office", "--address_book_tag", "a", "--address-book-tag", "b", "--address_book_alias", "Desk", "--note", "n"])).unwrap();
+        assert_eq!(a.token, "tth_x");
+        assert_eq!(a.user.as_deref(), Some("ana"));
+        assert_eq!(a.strategy.as_deref(), Some("Kiosk"));
+        assert_eq!(a.device_group.as_deref(), Some("Lab"));
+        assert_eq!(a.book.as_deref(), Some("Office"));
+        assert_eq!(a.book_tag, vec!["a", "b"]);
+        assert_eq!(a.book_alias.as_deref(), Some("Desk"));
+        assert_eq!(a.note.as_deref(), Some("n"));
+    }
+
+    #[test]
+    fn refusals() {
+        assert!(assign_args(&s(&["--token", "tth_x", "--bogus", "1"])).is_err());
+        assert!(assign_args(&s(&["--token", "tth_x", "--user"])).is_err());
+        assert!(assign_args(&s(&["--token", "tth_x", "--address-book-tag", "a"])).is_err());
+        if std::env::var("TETHER_TOKEN").is_err() {
+            assert!(assign_args(&s(&["--note", "x"])).is_err());
         }
     }
 }

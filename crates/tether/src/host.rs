@@ -43,7 +43,6 @@ pub async fn run(
     controller: Controller,
     kind: SessionKind,
     server_perms: Permissions,
-    preauthorized: bool,
     controller_pubkey: Option<Vec<u8>>,
 ) {
     let who = controller.id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| controller.ip.clone());
@@ -56,7 +55,7 @@ pub async fn run(
     let joined = async {
         let (sink, stream) = transport::ws_connect(&format!("{}?t={}", relay.url, relay.token)).await?;
         let e = transport::handshake(sink, stream, &core.cfg().keypair, false, controller_pubkey.as_deref()).await?;
-        serve(&core, &to_server, &session, &controller, Some(kind), server_perms, preauthorized, e, false).await
+        serve(&core, &to_server, &session, &controller, Some(kind), server_perms, e, false).await
     };
     match joined.await {
         Ok(true) => {
@@ -81,7 +80,6 @@ async fn serve(
     controller: &Controller,
     expected: Option<SessionKind>,
     server_perms: Permissions,
-    preauthorized: bool,
     mut e: transport::Established,
     direct: bool,
 ) -> Result<bool> {
@@ -99,6 +97,8 @@ async fn serve(
     let perms = Permissions::ALL.intersect(server_perms).intersect(cfg.host_perms()).for_kind(kind);
     let refused = if !cfg.incoming_allowed() {
         Some("this computer doesn't accept incoming sessions (managed by its organization)")
+    } else if !cfg.ip_allowed(&controller.ip) {
+        Some("your IP address isn't on this computer's whitelist")
     } else if cfg.require_login() && controller.user.is_none() {
         Some("this computer only lets in people logged in to its server")
     } else {
@@ -116,11 +116,7 @@ async fn serve(
     let pw_allowed = accept != Accept::Click;
     // Asking alone (no password) is only for the modes that allow a click.
     let ask_allowed = accept != Accept::Password && can_ask;
-    // The server's access control let this controller in, and this
-    // computer's strategy trusts that: no password. Only from the server's
-    // own Incoming, never on a direct connection.
-    let preauth = preauthorized && !direct && controller.user.is_some() && cfg.preauth_ok();
-    e.tx.send(&Msg::Challenge { salt: cfg.salt.clone(), password: pw_allowed && !preauth, approval: ask_allowed, preauthorized: preauth }).await?;
+    e.tx.send(&Msg::Challenge { salt: cfg.salt.clone(), password: pw_allowed, approval: ask_allowed }).await?;
     let hash = e.handshake_hash;
     let check = |p: &[u8]| {
         let otp = core.state.lock().unwrap().otp.clone();
@@ -154,20 +150,7 @@ async fn serve(
         core.changed();
         arx
     };
-    let mut admitted = None;
-    if preauth {
-        if !notify {
-            info!("{who} was let in by the server's access rules (account {})", controller.user.as_deref().unwrap_or("?"));
-            admitted = Some(true);
-        } else if can_ask {
-            asking = Some(start_ask(core));
-            ask_deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(ASK_SECONDS));
-        } else {
-            e.tx.send(&refuse("nobody is at that computer to accept")).await?;
-            return Ok(false);
-        }
-    }
-    let admitted = if let Some(a) = admitted { a } else { loop {
+    let admitted = loop {
         tokio::select! {
             a = async { asking.as_mut().unwrap().await }, if asking.is_some() => {
                 asking = None;
@@ -192,7 +175,7 @@ async fn serve(
             }
             m = e.rx.recv() => {
                 let Ok(Some(Msg::Auth { proof, ask_approval })) = m else { break false };
-                if let Some(p) = proof.filter(|_| pw_allowed && !preauth) {
+                if let Some(p) = proof.filter(|_| pw_allowed) {
                     if check(&p) {
                         if !notify {
                             break true;
@@ -230,7 +213,7 @@ async fn serve(
                 }
             }
         }
-    } };
+    };
     if asking.is_some() {
         end_ask(core);
     }
@@ -518,7 +501,7 @@ async fn serve(
                             }
                         }
                         Msg::Clipboard(t) => if perms.clipboard { crate::clipboard::set(t) },
-                        Msg::Chat(t) => if perms.chat {
+                        Msg::Chat(t) => if perms.chat() {
                             info!("chat from {who}: {t}");
                             let mut st = core.state.lock().unwrap();
                             if let Some(i) = st.incoming.iter_mut().find(|i| i.session == session) {
@@ -634,7 +617,7 @@ pub async fn run_direct(core: CoreRef, to_server: mpsc::UnboundedSender<ToServer
     let res = async {
         let (sink, stream) = transport::tcp_frames(tcp);
         let e = transport::handshake(sink, stream, &core.cfg().keypair, false, None).await?;
-        serve(&core, &to_server, &session, &controller, None, Permissions::ALL, false, e, true).await
+        serve(&core, &to_server, &session, &controller, None, Permissions::ALL, e, true).await
     };
     match res.await {
         Ok(true) => {

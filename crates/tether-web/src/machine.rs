@@ -379,7 +379,6 @@ impl Session {
                     salt,
                     password,
                     approval,
-                    preauthorized,
                 },
                 Stage::Challenged,
             ) => {
@@ -387,11 +386,7 @@ impl Session {
                 self.pw_ok = password;
                 self.stage = Stage::Authenticating;
                 let pw = self.opts.password.trim().to_string();
-                if preauthorized {
-                    out.push(Action::Status(
-                        "Let in by your organization's access rules…".into(),
-                    ));
-                } else if !pw.is_empty() && password {
+                if !pw.is_empty() && password {
                     out.extend(self.seal(&self.proof(&pw)).unwrap_or_default());
                 } else {
                     if approval {
@@ -564,7 +559,7 @@ impl Session {
             | Msg::Text(_) => !self.opts.view_only && self.perms.input,
             Msg::Clipboard(_) => !self.opts.view_only && self.perms.clipboard,
             Msg::Action(_) => !self.opts.view_only && self.perms.actions,
-            Msg::Chat(_) => self.perms.chat,
+            Msg::Chat(_) => self.perms.chat(),
             Msg::Roots { .. }
             | Msg::ListDir { .. }
             | Msg::Mkdir { .. }
@@ -779,7 +774,6 @@ mod tests {
             salt: salt.clone(),
             password: true,
             approval: false,
-            preauthorized: false,
         }) {
             for f in relay_frames(&s.relay_message(&f)) {
                 if let (_, Some(Msg::Auth { proof: p, .. })) = host.feed(&f) {
@@ -862,7 +856,6 @@ mod tests {
             salt,
             password: true,
             approval: false,
-            preauthorized: false,
         }) {
             for f in relay_frames(&s.relay_message(&f)) {
                 host.feed(&f);
@@ -986,7 +979,7 @@ mod tests {
     #[test]
     fn chat_and_files_follow_the_hosts_permissions() {
         let (mut s, _host) = live(Permissions {
-            chat: false,
+            view: false,
             file_transfer: false,
             ..Permissions::ALL
         });
@@ -1022,7 +1015,6 @@ mod tests {
             salt: b"s".to_vec(),
             password: true,
             approval: true,
-            preauthorized: false,
         }) {
             got.extend(s.relay_message(&f));
         }

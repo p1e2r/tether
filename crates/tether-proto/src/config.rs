@@ -27,8 +27,11 @@ pub struct ProvisionConfig {
     pub enroll_token: Option<String>,
     /// Pre-set permanent password (unattended access).
     pub permanent_password: Option<String>,
-    /// Host-only build: no outgoing connections UI.
+    /// Incoming only: others connect to it, it can't connect out (no
+    /// connect box or peer list).
     pub host_only: bool,
+    /// Outgoing only: it connects out, nobody can connect to it.
+    pub outgoing_only: bool,
     /// Settings can be seen but not changed.
     pub lock_settings: bool,
     /// No Settings page at all.

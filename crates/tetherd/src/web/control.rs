@@ -734,7 +734,7 @@ pub async fn strategies(State(st): State<Shared>, c: Console) -> Response {
                             @let uses = ugs.iter().filter(|g| g.strategy == Some(s.id)).count() + dgs.iter().filter(|g| g.strategy == Some(s.id)).count();
                             @let devs = devices.iter().filter(|d| d.strategy == Some(s.id)).count();
                             tr {
-                                td { a href={ "/strategies/" (s.id) } { (s.name) } }
+                                td { a href={ "/strategies/" (s.id) } { (s.name) } @if !s.enabled { " " span.chip.warn { "Off" } } }
                                 td.wrap.muted { (policy::strategy_text(&s.body)) }
                                 td {
                                     div.chips {
@@ -846,8 +846,17 @@ pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>)
                     }
                     (tri("always_notify", "Ask on the device every time", "Someone at the device must click Accept even when the password was right.", b.always_notify, "Always ask", "Don't force"))
                     (tri("require_login", "Only logged-in controllers", "Refuse controllers that aren't logged in to this server (also direct LAN connections).", b.require_login, "Required", "Not required"))
-                    (tri("preauthorized", "Let access rules in without the password", "A logged-in controller that access control allowed connects without the device's password. The device still shows the session.", b.preauthorized, "On", "Off"))
                     (tri("allow_direct", "Direct LAN connections", "Off closes the device's LAN listener; sessions go through this server.", b.allow_direct, "Allowed", "Off"))
+                    div.field {
+                        label for="ip_whitelist_on" { "IP whitelist" }
+                        select #ip_whitelist_on name="ip_whitelist_on" {
+                            @for (v, l) in [("", "Not set (each device decides)"), ("1", "Only the addresses below"), ("0", "Off (anyone may connect)")] {
+                                option value=(v) selected[match &b.ip_whitelist { None => v.is_empty(), Some(w) if w.is_empty() => v == "0", Some(_) => v == "1" }] { (l) }
+                            }
+                        }
+                        textarea name="ip_whitelist" rows="3" placeholder="192.168.1.0/24" { (b.ip_whitelist.as_deref().unwrap_or(&[]).join("\n")) }
+                        span.help { "One address or range a line, like 10.0.0.5 or 192.168.1.0/24. Others are refused, also on direct LAN connections." }
+                    }
                 }
                 div.card {
                     h3 { "Passwords" }
@@ -882,9 +891,25 @@ pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>)
             }
             div.row.end { button.btn type="submit" { (icon("check")) "Save strategy" } }
         }
-        h3.section { "Delete" }
-        form method="post" action={ (base) "/delete" } data-confirm="Delete this strategy? It's taken off everything it was assigned to." {
-            (view::csrf(&c.csrf)) button.btn.danger type="submit" { (icon("delete")) "Delete strategy" }
+        h3.section { "Turn off, copy or delete" }
+        @if s.enabled {
+            p.muted { "Turning it off keeps where it's assigned, but devices stop getting its settings until you turn it on again." }
+        } @else {
+            p.muted { "This strategy is off: devices it's assigned to don't get its settings." }
+        }
+        div.row {
+            form.inline method="post" action={ (base) "/enable" } {
+                (view::csrf(&c.csrf))
+                input type="hidden" name="on" value=(if s.enabled { "0" } else { "1" });
+                @if s.enabled { button.btn.outlined type="submit" { (icon("block")) "Turn off" } }
+                @else { button.btn.tonal type="submit" { (icon("check")) "Turn on" } }
+            }
+            form.inline method="post" action={ (base) "/duplicate" } {
+                (view::csrf(&c.csrf)) button.btn.outlined type="submit" { (icon("copy")) "Duplicate" }
+            }
+            form.inline method="post" action={ (base) "/delete" } data-confirm="Delete this strategy? It's taken off everything it was assigned to." {
+                (view::csrf(&c.csrf)) button.btn.danger type="submit" { (icon("delete")) "Delete strategy" }
+            }
         }
     };
     page(&st, &c, Nav::Strategies, &format!("Strategy {}", s.name), None, body)
@@ -919,8 +944,18 @@ fn strategy_from_form(f: &HashMap<String, String>) -> Res<(Strategy, bool)> {
         record_incoming: tri("record_incoming"),
         max_quality: num("max_quality")?,
         max_fps: num("max_fps")?,
-        preauthorized: tri("preauthorized"),
         allow_privacy: tri("allow_privacy"),
+        ip_whitelist: match field(f, "ip_whitelist_on") {
+            "1" => {
+                let w = tether_proto::ipmatch::parse_list(field(f, "ip_whitelist").split(|c: char| c == '\n' || c == ',' || c == ' '))?;
+                if w.is_empty() {
+                    return Err("Add at least one address or range to the IP whitelist, or turn it off".into());
+                }
+                Some(w)
+            }
+            "0" => Some(Vec::new()),
+            _ => None,
+        },
     };
     Ok((s, !clear))
 }
@@ -938,6 +973,11 @@ pub async fn strategy_action(State(st): State<Shared>, c: Console, Path((id, act
             }
             Err(e) => Err(e),
         },
+        "enable" => {
+            let on = field(&f, "on") == "1";
+            run(&st, &c, move |st, a| policy::set_strategy_enabled(st, a, id, on)).await.map(|_| (if on { "Strategy on; online devices have it now" } else { "Strategy off; devices no longer get its settings" }, back.clone()))
+        }
+        "duplicate" => run(&st, &c, move |st, a| policy::duplicate_strategy(st, a, id)).await.map(|n| ("Copy made; it isn't assigned to anything yet", format!("/strategies/{n}"))),
         "delete" => run(&st, &c, move |st, a| policy::delete_strategy(st, a, id)).await.map(|_| ("Strategy deleted", "/strategies".to_string())),
         _ => Err("Unknown action".into()),
     };
@@ -1153,5 +1193,27 @@ pub async fn book_action(State(st): State<Shared>, c: Console, Path((id, action)
     match r {
         Ok(m) => flash_to(&st, &c, true, m, if action == "delete" { "/books" } else { &back }),
         Err(e) => flash_to(&st, &c, false, &e, &back),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(v: &[(&str, &str)]) -> HashMap<String, String> {
+        v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn whitelist_from_form() {
+        let (s, _) = strategy_from_form(&form(&[])).unwrap();
+        assert_eq!(s.ip_whitelist, None);
+        let (s, _) = strategy_from_form(&form(&[("ip_whitelist_on", "0"), ("ip_whitelist", "1.2.3.4")])).unwrap();
+        assert_eq!(s.ip_whitelist, Some(vec![]));
+        let (s, _) = strategy_from_form(&form(&[("ip_whitelist_on", "1"), ("ip_whitelist", "10.0.0.0/8\r\n 1.2.3.4, ::1")])).unwrap();
+        assert_eq!(s.ip_whitelist.unwrap(), ["10.0.0.0/8", "1.2.3.4", "::1"]);
+        assert!(strategy_from_form(&form(&[("ip_whitelist_on", "1"), ("ip_whitelist", "")])).is_err());
+        assert!(strategy_from_form(&form(&[("ip_whitelist_on", "1"), ("ip_whitelist", "nope")])).is_err());
+        assert!(crate::policy::check_strategy(&Strategy { ip_whitelist: Some(vec!["300.1.1.1".into()]), ..Default::default() }).is_err());
     }
 }

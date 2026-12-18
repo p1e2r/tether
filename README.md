@@ -150,10 +150,15 @@ Nobody can become admin just by opening the console first.
 - **Sessions**: the sessions running now; Disconnect ends one at once.
 - **Audit log**: connections, file transfers, tunnels, alarms (wrong
   passwords, login lockouts, disconnected sessions) and console actions, with
-  search, dates and CSV export.
+  search, dates and CSV export. Settings › General sets how many days it is
+  kept (log retention; by default everything is kept).
 - **Users** (admins): add users (they choose their own password at the first
-  login), change the role (admin or user), reset a password, turn off a
-  user's two-step verification, disable or delete.
+  login) or invite them by email (a link to choose a password, valid 7 days;
+  needs email set up), change the role (admin or user), reset a password, require or turn
+  off a user's two-step verification, log a user out everywhere (console and
+  every logged-in app), disable or delete. A user who must use two-step
+  verification sees only its setup until it's on, and can't log in from the
+  app before that.
 - **Account**: change your password, set up two-step verification (any TOTP
   authenticator app; 10 one-time recovery codes), your email address and
   emailed login codes, linked sign-in methods (single sign-on accounts), API
@@ -177,7 +182,9 @@ Nobody can become admin just by opening the console first.
   sessions on or off, how sessions are accepted, a permanent password, the
   one-time password's length, logged-in controllers only, direct LAN, ask
   every time, lock the app's settings, highest quality and frame rate,
-  what controllers may do, and letting access rules skip the password. Give
+  what controllers may do, an IP whitelist, and letting access rules skip
+  the password. A strategy can be turned off (its devices fall back to the
+  next one) or duplicated as a starting point. Give
   one to a device, a device group, a user group (for its members' devices)
   or make it the server's default; the most specific wins, field by field.
   Online devices get a change at once.
@@ -271,9 +278,6 @@ Bind DN         cn=tether,ou=services,dc=example,dc=com
 Search base     ou=people,dc=example,dc=com
 Filter          (&(objectClass=inetOrgPerson)(uid={username}))
 Name / email    cn / mail
-Group base      ou=groups,dc=example,dc=com
-Admins group    cn=tether-admins,ou=groups,dc=example,dc=com
-Group mapping   cn=support,ou=groups,dc=example,dc=com = Support
 ```
 
 Active Directory example:
@@ -284,14 +288,12 @@ Bind DN         CN=svc-tether,OU=Service Accounts,DC=corp,DC=example,DC=com
 Search base     DC=corp,DC=example,DC=com
 Filter          (&(objectClass=user)(sAMAccountName={username}))
 Name / email    displayName / mail
-Group base      (empty: use the user's memberOf)
-Admins group    CN=Tether Admins,OU=Groups,DC=corp,DC=example,DC=com
 ```
 
-`{username}` is escaped (RFC 4515). The admins group decides the role at
-every login; mapping lines put people in a Tether user group. Nested AD
-groups aren't followed. A local Tether user with the same name keeps their
-Tether password; an admin can switch them to LDAP on their user page.
+`{username}` is escaped (RFC 4515). A Tether user is made at the first LDAP
+login and gets their name and email from the directory. As in RustDesk,
+directory groups aren't used (set roles and groups in Tether), and a local
+Tether user with the same name keeps their Tether password.
 
 ### Email (SMTP)
 
@@ -322,6 +324,23 @@ line:
 tether login --sso              # list the providers
 tether login --sso google       # opens the browser; --no-browser just prints the link
 ```
+
+### Mass deployment (`tether assign`)
+
+After installing on many computers, a script can file each one on the
+server with an API token (Account › API tokens, with write access to
+devices, and to address books if you use them):
+
+```sh
+tether assign --token tth_... --user ana --strategy Kiosk \
+  --device-group Lab --address-book Office --address-book-tag front \
+  --address-book-alias "Desk 1" --note "lobby PC"
+```
+
+Every option is optional, but give at least one. `TETHER_TOKEN` can hold the
+token instead. RustDesk's spellings (`--user_name`, `--strategy_name`,
+`--device_group_name`, `--address_book_name`, `--address_book_tag`,
+`--address_book_alias`) work too. The changes go in the audit log.
 
 ## Relay servers
 
@@ -377,6 +396,10 @@ Settings › Custom clients makes branded copies of the app for your people:
 a name ("Acme Remote"), this server's address, an accent color, a logo (PNG,
 up to 256 KB), and optionally a permanent password, a strategy, a device
 group, a preferred relay, and the app's settings open, locked or hidden.
+The direction, as in RustDesk, is both ways, incoming only (just the ID and
+password: a support app for customers, which can't connect out) or outgoing
+only (no ID and password: an app for staff that nobody can connect to). The
+server enforces it too.
 Each one has downloads for Windows (zip with `tether.exe`, the configuration
 and an Inno Setup script to build an installer), macOS Apple silicon and
 Intel (the app renamed, with the configuration inside) and Linux (tar.gz with
@@ -432,7 +455,11 @@ it, then `/usr/share/tether/web`, then `<data>/web`.
 ## API
 
 A JSON REST API under `/api/`. Make a token under Account › API tokens (it
-starts with `tth_` and is shown once) and send it as a bearer token:
+starts with `tth_` and is shown once) and send it as a bearer token. As in
+RustDesk Pro, a token can be limited per area (devices, users, groups, access
+control, strategies, address books, sessions, audit log, relays and custom
+clients) to read and write, read only or no access; a request outside its
+permissions gets 403. By default it can do what you can.
 
 ```sh
 curl -H "Authorization: Bearer tth_..." http://localhost:21800/api/devices
@@ -454,15 +481,16 @@ devices and records).
 | `POST /api/sessions/{session}/kill` | disconnect one |
 | `GET /api/audit` | audit records, newest first; query `category` (`conn`, `file`, `tunnel`, `alarm`, `console`), `q`, `device`, `since`, `until` (Unix seconds), `limit`, `offset` |
 | `GET /api/devices/{id}/strategy` | the settings the device gets (all its strategies merged; the password only as `permanent_password_set`) |
-| `POST /api/users/{id}` | `{"group": id}` moves a user to a user group (admins) |
+| `POST /api/users/{id}` | `{"group": id}` moves a user to a user group; `{"require_2fa": true}` requires two-step verification (admins) |
+| `POST /api/users/{id}/logout` | logs a user out everywhere: console sessions and every logged-in app (admins) |
 | `GET/POST /api/user-groups`, `GET/POST/DELETE /api/user-groups/{id}` | user groups; `name`, `note`, `same_group` (members reach each other's devices), `member_role`, `strategy` (admins) |
 | `POST /api/user-groups/{id}/members` | `{"users": [id or name, ...]}` moves them in |
 | `GET/POST /api/device-groups`, `GET/POST/DELETE /api/device-groups/{id}` | device groups; `name`, `note`, `strategy` (admins) |
 | `POST /api/device-groups/{id}/members` | `{"devices": ["123456789", ...]}` |
 | `POST /api/devices/{id}` | also takes `group` and `strategy` (`null` for none; admins) |
-| `GET/POST /api/roles`, `GET/POST/DELETE /api/roles/{id}` | control roles; `name`, `perms` (`{"view": true, "input": false, ...}`: view, input, clipboard, file_transfer, tunnel, chat, audio, actions, recording, privacy) |
+| `GET/POST /api/roles`, `GET/POST/DELETE /api/roles/{id}` | control roles; `name`, `perms` (`{"view": true, "input": false, ...}`: view, input, clipboard, file_transfer, tunnel, audio, actions, recording, privacy) |
 | `GET/POST /api/rules`, `DELETE /api/rules/{id}` | access rules; `user_group`, then `device_group` or `target_user_group`, and `role` |
-| `GET/POST /api/strategies`, `GET/POST/DELETE /api/strategies/{id}` | strategies; `name`, `settings` (`allow_incoming`, `accept_mode` password/approve/both, `perms`, `permanent_password`, `otp_length` 0 or 4-16, `require_login`, `allow_direct`, `always_notify`, `lock_settings`, `max_quality`, `max_fps`, `preauthorized`, `record_incoming`, `allow_privacy`). Posting settings replaces them all; leave `permanent_password` out to keep it, `null` to clear it. It is never returned. |
+| `GET/POST /api/strategies`, `GET/POST/DELETE /api/strategies/{id}` | strategies; `name`, `settings` (`allow_incoming`, `accept_mode` password/approve/both, `perms`, `permanent_password`, `otp_length` 0 or 4-16, `require_login`, `allow_direct`, `always_notify`, `lock_settings`, `max_quality`, `max_fps`, `record_incoming`, `allow_privacy`). Posting settings replaces them all; leave `permanent_password` out to keep it, `null` to clear it. It is never returned. |
 | `GET/POST /api/strategies/default` | `{"strategy": id or null}`, the server's default |
 | `GET/POST /api/books`, `GET/POST/DELETE /api/books/{id}` | address books you can see; `{"name"}` makes or renames one |
 | `GET/POST /api/books/{id}/entries`, `DELETE /api/books/{id}/entries/{peer}` | entries: `id`, `alias`, `tags`, `note` (needs write access) |
@@ -471,7 +499,7 @@ devices and records).
 | `GET/POST /api/relays`, `GET/POST/DELETE /api/relays/{id}` | relay nodes (admins); `name`, `url`, `region`, `networks`, `enabled`. Adding one answers with its `key` (once) and the environment to run it with; each node has its health (`online`, `stopping`, `last_heartbeat`, sessions and bytes) |
 | `POST /api/relays/{id}/key` | a new key for the node; the old one stops working |
 | `POST /api/relays/builtin` | `{"in_pool": true}` lets the main server's own relay take sessions next to the nodes |
-| `GET/POST /api/custom-clients`, `GET/POST/DELETE /api/custom-clients/{id}` | custom clients (admins); `name`, `app_name`, `server`, `accent` (`#rrggbb`), `logo_base64` (PNG), `password`, `strategy`, `device_group`, `relay`, `settings` (`open`, `locked`, `hidden`). The list also gives the signing key's fingerprint |
+| `GET/POST /api/custom-clients`, `GET/POST/DELETE /api/custom-clients/{id}` | custom clients (admins); `name`, `app_name`, `server`, `accent` (`#rrggbb`), `logo_base64` (PNG), `password`, `strategy`, `device_group`, `relay`, `settings` (`open`, `locked`, `hidden`), `direction` (`both`, `incoming`, `outgoing`). The list also gives the signing key's fingerprint |
 | `GET /api/custom-clients/{id}/provision` | the signed `tether.cfg` |
 | `GET /api/custom-clients/{id}/download/{os}` | the package; `os` is `windows`, `macos-aarch64`, `macos-x86_64` or `linux` |
 | `GET /api/auth/providers` | the sign-in providers (`id`, `kind`, `name`, `label`, `start` URL) and whether password reset by email is offered (no token needed) |
@@ -536,7 +564,7 @@ tether books [<book> [add <id> [--name n] [--tag t] | remove <id>]]   the server
 tether service install [--system [--user <name>]] [--print] | uninstall | start | stop | status
                                start the host with the system (see below)
 tether connect <id> --password <pw> [--record] [--privacy] [--wait seconds]
-               [--action lock|restart|log-out|ctrl-alt-del]
+               [--action lock|restart|ctrl-alt-del]
 tether recordings              list session recordings
 tether recordings export <file.tether-rec> [out.avi] [--fps n]   turn one into a video
 ```
@@ -605,14 +633,14 @@ screen, but on Linux it doesn't block the local keyboard and mouse.
 
 ### Power actions
 
-The power button in the toolbar has Insert Ctrl+Alt+Del, Lock the screen, Log
-out and Restart the computer (with a confirmation). After a restart the
+The power button in the toolbar has Insert Ctrl+Alt+Del, Lock the screen and
+Restart the computer (with a confirmation). After a restart the
 session waits for the computer and connects again on its own, which works
 when Tether runs there as a service. Ctrl+Alt+Del opens the real secure
 screen only when Windows runs Tether as a service; otherwise it sends the
-keys. Restart and log out need the Remote restart permission; lock needs
-that or Keyboard & mouse. `TETHER_TEST_NO_REBOOT=1` makes restart and log out
-only log what they would do (for tests).
+keys. Restart needs the Remote restart permission; lock needs that or
+Keyboard & mouse. `TETHER_TEST_NO_REBOOT=1` makes restart only log what it
+would do (for tests).
 
 ## Security
 

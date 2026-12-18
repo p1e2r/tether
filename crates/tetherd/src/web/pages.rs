@@ -569,6 +569,24 @@ pub async fn users(State(st): State<Shared>, c: Console) -> Response {
                 div.field { label { "\u{00a0}" } button.btn type="submit" { (icon("add")) "Add user" } }
             }
         }
+        div.card {
+            h3 { "Invite by email" }
+            @if invites_possible(&st) {
+                p.muted { "They get a link to choose their own password. It works once, for 7 days." }
+                form.form-grid method="post" action="/users/invite" {
+                    (view::csrf(&c.csrf))
+                    div.field { label for="iu" { "Username" } input #iu type="text" name="username" required maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"; }
+                    div.field { label for="ie" { "Email" } input #ie type="email" name="email" required maxlength="255" autocomplete="off"; }
+                    div.field {
+                        label for="ir" { "Role" }
+                        select #ir name="role" { option value="user" { "User: their own devices" } option value="admin" { "Admin: everything" } }
+                    }
+                    div.field { label { "\u{00a0}" } button.btn type="submit" { (icon("mail")) "Send invite" } }
+                }
+            } @else {
+                p.muted { "To invite people by email, set up email and the server's public address on " a href="/settings" { "Settings" } "." }
+            }
+        }
         (super::control::users_bulk_bar(&st, &c.csrf))
         div.table-wrap {
             table {
@@ -629,6 +647,56 @@ pub async fn user_create(State(st): State<Shared>, c: Console, axum::Form(f): Fo
     }
 }
 
+/// Whether the server can email invites: mail is set up and it knows its public address.
+pub(super) fn invites_possible(st: &Shared) -> bool {
+    crate::idp::smtp_config(st).usable() && crate::idp::public_url(st).is_some()
+}
+
+/// Email an invite link; the failure, if any, is worded for the admin.
+async fn send_invite(st: &Shared, name: &str, email: &str, token: &str, by: &str) -> Result<(), String> {
+    let Some(base) = crate::idp::public_url(st) else { return Err("Set the server's public address under Settings first, so the link can point to it".into()) };
+    let link = format!("{base}/login/reset/{token}");
+    let body = format!(
+        "Hi {name},\n\n{by} invited you to their Tether server. Choose your password here:\n\n    {link}\n\nYour username is {name}. The link works once, for 7 days.\n"
+    );
+    let r = crate::idp::mail::send(&crate::idp::smtp_config(st), email, "You're invited to Tether", &body).await;
+    if let Err(e) = &r {
+        st.audit(crate::db::NewAudit {
+            category: "alarm",
+            action: "email_failed".into(),
+            user: name.into(),
+            detail: format!("invite to {}: {e}", crate::idp::mail::mask(email)),
+            ..Default::default()
+        });
+    }
+    r.map_err(|e| format!("The user was added, but the email didn't go out ({e}). Send a new invite from their page."))
+}
+
+pub async fn user_invite(State(st): State<Shared>, c: Console, axum::Form(f): Form) -> Response {
+    if let Err(r) = check_csrf(&c, &f) {
+        return r;
+    }
+    if !invites_possible(&st) {
+        return flash_to(&st, &c, false, "Set up email and the public address under Settings to send invites", "/users");
+    }
+    let role = Role::parse(field(&f, "role")).unwrap_or(Role::User);
+    let (st2, name, email) = (st.clone(), field(&f, "username").to_string(), field(&f, "email").to_string());
+    let (user, ip) = (c.user.clone(), c.ip.clone());
+    let r = tokio::task::spawn_blocking(move || {
+        let a = actions::Actor { user: &user, ip: &ip, via: "console" };
+        actions::invite_user(&st2, &a, &name, &email, role).map(|(_, t)| (name, email, t))
+    })
+    .await
+    .unwrap_or_else(|_| Err("server error".into()));
+    match r {
+        Ok((name, email, token)) => match send_invite(&st, &name, &email, &token, &c.user.name).await {
+            Ok(()) => flash_to(&st, &c, true, &format!("Invited {name}. The email asks them to choose a password within 7 days."), "/users"),
+            Err(e) => flash_to(&st, &c, false, &e, "/users"),
+        },
+        Err(e) => flash_to(&st, &c, false, &e, "/users"),
+    }
+}
+
 pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> Response {
     if let Some(r) = admin_only(&st, &c) {
         return r;
@@ -646,7 +714,7 @@ pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                 dl.kv {
                     dt { "Role" } dd { (if u.is_admin() { "Admin" } else { "User" }) }
                     dt { "Status" } dd { (if u.disabled { "Disabled" } else if u.must_change { "Must change password at next login" } else { "Active" }) }
-                    dt { "Two-step" } dd { (if u.has_2fa() { "On" } else { "Off" }) }
+                    dt { "Two-step" } dd { (if u.has_2fa() { "On" } else { "Off" }) @if u.require_2fa { " (required)" } }
                     dt { "Created" } dd { (datetime(u.created)) }
                     dt { "Last login" } dd { (datetime(u.last_login)) }
                     dt { "Devices" } dd { @if devices.is_empty() { "-" } @for d in &devices { a href={ "/devices/" (d.id) } { (pretty_id(&d.id)) } " " } }
@@ -680,6 +748,27 @@ pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
             }
             div.card {
                 h3 { "Account" }
+                @if u.last_login == 0 && !u.email.is_empty() && !u.is_ldap() && u.has_password() && !me && invites_possible(&st) {
+                    p.muted { "Not logged in yet. A new invite emails a fresh link to " (crate::idp::mail::mask(&u.email)) "; the old link stops working." }
+                    form method="post" action={ (base) "/invite" } { (view::csrf(&c.csrf)) p { button.btn.tonal type="submit" { (icon("mail")) "Send a new invite" } } }
+                }
+                form method="post" action={ (base) "/require-2fa" } {
+                    (view::csrf(&c.csrf))
+                    input type="hidden" name="on" value=(if u.require_2fa { "0" } else { "1" });
+                    @if u.require_2fa {
+                        p.muted { "Two-step verification is required: they can't turn it off, and until it's set up the console shows only its setup and the app can't log in." }
+                        p { button.btn.outlined type="submit" { (icon("shield")) "Stop requiring two-step" } }
+                    } @else {
+                        p.muted { "Require two-step verification: at their next console login they must set it up before anything else." }
+                        p { button.btn.tonal type="submit" { (icon("shield")) "Require two-step" } }
+                    }
+                }
+                @if !me {
+                    p.muted { "Log out ends their console sessions and logs out every Tether app signed in to their account. Their API tokens keep working." }
+                    form method="post" action={ (base) "/logout" } data-confirm="Log this user out everywhere?" {
+                        (view::csrf(&c.csrf)) p { button.btn.outlined type="submit" { (icon("logout")) "Log out everywhere" } }
+                    }
+                }
                 @if u.has_2fa() {
                     p.muted { "If they lost their authenticator and recovery codes, turn two-step verification off; they can set it up again." }
                     form method="post" action={ (base) "/reset-2fa" } data-confirm="Turn off two-step verification for this user?" {
@@ -713,6 +802,22 @@ pub async fn user_action(State(st): State<Shared>, c: Console, Path((id, action)
         return r;
     }
     let back = format!("/users/{id}");
+    if action == "invite" {
+        let (st2, user, ip) = (st.clone(), c.user.clone(), c.ip.clone());
+        let r = tokio::task::spawn_blocking(move || {
+            let a = actions::Actor { user: &user, ip: &ip, via: "console" };
+            actions::reinvite_user(&st2, &a, id)
+        })
+        .await
+        .unwrap_or_else(|_| Err("server error".into()));
+        return match r {
+            Ok((u, token)) => match send_invite(&st, &u.name, &u.email, &token, &c.user.name).await {
+                Ok(()) => flash_to(&st, &c, true, &format!("Sent a new invite to {}", crate::idp::mail::mask(&u.email)), &back),
+                Err(e) => flash_to(&st, &c, false, &e, &back),
+            },
+            Err(e) => flash_to(&st, &c, false, &e, &back),
+        };
+    }
     let (st2, user, ip, f2) = (st.clone(), c.user.clone(), c.ip.clone(), f.clone());
     let r = tokio::task::spawn_blocking(move || {
         let a = actions::Actor { user: &user, ip: &ip, via: "console" };
@@ -720,6 +825,11 @@ pub async fn user_action(State(st): State<Shared>, c: Console, Path((id, action)
             "role" => actions::set_role(&st2, &a, id, Role::parse(field(&f2, "role")).unwrap_or(Role::User)).map(|_| ("Role saved", false)),
             "password" => actions::reset_password(&st2, &a, id, field(&f2, "password")).map(|_| ("Password reset; they choose a new one at the next login", false)),
             "reset-2fa" => actions::reset_2fa(&st2, &a, id).map(|_| ("Two-step verification is off for this user", false)),
+            "require-2fa" => {
+                let on = field(&f2, "on") == "1";
+                actions::set_require_2fa(&st2, &a, id, on).map(|_| (if on { "Two-step verification is now required" } else { "Two-step verification is no longer required" }, false))
+            }
+            "logout" => actions::force_logout(&st2, &a, id).map(|_| ("Logged out everywhere", false)),
             "disable" => actions::set_user_disabled(&st2, &a, id, true).map(|_| ("User disabled", false)),
             "enable" => actions::set_user_disabled(&st2, &a, id, false).map(|_| ("User enabled", false)),
             "delete" => actions::delete_user(&st2, &a, id).map(|_| ("User deleted", true)),
@@ -1076,12 +1186,27 @@ fn tokens_cards(c: &Console, tokens: &[crate::db::Token]) -> Markup {
                     select #te name="days" { option value="30" { "In 30 days" } option value="90" selected { "In 90 days" } option value="365" { "In a year" } option value="" { "Never" } }
                 }
                 button.btn.tonal type="submit" { (icon("add")) "New token" }
+                details.grow {
+                    summary { "Permissions (default: everything you can do)" }
+                    div.form-grid {
+                        @for (key, label) in crate::scopes::AREAS {
+                            div.field {
+                                label for={ "sc-" (key) } { (label) }
+                                select id={ "sc-" (key) } name={ "scope_" (key) } {
+                                    option value="rw" selected { "Read and write" }
+                                    option value="r" { "Read only" }
+                                    option value="none" { "No access" }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             @if api.is_empty() { p.muted { "No API tokens." } } @else {
                 div.table-wrap { table {
                     thead { tr { th { "Name" } th { "Token" } th { "Created" } th { "Expires" } th { "Last used" } th {} } }
                     tbody { @for t in &api { tr {
-                        td { (t.name) }
+                        td { (t.name) span.sub { (crate::scopes::describe(t.scopes.as_deref())) } }
                         td.mono { (t.hint) "…" }
                         td { (when(t.created)) }
                         td { @match t.expires { Some(e) if e <= now => { span.chip.err { "Expired" } } Some(e) => { span title=(datetime(e)) { (datetime(e).split(' ').next().unwrap_or("").to_string()) } } None => { "Never" } } }
@@ -1154,6 +1279,9 @@ fn two_step_card(st: &Shared, c: &Console) -> Markup {
                 }
             } @else {
                 p { span.chip { "Off" } }
+                @if c.user.require_2fa {
+                    p { strong { "Your admin requires two-step verification." } " Set it up to use the rest of the console and to log in from the app." }
+                }
                 p.muted { "Ask for a code from an authenticator app at every login, so a stolen password isn't enough." }
                 form method="post" action="/account/2fa-start" { (view::csrf(&c.csrf)) button.btn type="submit" { (icon("shield")) "Set up" } }
             }
@@ -1251,6 +1379,9 @@ pub async fn account_action(State(st): State<Shared>, c: Console, Path(action): 
             if !c.user.has_2fa() {
                 return Redirect::to("/account").into_response();
             }
+            if action == "2fa-off" && c.user.require_2fa {
+                return flash_to(&st, &c, false, "Your admin requires two-step verification, so it stays on", "/account");
+            }
             let ok = if c.user.has_password() {
                 check_pw(field(&f, "password").to_string()).await.unwrap_or(false)
             } else {
@@ -1275,7 +1406,17 @@ pub async fn account_action(State(st): State<Shared>, c: Console, Path(action): 
         }
         "token" => {
             let days = field(&f, "days").parse::<i64>().ok();
-            match actions::create_api_token(&st, &c.actor(), field(&f, "name"), days) {
+            // No permission fields (an old form): full access.
+            let scopes = if crate::scopes::AREAS.iter().any(|(k, _)| f.contains_key(&format!("scope_{k}"))) {
+                let m = crate::scopes::AREAS
+                    .iter()
+                    .map(|(k, _)| (*k, crate::scopes::Level::parse(f.get(&format!("scope_{k}")).map(String::as_str).unwrap_or("none"))))
+                    .collect();
+                crate::scopes::format(&m)
+            } else {
+                None
+            };
+            match actions::create_api_token(&st, &c.actor(), field(&f, "name"), days, scopes.as_deref()) {
                 Ok(token) => {
                     let shown = html! {
                         div.card.outlined {

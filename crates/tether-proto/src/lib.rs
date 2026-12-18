@@ -13,6 +13,7 @@ pub mod book;
 pub mod config;
 pub mod crypto;
 pub mod id;
+pub mod ipmatch;
 pub mod lan;
 pub mod msg;
 pub mod relay_token;

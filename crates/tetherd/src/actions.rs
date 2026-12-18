@@ -150,6 +150,45 @@ pub fn create_user(st: &AppState, a: &Actor, name: &str, password: &str, role: R
     Ok(id)
 }
 
+/// How long an emailed invite link works.
+pub const INVITE_SECS: i64 = 7 * 24 * 3600;
+
+/// Add a user who chooses their own password from an emailed link. Returns
+/// the new user's id and the link's token; the caller sends the email.
+pub fn invite_user(st: &AppState, a: &Actor, name: &str, email: &str, role: Role) -> Res<(i64, String)> {
+    a.admin()?;
+    let name = name.trim();
+    if !auth::valid_username(name) {
+        return Err("A username is 1 to 32 letters, digits, '.', '_' or '-'".into());
+    }
+    let Some(email) = crate::idp::mail::normalize_email(email) else { return Err("That email address doesn't look right".into()) };
+    // Nobody knows this password; the invite link replaces it.
+    let h = auth::hash_password(&auth::random_secret());
+    let id = st.db.create_user(name, &h, role, false).map_err(|e| if e.to_string().contains("taken") { "That username is taken".to_string() } else { internal(e) })?;
+    st.db.set_user_email(id, &email, false).map_err(internal)?;
+    let token = new_invite(st, id)?;
+    a.audit(st, "user_invite", "", format!("{name} ({}) at {}", role.as_str(), crate::idp::mail::mask(&email)));
+    Ok((id, token))
+}
+
+/// A fresh invite link for a user who hasn't logged in yet (the old one stops working).
+pub fn reinvite_user(st: &AppState, a: &Actor, id: i64) -> Res<(User, String)> {
+    a.admin()?;
+    let u = target(st, id)?;
+    if u.last_login != 0 || u.email.is_empty() || u.is_ldap() || !u.has_password() {
+        return Err("Only a user who was invited by email and hasn't logged in yet can get a new invite".into());
+    }
+    let token = new_invite(st, id)?;
+    a.audit(st, "user_invite", "", format!("{} again at {}", u.name, crate::idp::mail::mask(&u.email)));
+    Ok((u, token))
+}
+
+fn new_invite(st: &AppState, id: i64) -> Res<String> {
+    let token = format!("tthr_{}", auth::random_secret());
+    st.db.put_reset_token(&auth::hash_token(&token), id, INVITE_SECS).map_err(internal)?;
+    Ok(token)
+}
+
 fn target(st: &AppState, id: i64) -> Res<User> {
     st.db.user(id).map_err(internal)?.ok_or_else(|| "No such user".to_string())
 }
@@ -220,6 +259,34 @@ pub fn delete_user(st: &AppState, a: &Actor, id: i64) -> Res {
     Ok(())
 }
 
+/// Log a user out everywhere: console sessions, logged-in apps and live
+/// app logins, as RustDesk's "force logout". Their tokens for scripts stay.
+pub fn force_logout(st: &AppState, a: &Actor, id: i64) -> Res<usize> {
+    a.admin()?;
+    let u = target(st, id)?;
+    if u.id == a.user.id {
+        return Err("Use Log out on your own account page instead".into());
+    }
+    st.db.delete_web_sessions(id, None).map_err(internal)?;
+    let apps = st.db.delete_user_device_tokens(id).map_err(internal)?;
+    st.hub.drop_account(id, None);
+    a.audit(st, "user_force_logout", "", format!("{} ({apps} apps)", u.name));
+    crate::rendezvous::push_strategies(st);
+    Ok(apps)
+}
+
+/// Require two-step verification for a user (or stop requiring it).
+pub fn set_require_2fa(st: &AppState, a: &Actor, id: i64, on: bool) -> Res {
+    a.admin()?;
+    let u = target(st, id)?;
+    if u.require_2fa == on {
+        return Ok(());
+    }
+    st.db.set_require_2fa(id, on).map_err(internal)?;
+    a.audit(st, if on { "2fa_required" } else { "2fa_not_required" }, "", u.name.clone());
+    Ok(())
+}
+
 pub fn reset_2fa(st: &AppState, a: &Actor, id: i64) -> Res {
     a.admin()?;
     let u = target(st, id)?;
@@ -231,7 +298,7 @@ pub fn reset_2fa(st: &AppState, a: &Actor, id: i64) -> Res {
 // --- tokens ----------------------------------------------------------------------
 
 /// Make an API token for the actor. Returns the token (shown once).
-pub fn create_api_token(st: &AppState, a: &Actor, name: &str, days: Option<i64>) -> Res<String> {
+pub fn create_api_token(st: &AppState, a: &Actor, name: &str, days: Option<i64>, scopes: Option<&str>) -> Res<String> {
     let name = name.trim();
     if name.is_empty() || name.len() > 64 {
         return Err("Give the token a name (up to 64 characters)".into());
@@ -246,8 +313,11 @@ pub fn create_api_token(st: &AppState, a: &Actor, name: &str, days: Option<i64>)
     };
     let (token, hash) = auth::new_token(auth::API_PREFIX);
     let hint: String = token.chars().take(8).collect();
-    st.db.create_token(a.user.id, TokenKind::Api, name, &hash, &hint, expires, None).map_err(internal)?;
-    a.audit(st, "token_create", "", format!("API token \"{name}\""));
+    let id = st.db.create_token(a.user.id, TokenKind::Api, name, &hash, &hint, expires, None).map_err(internal)?;
+    if scopes.is_some() {
+        st.db.set_token_scopes(id, scopes).map_err(internal)?;
+    }
+    a.audit(st, "token_create", "", format!("API token \"{name}\" ({})", crate::scopes::describe(scopes)));
     Ok(token)
 }
 
@@ -272,4 +342,95 @@ pub fn revoke_token(st: &AppState, a: &Actor, id: i64) -> Res {
     };
     a.audit(st, "token_revoke", t.device_id.as_deref().unwrap_or(""), what);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn force_logout_and_required_2fa() {
+        let st = crate::test_state();
+        let admin_id = st.db.create_user("boss", &auth::hash_password(&auth::random_password()), Role::Admin, false).unwrap();
+        let ana_pw = auth::random_password();
+        let uid = st.db.create_user("ana", &auth::hash_password(&ana_pw), Role::User, false).unwrap();
+        let admin = st.db.user(admin_id).unwrap().unwrap();
+        let a = Actor { user: &admin, ip: "127.0.0.1", via: "test" };
+
+        // Two app logins and a script token; logging out removes only the app logins.
+        for d in ["111", "222"] {
+            st.db.create_token(uid, TokenKind::Device, d, &auth::hash_token(d), "", None, Some(d)).unwrap();
+        }
+        st.db.create_token(uid, TokenKind::Api, "ci", &auth::hash_token("ci"), "", None, None).unwrap();
+        assert_eq!(force_logout(&st, &a, uid).unwrap(), 2);
+        assert!(st.db.check_token(&auth::hash_token("111"), TokenKind::Device).unwrap().is_none());
+        assert!(st.db.check_token(&auth::hash_token("ci"), TokenKind::Api).unwrap().is_some());
+        assert!(force_logout(&st, &a, admin_id).is_err(), "not yourself");
+
+        // Required two-step: the app login is refused until it's set up.
+        set_require_2fa(&st, &a, uid, true).unwrap();
+        assert!(st.db.user(uid).unwrap().unwrap().needs_2fa_setup());
+        match crate::login::full(&st, "ana", &ana_pw, None, "127.0.0.1", "test") {
+            crate::login::Outcome::Failed(m) => assert_eq!(m, crate::login::MUST_2FA),
+            _ => panic!("the login should be refused"),
+        }
+        st.db.set_totp(uid, Some("JBSWY3DPEHPK3PXP"), 0, &[]).unwrap();
+        assert!(!st.db.user(uid).unwrap().unwrap().needs_2fa_setup());
+        set_require_2fa(&st, &a, uid, false).unwrap();
+        assert!(!st.db.user(uid).unwrap().unwrap().require_2fa);
+    }
+
+    #[test]
+    fn log_retention() {
+        let st = crate::test_state();
+        let old = crate::now() as i64 - 40 * 86_400;
+        {
+            let c = st.db.0.lock().unwrap();
+            c.execute("INSERT INTO audit (ts, category, action) VALUES (?1, 'conn', 'old')", [old]).unwrap();
+        }
+        st.audit(crate::db::NewAudit { category: "conn", action: "new".into(), ..Default::default() });
+        assert_eq!(st.prune_logs(), 0, "keeps everything by default");
+        st.db.set_setting("log_retention_days", Some("30")).unwrap();
+        assert_eq!(st.log_retention_days(), 30);
+        assert_eq!(st.prune_logs(), 1);
+        assert_eq!(st.prune_logs(), 0);
+    }
+
+    #[test]
+    fn invite_by_email() {
+        let st = crate::test_state();
+        let admin_id = st.db.create_user("boss", &auth::hash_password(&auth::random_password()), Role::Admin, false).unwrap();
+        let admin = st.db.user(admin_id).unwrap().unwrap();
+        let a = Actor { user: &admin, ip: "127.0.0.1", via: "test" };
+        assert!(invite_user(&st, &a, "ana", "not an address", Role::User).is_err());
+        let (id, token) = invite_user(&st, &a, "ana", "Ana@Example.com", Role::User).unwrap();
+        let u = st.db.user(id).unwrap().unwrap();
+        assert_eq!(u.email, "ana@example.com");
+        assert!(!u.email_verified && !u.must_change && u.has_password());
+        assert_eq!(st.db.reset_token_user(&auth::hash_token(&token)).unwrap(), Some(id));
+        assert!(invite_user(&st, &a, "ana", "b@example.com", Role::User).is_err(), "name taken");
+        // A new invite replaces the old link.
+        let (_, t2) = reinvite_user(&st, &a, id).unwrap();
+        assert_eq!(st.db.reset_token_user(&auth::hash_token(&token)).unwrap(), None);
+        assert_eq!(st.db.reset_token_user(&auth::hash_token(&t2)).unwrap(), Some(id));
+        // Not for someone who already logged in.
+        assert!(reinvite_user(&st, &a, admin_id).is_err());
+    }
+
+    #[test]
+    fn duplicate_strategy_names() {
+        let st = crate::test_state();
+        let admin_id = st.db.create_user("boss", &auth::hash_password(&auth::random_password()), Role::Admin, false).unwrap();
+        let admin = st.db.user(admin_id).unwrap().unwrap();
+        let a = Actor { user: &admin, ip: "127.0.0.1", via: "test" };
+        let mut body = tether_proto::rendezvous::Strategy::default();
+        body.max_fps = Some(15);
+        let id = crate::policy::create_strategy(&st, &a, "Kiosk", &body).unwrap();
+        let c1 = crate::policy::duplicate_strategy(&st, &a, id).unwrap();
+        let c2 = crate::policy::duplicate_strategy(&st, &a, id).unwrap();
+        let (r1, r2) = (st.db.strategy(c1).unwrap().unwrap(), st.db.strategy(c2).unwrap().unwrap());
+        assert_eq!((r1.name.as_str(), r2.name.as_str()), ("Kiosk copy", "Kiosk copy 2"));
+        assert_eq!(r1.body.max_fps, Some(15));
+        assert_eq!(r1.body.name.as_deref(), Some("Kiosk copy"));
+    }
 }

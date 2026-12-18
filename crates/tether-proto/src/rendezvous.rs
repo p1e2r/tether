@@ -36,11 +36,11 @@ pub struct Strategy {
     /// Max JPEG quality / fps.
     pub max_quality: Option<u8>,
     pub max_fps: Option<u8>,
-    /// Let a controller that passed the server's access control in without
-    /// the device's password (`Incoming.preauthorized`). Off unless set.
-    pub preauthorized: Option<bool>,
     /// Let controllers turn on privacy mode (blank this computer's screen).
     pub allow_privacy: Option<bool>,
+    /// Only these addresses and ranges may connect (empty list: everyone).
+    #[serde(default)]
+    pub ip_whitelist: Option<Vec<String>>,
 }
 
 impl Strategy {
@@ -53,7 +53,7 @@ impl Strategy {
     pub fn merge(&self, top: &Strategy) -> Strategy {
         macro_rules! m { ($($f:ident),*) => { Strategy { $($f: top.$f.clone().or_else(|| self.$f.clone()),)* } } }
         m!(name, allow_incoming, accept_mode, perms, permanent_password, otp_length, require_login,
-           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, preauthorized, allow_privacy)
+           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, allow_privacy, ip_whitelist)
     }
 }
 
@@ -146,6 +146,22 @@ pub enum ToServer {
     /// anonymous where the admin allows it); `pubkey` is the browser's
     /// session key, which the host checks in the Noise handshake.
     WebHello { ticket: String, pubkey: Vec<u8> },
+    /// `tether assign`: file this registered device under a user, strategy,
+    /// device group and address book with an admin's API token (answer: `Assigned`).
+    Assign { req: u32, assign: Assign },
+}
+
+/// What `tether assign` asks for (names, as in the console).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Assign {
+    pub token: String,
+    pub user: Option<String>,
+    pub strategy: Option<String>,
+    pub device_group: Option<String>,
+    pub book: Option<String>,
+    pub book_tag: Vec<String>,
+    pub book_alias: Option<String>,
+    pub note: Option<String>,
 }
 
 /// A single sign-on button.
@@ -234,10 +250,6 @@ pub enum FromServer {
         kind: SessionKind,
         /// Control-role permissions from the server; host intersects.
         perms: Permissions,
-        /// Controller already passed server-side access control and the
-        /// device is managed, so the host may skip the password when its
-        /// strategy says so.
-        preauthorized: bool,
         /// Controller's public key so the host can check it in the Noise handshake.
         controller_pubkey: Option<Vec<u8>>,
     },
@@ -262,4 +274,6 @@ pub enum FromServer {
     SsoStarted { req: u32, result: Result<SsoBegin, String> },
     /// `None`: still waiting for the browser.
     SsoPolled { req: u32, result: Option<LoginResult> },
+    /// Answer to `Assign`: what was assigned, or why not.
+    Assigned { req: u32, result: Result<String, String> },
 }

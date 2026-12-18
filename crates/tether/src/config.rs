@@ -60,6 +60,9 @@ pub struct Config {
     pub direct_access: bool,
     #[serde(default = "default_direct_port")]
     pub direct_port: u16,
+    /// Only these IP addresses and ranges may connect in (empty: anyone).
+    #[serde(default)]
+    pub ip_whitelist: Vec<String>,
     /// Answer "who's there?" from other tether apps on the local network.
     #[serde(default = "yes")]
     pub lan_discovery: bool,
@@ -307,6 +310,7 @@ impl Config {
                 accept: Accept::default(),
                 direct_access: false,
                 direct_port: tether_proto::DEFAULT_DIRECT_PORT,
+                ip_whitelist: Vec::new(),
                 lan_discovery: true,
                 account_token: None,
                 account: None,
@@ -450,6 +454,16 @@ impl Config {
         self.managed.lock_settings == Some(true) || self.provision.lock_settings || self.provision.hide_settings
     }
 
+    /// A custom client set to incoming only can't connect to others.
+    pub fn outgoing_allowed(&self) -> bool {
+        !self.provision.host_only
+    }
+
+    /// A custom client set to outgoing only: no ID and password to share.
+    pub fn outgoing_only(&self) -> bool {
+        self.provision.outgoing_only
+    }
+
     /// A custom client without a Settings page.
     pub fn settings_hidden(&self) -> bool {
         self.provision.hide_settings
@@ -465,7 +479,17 @@ impl Config {
     }
 
     pub fn incoming_allowed(&self) -> bool {
-        self.managed.allow_incoming != Some(false)
+        self.managed.allow_incoming != Some(false) && !self.provision.outgoing_only
+    }
+
+    /// The whitelist in force: the strategy's when it sets one.
+    pub fn ip_whitelist(&self) -> &[String] {
+        self.managed.ip_whitelist.as_deref().unwrap_or(&self.ip_whitelist)
+    }
+
+    /// `ip` may connect in (always, while the whitelist is empty).
+    pub fn ip_allowed(&self, ip: &str) -> bool {
+        tether_proto::ipmatch::allowed(self.ip_whitelist(), ip)
     }
 
     /// The LAN listener is on.
@@ -479,11 +503,6 @@ impl Config {
 
     pub fn always_notify(&self) -> bool {
         self.managed.always_notify == Some(true)
-    }
-
-    /// A controller the server's access control let in may skip the password.
-    pub fn preauth_ok(&self) -> bool {
-        self.managed.preauthorized == Some(true)
     }
 
     /// What controllers may do at most on this computer.
@@ -616,6 +635,19 @@ mod book_tests {
     }
 
     #[test]
+    fn ip_whitelist() {
+        let mut c = cfg();
+        assert!(c.ip_allowed("8.8.8.8"));
+        c.ip_whitelist = vec!["192.168.1.0/24".into()];
+        assert!(c.ip_allowed("192.168.1.9") && c.ip_allowed("::ffff:192.168.1.9") && !c.ip_allowed("8.8.8.8"));
+        // The strategy's list wins; an empty one turns the whitelist off.
+        c.apply_strategy(Strategy { ip_whitelist: Some(vec!["8.8.8.8".into()]), ..Default::default() });
+        assert!(c.ip_allowed("8.8.8.8") && !c.ip_allowed("192.168.1.9"));
+        c.apply_strategy(Strategy { ip_whitelist: Some(vec![]), ..Default::default() });
+        assert!(c.ip_allowed("192.168.1.9") && c.ip_allowed("1.1.1.1"));
+    }
+
+    #[test]
     fn strategies() {
         let mut c = cfg();
         assert!(!c.is_managed() && c.accept_mode() == Accept::Both && c.otp_length() == 6);
@@ -639,6 +671,11 @@ mod book_tests {
         // Incoming off also closes the LAN listener.
         assert!(c.apply_strategy(Strategy { allow_incoming: Some(false), allow_direct: Some(true), ..Default::default() }));
         assert!(!c.direct_on() && !c.incoming_allowed());
+        let mut o = cfg();
+        o.provision.outgoing_only = true;
+        assert!(!o.incoming_allowed() && o.outgoing_allowed());
+        o.provision = ProvisionConfig { host_only: true, ..Default::default() };
+        assert!(o.incoming_allowed() && !o.outgoing_allowed());
         // The strategy's password goes when the strategy drops it.
         assert!(c.permanent.is_none() && !c.permanent_managed);
         // A password set here survives an empty strategy.

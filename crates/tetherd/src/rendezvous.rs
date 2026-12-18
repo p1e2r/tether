@@ -550,6 +550,17 @@ fn on_message(
             };
             let _ = tx.send(FromServer::SsoStarted { req, result });
         }
+        ToServer::Assign { req, assign } => {
+            let result = match me.id.clone() {
+                None => Err("this computer isn't registered with the server yet".to_string()),
+                Some(id) if !st.throttle.allow(&format!("assign:{id}"), 10, 600, crate::now()) => {
+                    let _ = id;
+                    Err("too many tries, wait a few minutes".to_string())
+                }
+                Some(id) => crate::assign::assign(st, ip, &id, &assign),
+            };
+            let _ = tx.send(FromServer::Assigned { req, result });
+        }
         ToServer::Enroll { token } => {
             let Some(id) = me.id.clone() else { return Ok(Flow::Continue) };
             if st.throttle.allow(&format!("enroll:{id}"), 5, 600, crate::now()) {
@@ -770,10 +781,21 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::NotFound });
         return Ok(());
     };
+    // A custom client set to one direction.
+    if let Some(mine) = me.id.as_deref() {
+        if st.db.device_direction(mine)? == crate::custom::Direction::Incoming {
+            deny("this app only takes incoming sessions");
+            return Ok(());
+        }
+    }
+    if st.db.device_direction(&target)? == crate::custom::Direction::Outgoing {
+        deny("that computer doesn't take incoming sessions");
+        return Ok(());
+    }
     let strategy = st.db.effective_strategy(&target)?;
     let decision =
         access::decide(facts.who.as_ref(), &facts.dev, strategy.require_login == Some(true), strategy.allow_incoming != Some(false), &facts.grants);
-    let (role, granted, why) = match decision {
+    let (role, _granted, why) = match decision {
         Decision::Deny(why) => {
             deny(&why);
             return Ok(());
@@ -791,7 +813,6 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
     if strategy.allow_privacy == Some(false) {
         perms.privacy = false;
     }
-    let preauthorized = granted && facts.dev.managed() && me.account.is_some() && strategy.preauthorized == Some(true);
     let online = st.hub.online.lock().unwrap();
     let Some(host) = online.get(&target) else {
         drop(online);
@@ -814,7 +835,6 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         controller: asker.controller.clone(),
         kind,
         perms,
-        preauthorized,
         controller_pubkey: me.pubkey.clone(),
     });
     drop(online);
