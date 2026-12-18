@@ -45,7 +45,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18", features = ["pulseaudio"] }
-x11rb = { version = "0.13", features = ["composite", "shape", "xfixes"] }
+x11rb = { version = "0.13", features = ["composite", "randr", "shape", "xfixes"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"

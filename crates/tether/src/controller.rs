@@ -67,6 +67,8 @@ pub enum Event {
     Voice { on: bool, error: Option<String> },
     /// Privacy mode on the other computer is on or off now (or why not).
     Privacy { on: bool, error: Option<String> },
+    /// The sizes a display of the other computer can switch to, and its size now.
+    Resolutions { display: u8, current: (u32, u32), list: Vec<(u32, u32)> },
     /// An action (lock, restart, Ctrl+Alt+Del) ran over there, or why not.
     ActionDone { action: RemoteAction, error: Option<String> },
     Closed(String),
@@ -579,6 +581,7 @@ async fn run(
                     Msg::Voice(d) => if let Some(v) = &voice { v.push(d) },
                     Msg::HostRecording(on) => emit(Event::HostRecording(on)),
                     Msg::PrivacyState { on, error } => emit(Event::Privacy { on, error }),
+                    Msg::Resolutions { display, current, list } => emit(Event::Resolutions { display, current, list }),
                     Msg::ActionDone { action, error } => emit(Event::ActionDone { action, error }),
                     Msg::Bye(r) => {
                         if let Some(r) = rec.take() {

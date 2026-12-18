@@ -507,6 +507,21 @@ pub enum Msg {
         key: bool,
         data: Vec<u8>,
     },
+    /// Host -> controller: the sizes a display can switch to (largest
+    /// first) and its size now. Sent at the start of a session and after
+    /// each change; never for displays the host can't change.
+    Resolutions {
+        display: u8,
+        current: (u32, u32),
+        list: Vec<(u32, u32)>,
+    },
+    /// Controller -> host: switch a display to one of its `Resolutions`.
+    /// The host puts the old size back when the session ends.
+    SetResolution {
+        display: u8,
+        width: u32,
+        height: u32,
+    },
 }
 
 /// Sound in sessions: Opus at this rate, in frames of this many samples per channel.

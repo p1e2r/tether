@@ -90,6 +90,8 @@ pub struct Session {
     /// The OS password dialog is showing: what is typed goes to the other
     /// computer as keystrokes, then Enter.
     os_password: bool,
+    /// Sizes each display over there can switch to, and its size now.
+    resolutions: std::collections::HashMap<u8, ((u32, u32), Vec<(u32, u32)>)>,
     /// Restart was asked for at this time (the session ending soon after is expected).
     restart_asked: Option<Instant>,
     /// The other computer is restarting: reconnecting since then.
@@ -316,6 +318,12 @@ impl Session {
                     (_, true) => Some("Voice call started".into()),
                     (_, false) => Some("Voice call ended".into()),
                 };
+            }
+            Event::Resolutions { display, current, list } => {
+                if let Some(d) = self.displays.iter_mut().find(|d| d.index == display) {
+                    (d.width, d.height) = current;
+                }
+                self.resolutions.insert(display, (current, list));
             }
             Event::Privacy { on, error } => {
                 self.privacy = on;
@@ -731,6 +739,7 @@ impl RemoteWindow {
             privacy: false,
             confirm_restart: false,
             os_password: false,
+            resolutions: Default::default(),
             restart_asked: None,
             restarting: None,
             retry_at: None,
@@ -1069,7 +1078,32 @@ impl RemoteWindow {
                         })
                         .checked(cur == n)
                     })
-                    .collect();
+                    .collect::<Vec<_>>();
+                let mut items = items;
+                // Resolution of the display shown, as RustDesk's display menu.
+                if let Some((now, list)) = s.resolutions.get(&cur).filter(|_| s.perms.input && !s.opts.view_only) {
+                    let now = *now;
+                    let mut list = list.clone();
+                    if list.len() > 12 {
+                        // Many modes: keep the ones shaped like the screen now.
+                        let ratio = now.0 as f32 / now.1.max(1) as f32;
+                        list.retain(|&(w, h)| (w, h) == now || ((w as f32 / h.max(1) as f32) - ratio).abs() < 0.02);
+                        list.truncate(12);
+                    }
+                    if let Some(last) = items.pop() {
+                        items.push(last.divider());
+                    }
+                    for (w, h) in list {
+                        items.push(
+                            MenuItem::new(format!("Resolution {w}×{h}"), move |this: &mut Self, _, _| {
+                                if let Some(t) = this.tabs.get(idx) {
+                                    t.send(Msg::SetResolution { display: cur, width: w, height: h });
+                                }
+                            })
+                            .checked((w, h) == now),
+                        );
+                    }
+                }
                 this.menu = Some(Menu { at: ev.position(), items });
                 cx.notify();
             })),

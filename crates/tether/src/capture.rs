@@ -47,6 +47,8 @@ pub struct Control {
     /// What the controller asked for (`VideoCodec as u32`); JPEG tiles
     /// unless it asked for H.264.
     pub codec: AtomicU32,
+    /// A display changed size: list the displays again before the next picture.
+    pub relist: AtomicBool,
 }
 
 impl Control {
@@ -60,6 +62,7 @@ impl Control {
             stop: AtomicBool::new(false),
             geometry: Mutex::new(Geometry::default()),
             codec: AtomicU32::new(0),
+            relist: AtomicBool::new(false),
         })
     }
     pub fn set_codec(&self, c: VideoCodec) {
@@ -153,7 +156,7 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
         }
         ack_wait_since = None;
 
-        if last_list.elapsed() > Duration::from_secs(5) || monitors.is_empty() {
+        if last_list.elapsed() > Duration::from_secs(5) || monitors.is_empty() || ctl.relist.swap(false, Ordering::AcqRel) {
             monitors = xcap::Monitor::all().unwrap_or_default();
             last_list = Instant::now();
         }

@@ -404,8 +404,18 @@ async fn serve(
     }
 
     let mut rx = e.rx;
+    // Displays whose size the person connected changed: their size before.
+    let mut resized: std::collections::HashMap<u8, (u32, u32)> = std::collections::HashMap::new();
     let result: Result<()> = async {
         update_audio!();
+        if kind == SessionKind::Control && perms.input {
+            let all = tokio::task::spawn_blocking(|| (0..capture::displays().len()).filter_map(|i| crate::resolution::modes(i).map(|m| (i, m))).collect::<Vec<_>>()).await?;
+            for (i, m) in all {
+                if m.list.len() > 1 {
+                    tx.send(&Msg::Resolutions { display: i as u8, current: m.current, list: m.list }).await?;
+                }
+            }
+        }
         loop {
             tokio::select! {
                 _ = cancel.notified() => break,
@@ -517,6 +527,33 @@ async fn serve(
                             ctl.fps.store(fps.min(max_fps) as u32, Ordering::Relaxed);
                         }
                         Msg::Refresh => ctl.force_full.store(true, Ordering::Release),
+                        Msg::SetResolution { display, width, height } if kind == SessionKind::Control && perms.input => {
+                            let i = display as usize;
+                            let r = tokio::task::spawn_blocking(move || {
+                                let before = crate::resolution::modes(i).map(|m| m.current);
+                                crate::resolution::set(i, width, height).map(|_| (before, crate::resolution::modes(i)))
+                            })
+                            .await?;
+                            match r {
+                                Ok((before, now)) => {
+                                    info!("{who} set display {} to {width}x{height}", i + 1);
+                                    if let Some(b) = before {
+                                        resized.entry(display).or_insert(b);
+                                    }
+                                    ctl.relist.store(true, Ordering::Release);
+                                    ctl.force_full.store(true, Ordering::Release);
+                                    if let Some(m) = now {
+                                        tx.send(&Msg::Resolutions { display, current: m.current, list: m.list }).await?;
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("{who}: changing display {} to {width}x{height}: {e:#}", i + 1);
+                                    if let Some(m) = tokio::task::spawn_blocking(move || crate::resolution::modes(i)).await? {
+                                        tx.send(&Msg::Resolutions { display, current: m.current, list: m.list }).await?;
+                                    }
+                                }
+                            }
+                        }
                         // A recording here keeps JPEG tiles, which is what
                         // the recording file holds.
                         Msg::SetCodec(c) => ctl.set_codec(if rec.is_some() { tether_proto::msg::VideoCodec::Jpeg } else { c }),
@@ -732,6 +769,18 @@ async fn serve(
         let (path, took) = r.finish();
         info!("recording saved: {}", path.display());
         audit(AuditEvent::Recording { session: session.to_string(), file: name, seconds: took.as_secs(), start: false });
+    }
+    if !resized.is_empty() {
+        // Put back the sizes the session changed.
+        let _ = tokio::task::spawn_blocking(move || {
+            for (d, (w, h)) in resized {
+                match crate::resolution::set(d as usize, w, h) {
+                    Ok(()) => info!("display {} back to {w}x{h}", d + 1),
+                    Err(e) => warn!("putting display {} back to {w}x{h}: {e:#}", d + 1),
+                }
+            }
+        })
+        .await;
     }
     ctl.stop.store(true, Ordering::Release);
     drop(frame_rx);

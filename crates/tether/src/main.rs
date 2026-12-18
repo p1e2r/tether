@@ -30,7 +30,7 @@
 //! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--note text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                [--forward local_port:host:port]... [--record] [--privacy] [--wait seconds]
-//!                [--action lock|restart|ctrl-alt-del]
+//!                [--action lock|restart|ctrl-alt-del] [--resolution WxH]
 //!                                connect without a window (scripting, tunnels and tests)
 //! tether recordings [export <file.tether-rec> [out.avi] [--fps n]]
 //!                                list session recordings, or turn one into a video
@@ -55,6 +55,7 @@ mod punch;
 mod video;
 mod privacy;
 mod recording;
+mod resolution;
 mod service;
 mod sso;
 mod tunnel;
@@ -608,6 +609,14 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
         Some("ctrl-alt-del") => Some(RemoteAction::CtrlAltDel),
         Some(a) => bail!("--action {a}: use lock, restart or ctrl-alt-del"),
     };
+    let resolution = match flag(args, "--resolution") {
+        None => None,
+        Some(r) => Some(
+            r.split_once('x')
+                .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+                .ok_or_else(|| anyhow::anyhow!("--resolution {r}: use WIDTHxHEIGHT, e.g. 1280x720"))?,
+        ),
+    };
     let mut pending = 0usize;
     let mut canvas: Option<image::RgbaImage> = None;
     let mut frames = 0;
@@ -699,6 +708,9 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                     h.to_host.send(Msg::Action(a))?;
                     pending += 1;
                 }
+                if let Some((width, height)) = resolution {
+                    h.to_host.send(Msg::SetResolution { display: 0, width, height })?;
+                }
                 if let Some(p) = &ls {
                     h.to_host.send(Msg::ListDir { req: 1, path: p.clone() })?;
                     pending += 1;
@@ -732,6 +744,10 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 finish_at.get_or_insert(tokio::time::Instant::now() + Duration::from_millis(1500 + wait * 1000));
             }
             controller::Event::Cursor { .. } | controller::Event::Delay(_) => {}
+            controller::Event::Resolutions { display, current, list } => {
+                let l: Vec<String> = list.iter().map(|(w, h)| format!("{w}x{h}")).collect();
+                println!("display {} is {}x{}; can switch to {}", display + 1, current.0, current.1, l.join(", "));
+            }
             controller::Event::Clipboard(t) => println!("remote clipboard: {t}"),
             controller::Event::Chat(t) => println!("chat: {t}"),
             controller::Event::Fs(m) => {
