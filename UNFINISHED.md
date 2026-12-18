@@ -599,6 +599,12 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
       session closes. Tested live between two apps. Needs the app open on
       both sides, and the app (not the background service) sharing the screen
       on the side that asks; LAN direct sessions can't switch.
+- [x] Voice call: asked from the session toolbar, answered or declined in
+      the connection window, Opus both ways, hang up from either side.
+      Tested on Linux with PulseAudio test sources (sound arrives both
+      ways). Not tried with real microphones, on Windows or on macOS (macOS
+      will ask for microphone access). No echo cancellation yet, so
+      headphones work best.
 
 ## Known gaps
 

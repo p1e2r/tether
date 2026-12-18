@@ -277,6 +277,7 @@ async fn serve(
             privacy: false,
             recording: false,
             host_recording: false,
+            call: Default::default(),
         });
     }
     core.changed();
@@ -341,6 +342,9 @@ async fn serve(
     let mut want_audio = false;
     let mut audio_seq = 0u32;
     let mut privacy_on: Option<privacy::Guard> = None;
+    // A voice call: this microphone out, the controller's voice played here.
+    let (voice_tx, mut voice_rx) = mpsc::channel::<Vec<u8>>(32);
+    let mut voice: Option<audio::Voice> = None;
     // Results of actions run on a blocking thread.
     let (act_tx, mut act_rx) = mpsc::unbounded_channel::<(RemoteAction, Option<String>)>();
     macro_rules! update_audio {
@@ -370,7 +374,34 @@ async fn serve(
         loop {
             tokio::select! {
                 _ = cancel.notified() => break,
-                Some(m) = peer_rx.recv() => tx.send(&m).await?,
+                Some(mut m) = peer_rx.recv() => {
+                    // The person here answered or ended a voice call.
+                    if let Msg::VoiceState { on, .. } = m {
+                        if on && voice.is_none() {
+                            let t = voice_tx.clone();
+                            match tokio::task::spawn_blocking(move || audio::Voice::start(t)).await? {
+                                Ok((v, why)) => {
+                                    if let Some(w) = why {
+                                        info!("voice call with {who} without this microphone: {w}");
+                                    }
+                                    voice = Some(v);
+                                    flag(&|i| i.call = crate::core::Call::On);
+                                    audit(AuditEvent::Action { session: session.to_string(), action: "voice_call".into(), error: None });
+                                    info!("voice call with {who}");
+                                }
+                                Err(err) => {
+                                    flag(&|i| i.call = crate::core::Call::None);
+                                    m = Msg::VoiceState { on: false, error: Some(format!("the other computer can't play sound: {err:#}")) };
+                                }
+                            }
+                        } else if !on {
+                            voice = None;
+                            flag(&|i| i.call = crate::core::Call::None);
+                        }
+                    }
+                    tx.send(&m).await?
+                }
+                Some(p) = voice_rx.recv() => if voice.is_some() { tx.send(&Msg::Voice(p)).await? },
                 Some(m) = fs_rx.recv() => {
                     if let Msg::TransferDone { xfer, error } = &m {
                         downloads.remove(xfer);
@@ -529,6 +560,30 @@ async fn serve(
                                 }
                             }
                         }
+                        Msg::VoiceCall(true) => {
+                            let error = if !perms.audio || kind != SessionKind::Control {
+                                Some("voice calls aren't allowed in this session")
+                            } else if !core.ui.load(Ordering::Relaxed) {
+                                Some("nobody is at that computer to answer")
+                            } else {
+                                None
+                            };
+                            match error {
+                                Some(e) => tx.send(&Msg::VoiceState { on: false, error: Some(e.into()) }).await?,
+                                None if voice.is_none() => {
+                                    info!("{who} asks for a voice call");
+                                    flag(&|i| i.call = crate::core::Call::Ringing);
+                                }
+                                None => {}
+                            }
+                        }
+                        Msg::VoiceCall(false) => {
+                            if voice.take().is_some() {
+                                info!("{who} ended the voice call");
+                            }
+                            flag(&|i| i.call = crate::core::Call::None);
+                        }
+                        Msg::Voice(d) => if let Some(v) = &voice { v.push(d) },
                         Msg::AudioOn(on) => {
                             want_audio = on;
                             if on {

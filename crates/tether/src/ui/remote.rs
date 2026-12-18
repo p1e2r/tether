@@ -114,6 +114,8 @@ pub struct Session {
     delay: Option<u32>,
     /// "Switch sides" was asked with this token at this time.
     switching: Option<(String, Instant)>,
+    /// Voice call: none, calling (waiting for an answer) or on.
+    call: CallUi,
 }
 
 impl Drop for Session {
@@ -295,6 +297,18 @@ impl Session {
                 if let Some(e) = error {
                     return Some(format!("No sound: {e}"));
                 }
+            }
+            Event::Voice { on, error } => {
+                let was = self.call;
+                self.call = if on { CallUi::On } else { CallUi::None };
+                if let Some(e) = error {
+                    return Some(capitalize(&e));
+                }
+                return match (was, on) {
+                    (CallUi::On, true) | (CallUi::None, false) => None,
+                    (_, true) => Some("Voice call started".into()),
+                    (_, false) => Some("Voice call ended".into()),
+                };
             }
             Event::Privacy { on, error } => {
                 self.privacy = on;
@@ -507,6 +521,13 @@ pub struct RemoteWindow {
     toast: Option<(SharedString, Instant)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallUi {
+    None,
+    Calling,
+    On,
+}
+
 impl HasMenu for RemoteWindow {
     fn menu_slot(&mut self) -> &mut Option<Menu<Self>> {
         &mut self.menu
@@ -705,6 +726,7 @@ impl RemoteWindow {
             bytes_per_sec: 0,
             delay: None,
             switching: None,
+            call: CallUi::None,
         };
         let mut s = s;
         s.opts = self.core.cfg().peers.get(&s.target).map(|p| p.view).unwrap_or_default();
@@ -1042,6 +1064,24 @@ impl RemoteWindow {
                 cx.notify();
             })));
         }
+        // Voice call.
+        if s.kind == SessionKind::Control && s.perms.audio {
+            let call = s.call;
+            bar = bar.child(Self::tool_on("tb-call", if call == CallUi::None { "phone" } else { "phone-off" }, call != CallUi::None, call != CallUi::None).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    if let Some(t) = this.tabs.get_mut(idx) {
+                        if t.call == CallUi::None {
+                            t.send(Msg::VoiceCall(true));
+                            t.call = CallUi::Calling;
+                        } else {
+                            t.send(Msg::VoiceCall(false));
+                            t.call = CallUi::None;
+                        }
+                    }
+                    cx.notify();
+                },
+            )));
+        }
         // Sound.
         if s.perms.audio {
             let on = s.sound;
@@ -1210,6 +1250,10 @@ impl RemoteWindow {
         }
         if s.opts.view_only && s.kind == SessionKind::Control {
             col = col.child(pill("eye", "View only".into(), t.accent));
+            any = true;
+        }
+        if s.call != CallUi::None {
+            col = col.child(pill("phone", if s.call == CallUi::Calling { "Calling…" } else { "Voice call" }.into(), t.accent));
             any = true;
         }
         if s.opts.quality_monitor {

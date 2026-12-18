@@ -51,6 +51,7 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("palette", "palette"),
     ("pencil", "edit"),
     ("phone", "call"),
+    ("phone-off", "call_end"),
     ("pin", "push_pin"),
     ("pin-off", "keep_off"),
     ("plus", "add"),

@@ -196,13 +196,22 @@ impl Capture {
     /// Start recording. Fails (with a reason for the other side) when there
     /// is no sound to record on this computer.
     pub fn start(out: mpsc::Sender<Vec<u8>>) -> Result<Capture> {
+        Self::start_from(out, false)
+    }
+
+    /// Record the microphone instead (voice calls).
+    pub fn start_mic(out: mpsc::Sender<Vec<u8>>) -> Result<Capture> {
+        Self::start_from(out, true)
+    }
+
+    fn start_from(out: mpsc::Sender<Vec<u8>>, mic: bool) -> Result<Capture> {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = std_mpsc::channel::<Result<()>>();
         let st = stop.clone();
         std::thread::Builder::new()
             .name("tether-audio-in".into())
             .spawn(move || {
-                if let Err(e) = capture_thread(st, out, &ready_tx) {
+                if let Err(e) = capture_thread(st, out, &ready_tx, mic) {
                     let _ = ready_tx.send(Err(e));
                 }
             })
@@ -245,14 +254,23 @@ fn build_input(dev: &cpal::Device, cfg: &cpal::StreamConfig, fmt: cpal::SampleFo
     s.map_err(|e| anyhow!("can't record the sound output: {e}"))
 }
 
-fn capture_thread(stop: Arc<AtomicBool>, out: mpsc::Sender<Vec<u8>>, ready: &std_mpsc::Sender<Result<()>>) -> Result<()> {
-    let (dev, cfg, fmt) = loopback_device()?;
+/// The default microphone.
+fn mic_device() -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat)> {
+    let host = cpal::default_host();
+    let dev = host.default_input_device().ok_or_else(|| anyhow!("this computer has no microphone"))?;
+    let sc = dev.default_input_config().map_err(|e| anyhow!("can't use the microphone: {e}"))?;
+    Ok((dev, sc.config(), sc.sample_format()))
+}
+
+fn capture_thread(stop: Arc<AtomicBool>, out: mpsc::Sender<Vec<u8>>, ready: &std_mpsc::Sender<Result<()>>, mic: bool) -> Result<()> {
+    let (dev, cfg, fmt) = if mic { mic_device()? } else { loopback_device()? };
     let name = dev.description().map(|d| d.name().to_string()).unwrap_or_default();
     let (tx, rx) = std_mpsc::sync_channel::<Vec<f32>>(64);
     let stream = build_input(&dev, &cfg, fmt, tx)?;
     stream.play().map_err(|e| anyhow!("can't record the sound output: {e}"))?;
-    let mut enc = opus::Encoder::new(AUDIO_RATE, opus::Channels::Stereo, opus::Application::Audio).map_err(|e| anyhow!("opus: {e}"))?;
-    let _ = enc.set_bitrate(opus::Bitrate::Bits(96_000));
+    let app = if mic { opus::Application::Voip } else { opus::Application::Audio };
+    let mut enc = opus::Encoder::new(AUDIO_RATE, opus::Channels::Stereo, app).map_err(|e| anyhow!("opus: {e}"))?;
+    let _ = enc.set_bitrate(opus::Bitrate::Bits(if mic { 48_000 } else { 96_000 }));
     info!("sending sound from {name} ({} Hz, {} channels)", cfg.sample_rate, cfg.channels);
     let _ = ready.send(Ok(()));
     let mut conv = ToStereo48::new(cfg.sample_rate, cfg.channels as usize);
@@ -288,6 +306,32 @@ fn capture_thread(stop: Arc<AtomicBool>, out: mpsc::Sender<Vec<u8>>, ready: &std
     }
     drop(stream);
     Ok(())
+}
+
+// --- voice calls -------------------------------------------------------------------
+
+/// One side of a voice call: this microphone goes out, the other side's
+/// voice plays here. Dropping it hangs up locally.
+pub struct Voice {
+    _mic: Option<Capture>,
+    play: Playback,
+}
+
+impl Voice {
+    /// Blocking (opens the sound devices). Without a microphone the call
+    /// still plays the other side; `Ok((voice, Some(why)))` says why.
+    pub fn start(out: mpsc::Sender<Vec<u8>>) -> Result<(Voice, Option<String>)> {
+        let play = Playback::start()?;
+        let (mic, why) = match Capture::start_mic(out) {
+            Ok(c) => (Some(c), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
+        Ok((Voice { _mic: mic, play }, why))
+    }
+
+    pub fn push(&self, packet: Vec<u8>) {
+        self.play.push(packet);
+    }
 }
 
 // --- controller: playback ----------------------------------------------------------

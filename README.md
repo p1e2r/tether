@@ -556,6 +556,9 @@ Open the app, then Settings › Network, and enter your server, for example
 - Switch sides (in the power menu of a session) lets the other computer
   control yours instead: it connects back with a one-time password that only
   it can use, within 30 seconds, and your session to it closes.
+- The phone button in a session starts a voice call. The person at the other
+  computer answers or declines in the connection window; then both
+  microphones are heard on the other side until either one hangs up.
 
 Command line:
 

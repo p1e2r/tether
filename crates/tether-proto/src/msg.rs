@@ -467,6 +467,17 @@ pub enum Msg {
     /// controller's ID as a controller itself, with this one-time token as
     /// the password; the controller then ends this session.
     SwitchSides(String),
+    /// Controller -> host: ask for a voice call (true) or hang up (false).
+    VoiceCall(bool),
+    /// Host -> controller: the call is on now, or it ended or couldn't
+    /// start (and why).
+    VoiceState {
+        on: bool,
+        error: Option<String>,
+    },
+    /// Both ways during a voice call: one Opus packet of microphone sound
+    /// (48 kHz, stereo, 20 ms).
+    Voice(Vec<u8>),
 }
 
 /// Sound in sessions: Opus at this rate, in frames of this many samples per channel.

@@ -62,6 +62,9 @@ pub enum Event {
     HostRecording(bool),
     /// The other computer's sound plays here now, or not (and why).
     Sound { on: bool, error: Option<String> },
+    /// A voice call is on now, or ended (`error` says why it couldn't
+    /// start, or, while on, why this microphone isn't used).
+    Voice { on: bool, error: Option<String> },
     /// Privacy mode on the other computer is on or off now (or why not).
     Privacy { on: bool, error: Option<String> },
     /// An action (lock, restart, Ctrl+Alt+Del) ran over there, or why not.
@@ -278,6 +281,9 @@ async fn run(
             }
         }
     }
+    // A voice call: this microphone out, the other side's voice here.
+    let (voice_tx, mut voice_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    let mut voice: Option<crate::audio::Voice> = None;
     let mut rec: Option<crate::recording::Recorder> = None;
     let mut asked_full = std::time::Instant::now();
     let report = |xfer: u32, p: &Progress, done: bool, error: Option<String>| Event::Transfer {
@@ -295,6 +301,7 @@ async fn run(
                 }
             }
             Some(m) = up_rx.recv() => tx.send(&m).await?,
+            Some(p) = voice_rx.recv() => if voice.is_some() { tx.send(&Msg::Voice(p)).await? },
             Some(on) = rec_rx.recv() => {
                 if on && rec.is_none() {
                     let r = if !perms.recording {
@@ -469,6 +476,26 @@ async fn run(
                         playback = None;
                         emit(Event::Sound { on: false, error: Some(why) });
                     }
+                    Msg::VoiceState { on: true, .. } => {
+                        if voice.is_none() {
+                            let t = voice_tx.clone();
+                            match tokio::task::spawn_blocking(move || crate::audio::Voice::start(t)).await? {
+                                Ok((v, why)) => {
+                                    voice = Some(v);
+                                    emit(Event::Voice { on: true, error: why.map(|w| format!("the call can't use your microphone: {w}")) });
+                                }
+                                Err(err) => {
+                                    tx.send(&Msg::VoiceCall(false)).await?;
+                                    emit(Event::Voice { on: false, error: Some(format!("can't play the call here: {err:#}")) });
+                                }
+                            }
+                        }
+                    }
+                    Msg::VoiceState { on: false, error } => {
+                        voice = None;
+                        emit(Event::Voice { on: false, error });
+                    }
+                    Msg::Voice(d) => if let Some(v) = &voice { v.push(d) },
                     Msg::HostRecording(on) => emit(Event::HostRecording(on)),
                     Msg::PrivacyState { on, error } => emit(Event::Privacy { on, error }),
                     Msg::ActionDone { action, error } => emit(Event::ActionDone { action, error }),
@@ -498,6 +525,11 @@ async fn run(
                     let _ = tx.send(&Msg::Bye(r)).await;
                     tx.close().await;
                     return Ok("disconnected".into());
+                }
+                Some(Msg::VoiceCall(false)) => {
+                    voice = None;
+                    tx.send(&Msg::VoiceCall(false)).await?;
+                    emit(Event::Voice { on: false, error: None });
                 }
                 Some(Msg::AudioOn(on)) => {
                     if on && playback.is_none() {
