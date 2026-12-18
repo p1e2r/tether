@@ -2200,6 +2200,10 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "tempfile",
+ "wayland-client",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
  "windows 0.61.3",
  "x11rb",
  "xkbcommon 0.9.0",
@@ -8804,6 +8808,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "ashpd 0.14.3",
  "base64 0.22.1",
  "cpal",
  "dirs 6.0.0",
@@ -8822,6 +8827,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "openh264",
  "opus",
+ "pipewire",
  "portable-pty",
  "quinn",
  "rand 0.8.8",
@@ -9896,6 +9902,19 @@ dependencies = [
  "bitflags 2.13.2",
  "wayland-backend",
  "wayland-client",
+ "wayland-scanner",
+]
+
+[[package]]
+name = "wayland-protocols-misc"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e9567599ef23e09b8dad6e429e5738d4509dfc46b3b21f32841a304d16b29c8"
+dependencies = [
+ "bitflags 2.13.2",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wayland-scanner",
 ]
 
