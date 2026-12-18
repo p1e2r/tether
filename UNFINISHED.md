@@ -560,6 +560,21 @@ Added from RustDesk Pro in round 7:
       replaces it until they log in. Needs email and the public address set.
       Tested live with a local mail sink.
 
+- [x] Strategies can be turned off (devices skip them, falling back to
+      the next strategy that applies) and duplicated in the console.
+- [x] IP whitelist: Settings › Security in the app, or a strategy, lists
+      addresses and ranges (`192.168.1.0/24`, IPv6 too) allowed to connect.
+      Others are refused before the password, over the relay and on the
+      LAN. Empty lets everyone in. Tested live: refused outside the list,
+      connected inside it.
+- [x] `tether assign` (RustDesk's `--assign`): with an API token, files the
+      computer under a user, strategy, device group, note and an address
+      book entry. Tested live, including a read-only token, an unknown
+      strategy and a bad token.
+- Wire format note: this round added fields and messages, so the server and
+  the apps need upgrading together (an older app can't read a newer
+  server's strategy, and the other way round).
+
 Kept though RustDesk lacks them: the login lockout after wrong passwords
 (protects accounts), GitHub sign-in (asked for), and the CLI (tests use it).
 

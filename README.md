@@ -182,7 +182,9 @@ Nobody can become admin just by opening the console first.
   sessions on or off, how sessions are accepted, a permanent password, the
   one-time password's length, logged-in controllers only, direct LAN, ask
   every time, lock the app's settings, highest quality and frame rate,
-  what controllers may do, and letting access rules skip the password. Give
+  what controllers may do, an IP whitelist, and letting access rules skip
+  the password. A strategy can be turned off (its devices fall back to the
+  next one) or duplicated as a starting point. Give
   one to a device, a device group, a user group (for its members' devices)
   or make it the server's default; the most specific wins, field by field.
   Online devices get a change at once.
@@ -322,6 +324,23 @@ line:
 tether login --sso              # list the providers
 tether login --sso google       # opens the browser; --no-browser just prints the link
 ```
+
+### Mass deployment (`tether assign`)
+
+After installing on many computers, a script can file each one on the
+server with an API token (Account › API tokens, with write access to
+devices, and to address books if you use them):
+
+```sh
+tether assign --token tth_... --user ana --strategy Kiosk \
+  --device-group Lab --address-book Office --address-book-tag front \
+  --address-book-alias "Desk 1" --note "lobby PC"
+```
+
+Every option is optional, but give at least one. `TETHER_TOKEN` can hold the
+token instead. RustDesk's spellings (`--user_name`, `--strategy_name`,
+`--device_group_name`, `--address_book_name`, `--address_book_tag`,
+`--address_book_alias`) work too. The changes go in the audit log.
 
 ## Relay servers
 
