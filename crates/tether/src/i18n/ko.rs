@@ -522,4 +522,10 @@ pub const T: &[(&str, &str)] = &[
     ("Untagged", "태그 없음"),
     ("{0} (shared by {1}, full control)", "{0} ({1} 님이 공유, 모든 권한)"),
     ("{0} (shared by {1}, read and write)", "{0} ({1} 님이 공유, 읽기 및 쓰기)"),
+    ("Block user input", "사용자 입력 차단"),
+    ("Unblock user input", "사용자 입력 차단 해제"),
+    ("The other computer's mouse and keyboard are blocked", "상대 컴퓨터의 마우스와 키보드가 차단되었습니다"),
+    ("The other computer's mouse and keyboard work again", "상대 컴퓨터의 마우스와 키보드가 다시 작동합니다"),
+    ("Their input is blocked", "상대 입력 차단됨"),
+    ("Your mouse and keyboard are blocked", "마우스와 키보드가 차단되었습니다"),
 ];

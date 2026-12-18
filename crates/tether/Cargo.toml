@@ -60,7 +60,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 [target.'cfg(target_os = "linux")'.dependencies]
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 cpal = { version = "0.18", features = ["pulseaudio"] }
-x11rb = { version = "0.13", features = ["composite", "randr", "shape", "xfixes"] }
+x11rb = { version = "0.13", features = ["composite", "randr", "shape", "xfixes", "xinput"] }
 # Wayland: the screen and the mouse and keyboard through the desktop portal,
 # the picture through PipeWire, and wlroots' own virtual input (all MIT).
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }

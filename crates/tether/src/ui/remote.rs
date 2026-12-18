@@ -101,6 +101,8 @@ pub struct Session {
     /// The other computer's sound plays here.
     sound: bool,
     privacy: bool,
+    /// The other computer's mouse and keyboard are blocked.
+    blocked: bool,
     /// The restart question is showing.
     confirm_restart: bool,
     /// The OS password dialog is showing: what is typed goes to the other
@@ -420,6 +422,13 @@ impl Session {
                 }
                 return Some(if on { tr("Privacy mode on: the other screen is black") } else { tr("Privacy mode off") }.into());
             }
+            Event::ActionDone { action: a @ (RemoteAction::BlockInputOn | RemoteAction::BlockInputOff), error } => {
+                self.blocked = a == RemoteAction::BlockInputOn;
+                if let Some(e) = error {
+                    return Some(capitalize(&e));
+                }
+                return Some(if self.blocked { tr("The other computer's mouse and keyboard are blocked") } else { tr("The other computer's mouse and keyboard work again") }.into());
+            }
             Event::ActionDone { action, error } => match (action, error) {
                 (_, Some(e)) => {
                     if action == RemoteAction::Restart {
@@ -445,6 +454,7 @@ impl Session {
                 self.recording = None;
                 self.sound = false;
                 self.privacy = false;
+                self.blocked = false;
                 // Expected after a restart: wait for the computer to come back.
                 if self.restart_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(120)) && was {
                     self.restart_asked = None;
@@ -886,6 +896,7 @@ impl RemoteWindow {
             host_recording: false,
             sound: false,
             privacy: false,
+            blocked: false,
             confirm_restart: false,
             os_password: false,
             remember_pw: false,
@@ -1551,6 +1562,9 @@ impl RemoteWindow {
                             t.send(Msg::Text(text));
                         }
                     }));
+                    if s.perms.block_input {
+                        items.push(if s.blocked { act(tr("Unblock user input"), RemoteAction::BlockInputOff) } else { act(tr("Block user input"), RemoteAction::BlockInputOn) });
+                    }
                 } else {
                     items.push(act(tr("Insert Lock"), RemoteAction::LockScreen));
                 }
@@ -1678,6 +1692,10 @@ impl RemoteWindow {
         }
         if s.privacy {
             col = col.child(pill("eye-off", tr("Privacy mode on").into(), t.accent));
+            any = true;
+        }
+        if s.blocked {
+            col = col.child(pill("keyboard-off", tr("Their input is blocked").into(), t.accent));
             any = true;
         }
         if s.opts.view_only && s.kind == SessionKind::Control {

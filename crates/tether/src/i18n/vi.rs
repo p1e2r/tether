@@ -522,4 +522,10 @@ pub const T: &[(&str, &str)] = &[
     ("Untagged", "Chưa gắn thẻ"),
     ("{0} (shared by {1}, full control)", "{0} ({1} chia sẻ, toàn quyền)"),
     ("{0} (shared by {1}, read and write)", "{0} ({1} chia sẻ, đọc và ghi)"),
+    ("Block user input", "Chặn thao tác của người dùng"),
+    ("Unblock user input", "Bỏ chặn thao tác của người dùng"),
+    ("The other computer's mouse and keyboard are blocked", "Chuột và bàn phím của máy kia đã bị chặn"),
+    ("The other computer's mouse and keyboard work again", "Chuột và bàn phím của máy kia đã hoạt động lại"),
+    ("Their input is blocked", "Thao tác của họ đang bị chặn"),
+    ("Your mouse and keyboard are blocked", "Chuột và bàn phím của bạn đang bị chặn"),
 ];

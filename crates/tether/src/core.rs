@@ -44,6 +44,8 @@ pub struct Incoming {
     pub started: std::time::Instant,
     /// Privacy mode is on for this session.
     pub privacy: bool,
+    /// The controller blocked the mouse and keyboard here.
+    pub blocked: bool,
     /// The controller records this session.
     pub recording: bool,
     /// This computer records this session (its strategy asks it to).

@@ -522,4 +522,10 @@ pub const T: &[(&str, &str)] = &[
     ("Untagged", "無標籤"),
     ("{0} (shared by {1}, full control)", "{0}（{1} 共用，完全控制）"),
     ("{0} (shared by {1}, read and write)", "{0}（{1} 共用，讀寫）"),
+    ("Block user input", "封鎖使用者輸入"),
+    ("Unblock user input", "解除封鎖使用者輸入"),
+    ("The other computer's mouse and keyboard are blocked", "對方電腦的滑鼠和鍵盤已被封鎖"),
+    ("The other computer's mouse and keyboard work again", "對方電腦的滑鼠和鍵盤已恢復"),
+    ("Their input is blocked", "對方輸入已封鎖"),
+    ("Your mouse and keyboard are blocked", "你的滑鼠和鍵盤已被封鎖"),
 ];

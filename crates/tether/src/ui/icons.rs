@@ -83,6 +83,9 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("film", "movie"),
     ("download", "download"),
     ("folder-open", "folder_open"),
+    ("keyboard-off", "keyboard_off"),
+    ("printer", "print"),
+    ("shield-plus", "admin_panel_settings"),
 ];
 
 /// The Material Symbol for an app icon name, if there is one.

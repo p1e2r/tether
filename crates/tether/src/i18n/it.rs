@@ -522,4 +522,10 @@ pub const T: &[(&str, &str)] = &[
     ("Untagged", "Senza tag"),
     ("{0} (shared by {1}, full control)", "{0} (condivisa da {1}, controllo completo)"),
     ("{0} (shared by {1}, read and write)", "{0} (condivisa da {1}, lettura e scrittura)"),
+    ("Block user input", "Blocca l'input dell'utente"),
+    ("Unblock user input", "Sblocca l'input dell'utente"),
+    ("The other computer's mouse and keyboard are blocked", "Mouse e tastiera dell'altro computer sono bloccati"),
+    ("The other computer's mouse and keyboard work again", "Mouse e tastiera dell'altro computer funzionano di nuovo"),
+    ("Their input is blocked", "Il loro input è bloccato"),
+    ("Your mouse and keyboard are blocked", "Mouse e tastiera sono bloccati"),
 ];

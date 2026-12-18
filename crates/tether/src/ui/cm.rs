@@ -36,6 +36,7 @@ struct Item {
     secs: u64,
     chat: Vec<ChatLine>,
     privacy: bool,
+    blocked: bool,
     /// Recorded by the controller, by this computer.
     recording: (bool, bool),
     call: Call,
@@ -82,6 +83,7 @@ impl CmWindow {
                 secs: 0,
                 chat: vec![],
                 privacy: false,
+                blocked: false,
                 recording: (false, false),
                 call: Call::None,
             })
@@ -97,6 +99,7 @@ impl CmWindow {
             secs: i.started.elapsed().as_secs(),
             chat: i.chat.clone(),
             privacy: i.privacy,
+            blocked: i.blocked,
             recording: (i.recording, i.host_recording),
             call: i.call,
         }));
@@ -181,6 +184,9 @@ impl CmWindow {
                         if it.privacy {
                             row = row.child(chip("eye-off", tr("Privacy mode: your screen is black")));
                         }
+                        if it.blocked {
+                            row = row.child(chip("keyboard-off", tr("Your mouse and keyboard are blocked")));
+                        }
                         if it.recording.0 {
                             row = row.child(chip("record", tr("They are recording")));
                         }
@@ -194,7 +200,7 @@ impl CmWindow {
 
     fn perm_grid(&self, it: &Item, t: Theme, cx: &mut Context<Self>) -> Div {
         type Get = fn(&mut Permissions) -> &mut bool;
-        let rows: [(&str, &str, Get); 8] = [
+        let rows: [(&str, &str, Get); 9] = [
             ("keyboard", n_("Keyboard & mouse"), |p| &mut p.input),
             ("clipboard", n_("Clipboard"), |p| &mut p.clipboard),
             ("volume-2", n_("Sound"), |p| &mut p.audio),
@@ -202,6 +208,7 @@ impl CmWindow {
             ("cable", n_("TCP tunnel"), |p| &mut p.tunnel),
             ("record", n_("Recording"), |p| &mut p.recording),
             ("eye-off", n_("Privacy mode"), |p| &mut p.privacy),
+            ("keyboard-off", n_("Block user input"), |p| &mut p.block_input),
             ("power", n_("Remote restart"), |p| &mut p.actions),
         ];
         let mut tiles = Vec::new();

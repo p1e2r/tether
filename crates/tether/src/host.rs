@@ -379,6 +379,7 @@ async fn serve(
             allowed: perms,
             started: std::time::Instant::now(),
             privacy: false,
+            blocked: false,
             recording: false,
             host_recording: false,
             call: Default::default(),
@@ -480,6 +481,7 @@ async fn serve(
     let mut want_audio = false;
     let mut audio_seq = 0u32;
     let mut privacy_on: Option<privacy::Guard> = None;
+    let mut blocked: Option<crate::blockinput::Guard> = None;
     // A voice call: this microphone out, the controller's voice played here.
     let (voice_tx, mut voice_rx) = mpsc::channel::<Vec<u8>>(32);
     let mut voice: Option<audio::Voice> = None;
@@ -673,6 +675,11 @@ async fn serve(
                         flag(&|i| i.privacy = false);
                         tx.send(&Msg::PrivacyState { on: false, error: Some("the person at that computer turned privacy mode off".into()) }).await?;
                     }
+                    if (!perms.block_input || !perms.input) && blocked.take().is_some() {
+                        // The person here took the permission away.
+                        flag(&|i| i.blocked = false);
+                        tx.send(&Msg::ActionDone { action: RemoteAction::BlockInputOff, error: Some("the person at that computer unblocked their mouse and keyboard".into()) }).await?;
+                    }
                     if !perms.terminal && shell.take().is_some() {
                         // The person here turned the terminal off.
                         tx.send(&Msg::TermExit { code: None, error: Some("the person at that computer turned the terminal off".into()) }).await?;
@@ -760,6 +767,31 @@ async fn serve(
                             flag(&|i| i.privacy = now);
                             ctl.force_full.store(true, Ordering::Release);
                             tx.send(&Msg::PrivacyState { on: now, error }).await?;
+                        }
+                        Msg::Action(a @ (RemoteAction::BlockInputOn | RemoteAction::BlockInputOff)) => {
+                            let on = a == RemoteAction::BlockInputOn;
+                            let error = if !on {
+                                blocked = None;
+                                None
+                            } else if !perms.block_input || !perms.input || kind != SessionKind::Control {
+                                Some("blocking the mouse and keyboard isn't allowed on that computer".to_string())
+                            } else if blocked.is_some() {
+                                None
+                            } else {
+                                match tokio::task::spawn_blocking(crate::blockinput::enable).await? {
+                                    Ok(g) => {
+                                        blocked = Some(g);
+                                        None
+                                    }
+                                    Err(err) => Some(format!("{err:#}")),
+                                }
+                            };
+                            let now = blocked.is_some();
+                            info!("{who}: user input {}{}", if now { "blocked" } else { "unblocked" }, error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default());
+                            audit(AuditEvent::Action { session: session.to_string(), action: crate::actions::name(a).into(), error: error.clone() });
+                            flag(&|i| i.blocked = now);
+                            let state = if now { RemoteAction::BlockInputOn } else { RemoteAction::BlockInputOff };
+                            tx.send(&Msg::ActionDone { action: state, error }).await?;
                         }
                         Msg::Action(a) => {
                             let allowed = match a {
@@ -980,6 +1012,7 @@ async fn serve(
     .await;
     drop(audio_cap);
     drop(privacy_on);
+    drop(blocked);
     if let Some(r) = rec {
         let name = r.file_name();
         let (path, took) = r.finish();

@@ -522,4 +522,10 @@ pub const T: &[(&str, &str)] = &[
     ("Untagged", "Etiketsiz"),
     ("{0} (shared by {1}, full control)", "{0} ({1} paylaştı, tam denetim)"),
     ("{0} (shared by {1}, read and write)", "{0} ({1} paylaştı, okuma ve yazma)"),
+    ("Block user input", "Kullanıcı girişini engelle"),
+    ("Unblock user input", "Kullanıcı girişinin engelini kaldır"),
+    ("The other computer's mouse and keyboard are blocked", "Diğer bilgisayarın faresi ve klavyesi engellendi"),
+    ("The other computer's mouse and keyboard work again", "Diğer bilgisayarın faresi ve klavyesi yeniden çalışıyor"),
+    ("Their input is blocked", "Girişleri engellendi"),
+    ("Your mouse and keyboard are blocked", "Fareniz ve klavyeniz engellendi"),
 ];

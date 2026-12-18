@@ -47,6 +47,7 @@
 
 mod actions;
 mod audio;
+mod blockinput;
 mod books;
 mod capture;
 mod clipboard;

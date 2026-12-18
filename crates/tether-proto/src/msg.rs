@@ -293,6 +293,11 @@ pub enum RemoteAction {
     PrivacyOff,
     /// Only in ActionDone: why "Switch sides" couldn't start.
     SwitchSides,
+    /// Block the input of the person at the host (RustDesk's "Block user
+    /// input"); the controller's own input still works. The host answers with
+    /// `ActionDone` for the state it is in now. Added at the end (postcard).
+    BlockInputOn,
+    BlockInputOff,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

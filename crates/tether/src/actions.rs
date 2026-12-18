@@ -23,6 +23,8 @@ pub fn name(a: RemoteAction) -> &'static str {
         RemoteAction::PrivacyOn => "privacy_on",
         RemoteAction::PrivacyOff => "privacy_off",
         RemoteAction::SwitchSides => "switch_sides",
+        RemoteAction::BlockInputOn => "block_input_on",
+        RemoteAction::BlockInputOff => "block_input_off",
     }
 }
 
@@ -44,7 +46,7 @@ pub fn run(a: RemoteAction) -> Result<()> {
             restart()
         }
         RemoteAction::CtrlAltDel => ctrl_alt_del(),
-        RemoteAction::PrivacyOn | RemoteAction::PrivacyOff | RemoteAction::SwitchSides => bail!("not an action"),
+        RemoteAction::PrivacyOn | RemoteAction::PrivacyOff | RemoteAction::SwitchSides | RemoteAction::BlockInputOn | RemoteAction::BlockInputOff => bail!("not an action"),
     }
 }
 
