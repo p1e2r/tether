@@ -729,7 +729,7 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 // changing would otherwise never let the session end.
                 finish_at.get_or_insert(tokio::time::Instant::now() + Duration::from_millis(1500 + wait * 1000));
             }
-            controller::Event::Cursor { .. } => {}
+            controller::Event::Cursor { .. } | controller::Event::Delay(_) => {}
             controller::Event::Clipboard(t) => println!("remote clipboard: {t}"),
             controller::Event::Chat(t) => println!("chat: {t}"),
             controller::Event::Fs(m) => {

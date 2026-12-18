@@ -160,6 +160,44 @@ pub struct Peer {
     /// Address book tags on this computer.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// How sessions to this computer look and behave (kept per computer).
+    #[serde(default)]
+    pub view: ViewOpts,
+}
+
+/// How the remote screen is fitted into the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewStyle {
+    /// One remote pixel per screen pixel; the view follows the mouse.
+    Original,
+    /// Fit the window, but never larger than the original.
+    Shrink,
+    /// Fit the window, growing small screens too.
+    #[default]
+    Stretch,
+}
+
+/// Display and input options of a session, remembered per computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewOpts {
+    #[serde(default)]
+    pub style: ViewStyle,
+    #[serde(default)]
+    pub show_remote_cursor: bool,
+    #[serde(default)]
+    pub quality_monitor: bool,
+    #[serde(default)]
+    pub reverse_wheel: bool,
+    #[serde(default)]
+    pub swap_buttons: bool,
+    /// Watch only: send no mouse or keyboard input.
+    #[serde(default)]
+    pub view_only: bool,
+    #[serde(default)]
+    pub no_clipboard: bool,
+    #[serde(default)]
+    pub lock_after: bool,
 }
 
 /// How an incoming session is let in.

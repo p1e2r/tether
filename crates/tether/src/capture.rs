@@ -14,6 +14,16 @@ const TILE: u32 = 64;
 const MAX_IN_FLIGHT: i32 = 2;
 
 /// Geometry of the display being shared, for mapping input coordinates.
+/// The pointer's place in the captured picture, and whether it's on it.
+fn cursor_in_image(g: &Geometry, lx: i32, ly: i32) -> (i32, i32, bool) {
+    let (mw, mh) = (g.mon_w.max(1) as i64, g.mon_h.max(1) as i64);
+    let (dx, dy) = ((lx - g.x) as i64, (ly - g.y) as i64);
+    let x = (dx * g.img_w as i64 / mw) as i32;
+    let y = (dy * g.img_h as i64 / mh) as i32;
+    let on = dx >= 0 && dy >= 0 && dx < mw && dy < mh;
+    (x, y, on)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Geometry {
     pub x: i32,
@@ -99,6 +109,9 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
     let mut ack_wait_since: Option<Instant> = None;
     #[cfg(target_os = "linux")]
     let mut grabber: Option<crate::privacy::Grabber> = None;
+    // Where the mouse pointer is, for "show remote cursor" over there.
+    let pointer = enigo::Enigo::new(&enigo::Settings::default()).map_err(|e| warn!("pointer position: {e}")).ok();
+    let mut last_cursor: Option<(u32, i32, i32, bool)> = None;
     while !ctl.stop.load(Ordering::Acquire) {
         let started = Instant::now();
         let fps = ctl.fps.load(Ordering::Relaxed).clamp(1, 60);
@@ -177,6 +190,19 @@ fn capture_loop(ctl: Arc<Control>, out: mpsc::Sender<Msg>) {
                 break;
             }
         }
+        if let Some(p) = pointer.as_ref() {
+            use enigo::Mouse;
+            if let Ok((lx, ly)) = p.location() {
+                let c = cursor_in_image(&ctl.geometry.lock().unwrap(), lx, ly);
+                let now = (idx as u32, c.0, c.1, c.2);
+                if last_cursor != Some(now) {
+                    last_cursor = Some(now);
+                    if out.blocking_send(Msg::Cursor { x: c.0, y: c.1, visible: c.2 }).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
         prev = Some((idx as u32, img));
         if let Some(rest) = interval.checked_sub(started.elapsed()) {
             std::thread::sleep(rest);
@@ -245,6 +271,15 @@ fn encode_rect(img: &image::RgbaImage, x: u32, y: u32, w: u32, h: u32, quality: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cursor_scaled_to_picture() {
+        // A 2x (HiDPI) monitor at x=1920: the picture has twice the pixels.
+        let g = Geometry { x: 1920, y: 0, img_w: 3840, img_h: 2160, mon_w: 1920, mon_h: 1080 };
+        assert_eq!(cursor_in_image(&g, 1920 + 100, 50), (200, 100, true));
+        assert!(!cursor_in_image(&g, 100, 50).2);
+        assert!(!cursor_in_image(&g, 1920 + 1920, 50).2);
+    }
+
     #[test]
     fn diff_runs() {
         let a = image::RgbaImage::new(200, 130);

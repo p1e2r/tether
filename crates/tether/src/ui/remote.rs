@@ -16,7 +16,7 @@ use gpui_kit_material::{
     tokens::elevation,
 };
 use crate::{
-    config::Quality,
+    config::{Quality, ViewOpts, ViewStyle},
     controller::{self, Event},
     core::{ChatLine, CoreRef},
 };
@@ -101,10 +101,24 @@ pub struct Session {
     note_asked: bool,
     note_field: Entity<TextField>,
     ask_for_note: bool,
+    /// Display and input options, remembered for this computer.
+    opts: ViewOpts,
+    /// The other computer's mouse pointer, in its screen's pixels.
+    cursor: Option<(i32, i32)>,
+    /// Where the local mouse is over the screen (Original size follows it).
+    pointer: Rc<Cell<Option<Point<Pixels>>>>,
+    /// Quality monitor: frames and bytes this second, and the last results.
+    meter: (Instant, u32, usize),
+    fps: u32,
+    bytes_per_sec: usize,
+    delay: Option<u32>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.connected && self.opts.lock_after && self.perms.input && self.kind == SessionKind::Control {
+            let _ = self.handle.to_host.send(Msg::Action(RemoteAction::LockScreen));
+        }
         let _ = self.handle.to_host.send(Msg::Bye("closed".into()));
     }
 }
@@ -112,6 +126,19 @@ impl Drop for Session {
 impl Session {
     fn send(&self, m: Msg) {
         let _ = self.handle.to_host.send(m);
+    }
+
+    /// Change a display or input option and remember it for this computer.
+    fn set_opts(&mut self, core: &CoreRef, f: impl FnOnce(&mut ViewOpts)) {
+        f(&mut self.opts);
+        self.handle.clipboard.store(!self.opts.no_clipboard, std::sync::atomic::Ordering::Relaxed);
+        let (target, opts) = (self.target.clone(), self.opts);
+        core.update_cfg(|c| c.peers.entry(target).or_default().view = opts);
+    }
+
+    /// Mouse and keyboard go to the other computer.
+    fn input_on(&self) -> bool {
+        self.connected && self.perms.input && self.kind == SessionKind::Control && !self.opts.view_only
     }
 
     fn remote_pos(&self, p: Point<Pixels>) -> Option<(i32, i32)> {
@@ -177,7 +204,15 @@ impl Session {
                     return Some("The computer is back".into());
                 }
             }
-            Event::Frame { size, patches, .. } => {
+            Event::Frame { size, patches, bytes, .. } => {
+                self.meter.1 += 1;
+                self.meter.2 += bytes;
+                if self.meter.0.elapsed() >= Duration::from_secs(1) {
+                    let secs = self.meter.0.elapsed().as_secs_f32();
+                    self.fps = (self.meter.1 as f32 / secs).round() as u32;
+                    self.bytes_per_sec = (self.meter.2 as f32 / secs) as usize;
+                    self.meter = (Instant::now(), 0, 0);
+                }
                 if self.size != size {
                     self.size = size;
                     self.pixels = vec![0; size.0 * size.1 * 4];
@@ -204,7 +239,8 @@ impl Session {
                 }
                 self.dirty = true;
             }
-            Event::Cursor { .. } => {}
+            Event::Cursor { x, y } => self.cursor = Some((x, y)),
+            Event::Delay(ms) => self.delay = Some(ms),
             Event::Clipboard(_) => {}
             Event::Fs(m) => {
                 if let Some(f) = self.files.as_mut() {
@@ -334,7 +370,10 @@ impl Session {
     }
 
     fn mouse_button(&mut self, p: Point<Pixels>, b: MouseButton, down: bool) {
+        let swap = self.opts.swap_buttons;
         let button = match b {
+            MouseButton::Left if swap => RButton::Right,
+            MouseButton::Right if swap => RButton::Left,
             MouseButton::Left => RButton::Left,
             MouseButton::Right => RButton::Right,
             MouseButton::Middle => RButton::Middle,
@@ -356,6 +395,7 @@ impl Session {
             ScrollDelta::Pixels(d) => (f32::from(d.x) / 40.0, f32::from(d.y) / 40.0),
         };
         let (dx, dy) = ((-dx).round() as i32, (-dy).round() as i32);
+        let (dx, dy) = if self.opts.reverse_wheel { (-dx, -dy) } else { (dx, dy) };
         if dx != 0 || dy != 0 {
             self.send(Msg::Scroll { dx, dy });
         }
@@ -539,6 +579,7 @@ impl RemoteWindow {
         t.handle = controller::start(self.core.clone(), t.target.clone(), t.password.clone(), t.kind, true, move || {
             let _ = wake.unbounded_send(());
         });
+        t.handle.clipboard.store(!t.opts.no_clipboard, std::sync::atomic::Ordering::Relaxed);
         t.closed = None;
         t.connected = false;
         t.need_pw = None;
@@ -650,7 +691,17 @@ impl RemoteWindow {
             note_asked: false,
             note_field,
             ask_for_note: self.core.cfg().ask_for_note(),
+            opts: Default::default(),
+            cursor: None,
+            pointer: Rc::new(Cell::new(None)),
+            meter: (Instant::now(), 0, 0),
+            fps: 0,
+            bytes_per_sec: 0,
+            delay: None,
         };
+        let mut s = s;
+        s.opts = self.core.cfg().peers.get(&s.target).map(|p| p.view).unwrap_or_default();
+        s.handle.clipboard.store(!s.opts.no_clipboard, std::sync::atomic::Ordering::Relaxed);
         let focus = s.focus.clone();
         let idx = match at {
             Some(i) => {
@@ -864,19 +915,45 @@ impl RemoteWindow {
         bar = bar.child(Self::tool("tb-quality", "tv-minimal", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             let Some(s) = this.tabs.get(idx) else { return };
             let cur = s.quality;
-            let mut items: Vec<MenuItem<Self>> = Quality::ALL
-                .into_iter()
-                .map(|q| {
-                    MenuItem::new(q.label(), move |this: &mut Self, _, _| {
-                        if let Some(t) = this.tabs.get_mut(idx) {
-                            t.quality = q;
-                            let (quality, fps) = q.preset();
-                            t.send(Msg::SetQuality { quality, fps });
-                        }
-                    })
-                    .checked(cur == q)
+            let opts = s.opts;
+            let mut items: Vec<MenuItem<Self>> = [
+                (ViewStyle::Original, "Original size"),
+                (ViewStyle::Shrink, "Shrink to fit"),
+                (ViewStyle::Stretch, "Stretch to fit"),
+            ]
+            .into_iter()
+            .map(|(v, label)| {
+                MenuItem::new(label, move |this: &mut Self, _, _| {
+                    let core = this.core.clone();
+                    if let Some(t) = this.tabs.get_mut(idx) {
+                        t.set_opts(&core, |o| o.style = v);
+                    }
                 })
-                .collect();
+                .checked(opts.style == v)
+            })
+            .collect();
+            for (n, q) in Quality::ALL.into_iter().enumerate() {
+                let item = MenuItem::new(q.label(), move |this: &mut Self, _, _| {
+                    if let Some(t) = this.tabs.get_mut(idx) {
+                        t.quality = q;
+                        let (quality, fps) = q.preset();
+                        t.send(Msg::SetQuality { quality, fps });
+                    }
+                })
+                .checked(cur == q);
+                items.push(if n == 0 { item.divider() } else { item });
+            }
+            let toggle = |label: &'static str, on: bool, f: fn(&mut ViewOpts)| {
+                MenuItem::new(label, move |this: &mut Self, _, _| {
+                    let core = this.core.clone();
+                    if let Some(t) = this.tabs.get_mut(idx) {
+                        t.set_opts(&core, f);
+                    }
+                })
+                .checked(on)
+            };
+            items.push(toggle("Show remote cursor", opts.show_remote_cursor, |o| o.show_remote_cursor ^= true).divider());
+            items.push(toggle("Show quality monitor", opts.quality_monitor, |o| o.quality_monitor ^= true));
             items.push(
                 MenuItem::new("Refresh", move |this: &mut Self, _, _| {
                     if let Some(t) = this.tabs.get(idx) {
@@ -888,6 +965,34 @@ impl RemoteWindow {
             this.menu = Some(Menu { at: ev.position(), items });
             cx.notify();
         })));
+        // Keyboard and mouse.
+        if s.kind == SessionKind::Control && (s.perms.input || s.perms.clipboard) {
+            bar = bar.child(Self::tool("tb-input", "keyboard", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                let Some(s) = this.tabs.get(idx) else { return };
+                let (opts, perms) = (s.opts, s.perms);
+                let toggle = |label: &'static str, on: bool, f: fn(&mut ViewOpts)| {
+                    MenuItem::new(label, move |this: &mut Self, _, _| {
+                        let core = this.core.clone();
+                        if let Some(t) = this.tabs.get_mut(idx) {
+                            t.set_opts(&core, f);
+                        }
+                    })
+                    .checked(on)
+                };
+                let mut items = Vec::new();
+                if perms.input {
+                    items.push(toggle("View only", opts.view_only, |o| o.view_only ^= true));
+                    items.push(toggle("Swap left and right mouse buttons", opts.swap_buttons, |o| o.swap_buttons ^= true));
+                    items.push(toggle("Reverse mouse wheel", opts.reverse_wheel, |o| o.reverse_wheel ^= true));
+                    items.push(toggle("Lock the computer when the session ends", opts.lock_after, |o| o.lock_after ^= true));
+                }
+                if perms.clipboard {
+                    items.push(toggle("Turn off clipboard sharing", opts.no_clipboard, |o| o.no_clipboard ^= true));
+                }
+                this.menu = Some(Menu { at: ev.position(), items });
+                cx.notify();
+            })));
+        }
         // Sound.
         if s.perms.audio {
             let on = s.sound;
@@ -1047,6 +1152,24 @@ impl RemoteWindow {
         }
         if s.privacy {
             col = col.child(pill("eye-off", "Privacy mode on".into(), t.accent));
+            any = true;
+        }
+        if s.opts.view_only && s.kind == SessionKind::Control {
+            col = col.child(pill("eye", "View only".into(), t.accent));
+            any = true;
+        }
+        if s.opts.quality_monitor {
+            let speed = if s.bytes_per_sec >= 1_000_000 {
+                format!("{:.1} MB/s", s.bytes_per_sec as f32 / 1e6)
+            } else {
+                format!("{} KB/s", s.bytes_per_sec / 1000)
+            };
+            let delay = s.delay.map(|d| format!("{d} ms")).unwrap_or_else(|| "…".into());
+            // Nothing changed on that screen lately: no frames, no data.
+            let idle = s.meter.0.elapsed() > Duration::from_secs(2);
+            let fps = if idle { 0 } else { s.fps };
+            let speed = if idle { "0 KB/s".to_string() } else { speed };
+            col = col.child(pill("activity", format!("{fps} fps  ·  {speed}  ·  delay {delay}  ·  {}", s.quality.label()), t.accent));
             any = true;
         }
         any.then_some(col)
@@ -1267,6 +1390,9 @@ impl RemoteWindow {
         let image = t.image.clone();
         let (w, h) = t.size;
         let view = t.view.clone();
+        let style = t.opts.style;
+        let pointer = t.pointer.clone();
+        let cursor = t.opts.show_remote_cursor.then_some(t.cursor).flatten();
         let screen = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
@@ -1274,20 +1400,29 @@ impl RemoteWindow {
                     view.set(None);
                     return;
                 };
-                let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                let s = (bw / w as f32).min(bh / h as f32);
-                let (dw, dh) = (w as f32 * s, h as f32 * s);
-                let draw = Bounds::new(
-                    point(bounds.origin.x + px((bw - dw) / 2.0), bounds.origin.y + px((bh - dh) / 2.0)),
-                    size(px(dw), px(dh)),
-                );
-                let _ = window.paint_image(draw, draw, Corners::default(), image, 0, false);
+                let (draw, s) = fit(bounds, (w, h), style, window.scale_factor(), pointer.get());
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    let _ = window.paint_image(draw, draw, Corners::default(), image, 0, false);
+                    if let Some((cx_, cy_)) = cursor {
+                        paint_cursor(window, point(draw.origin.x + px(cx_ as f32 * s), draw.origin.y + px(cy_ as f32 * s)));
+                    }
+                });
                 view.set(Some((draw, s)));
             },
         )
         .size_full();
-        let input = t.connected && t.perms.input && t.kind == SessionKind::Control;
+        let input = t.input_on();
+        let follow = style == ViewStyle::Original;
         let mut area = div().id(("screen", idx)).size_full().bg(gpui::black()).track_focus(&t.focus).child(screen);
+        if follow {
+            // In original size the view follows the mouse, input or not.
+            area = area.on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if let Some(t) = this.tabs.get_mut(idx) {
+                    t.pointer.set(Some(ev.position));
+                    cx.notify();
+                }
+            }));
+        }
         if input {
             area = area
                 .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, _| {
@@ -1344,6 +1479,52 @@ impl RemoteWindow {
             }
         }
         area.into_any_element()
+    }
+}
+
+/// Where to draw a remote screen of `img` pixels inside `bounds`, and the
+/// scale (window px per remote px). In original size a screen larger than
+/// the window moves with the mouse so every part can be reached.
+fn fit(bounds: Bounds<Pixels>, img: (usize, usize), style: ViewStyle, scale_factor: f32, mouse: Option<Point<Pixels>>) -> (Bounds<Pixels>, f32) {
+    let (w, h) = (img.0.max(1) as f32, img.1.max(1) as f32);
+    let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let fit = (bw / w).min(bh / h);
+    let s = match style {
+        ViewStyle::Stretch => fit,
+        ViewStyle::Shrink => fit.min(1.0 / scale_factor.max(0.1)),
+        ViewStyle::Original => 1.0 / scale_factor.max(0.1),
+    };
+    let (dw, dh) = (w * s, h * s);
+    let place = |len: f32, area: f32, origin: f32, m: Option<f32>| {
+        if len <= area {
+            return origin + (area - len) / 2.0;
+        }
+        // Larger than the window: the mouse's place across the window picks
+        // the part shown.
+        let f = m.map(|m| ((m - origin) / area).clamp(0.0, 1.0)).unwrap_or(0.0);
+        origin - (len - area) * f
+    };
+    let x = place(dw, bw, f32::from(bounds.origin.x), mouse.map(|m| f32::from(m.x)));
+    let y = place(dh, bh, f32::from(bounds.origin.y), mouse.map(|m| f32::from(m.y)));
+    (Bounds::new(point(px(x), px(y)), size(px(dw), px(dh))), s)
+}
+
+/// The other computer's mouse pointer: a small white arrow with a dark edge.
+fn paint_cursor(window: &mut Window, at: Point<Pixels>) {
+    let pts = [(0., 0.), (0., 16.), (4.5, 12.), (7.5, 18.5), (10., 17.5), (7., 11.), (12., 11.)];
+    let path = |mut b: gpui::PathBuilder| {
+        b.move_to(point(at.x + px(pts[0].0), at.y + px(pts[0].1)));
+        for (x, y) in &pts[1..] {
+            b.line_to(point(at.x + px(*x), at.y + px(*y)));
+        }
+        b.close();
+        b.build().ok()
+    };
+    if let Some(p) = path(gpui::PathBuilder::fill()) {
+        window.paint_path(p, gpui::white());
+    }
+    if let Some(p) = path(gpui::PathBuilder::stroke(px(1.))) {
+        window.paint_path(p, gpui::black());
     }
 }
 

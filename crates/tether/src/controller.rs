@@ -35,7 +35,9 @@ pub enum Event {
     Status(String),
     Connected { displays: Vec<DisplayInfo>, perms: Permissions, info: Option<HostInfo>, fingerprint: String, key_changed: bool, session: Option<String> },
     /// A new frame; `size` is the full remote display size.
-    Frame { size: (usize, usize), full: bool, patches: Vec<Patch> },
+    Frame { size: (usize, usize), full: bool, patches: Vec<Patch>, bytes: usize },
+    /// Round trip time to the other computer, in milliseconds.
+    Delay(u32),
     Cursor { x: i32, y: i32 },
     /// The other computer's clipboard changed (already applied locally when syncing).
     Clipboard(String),
@@ -91,6 +93,8 @@ pub struct Handle {
     pub tunnels: mpsc::UnboundedSender<TunnelCmd>,
     /// Start (true) or stop recording this session.
     pub record: mpsc::UnboundedSender<bool>,
+    /// Clipboard sharing in this session (on by default when syncing).
+    pub clipboard: Arc<std::sync::atomic::AtomicBool>,
     pub events: std::sync::mpsc::Receiver<Event>,
 }
 
@@ -110,19 +114,21 @@ pub fn start(
     let (password_tx, pw_rx) = mpsc::unbounded_channel();
     let (record, rec_rx) = mpsc::unbounded_channel();
     let (ev_tx, events) = std::sync::mpsc::channel();
+    let clipboard = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let clip_on = clipboard.clone();
     let rt = core.rt.clone();
     rt.spawn(async move {
         let emit = |e: Event| {
             let _ = ev_tx.send(e);
             repaint();
         };
-        let reason = match run(&core, &target, &password, kind, sync_clipboard, cmd_rx, file_rx, tun_rx, pw_rx, rec_rx, &emit).await {
+        let reason = match run(&core, &target, &password, kind, sync_clipboard, &clip_on, cmd_rx, file_rx, tun_rx, pw_rx, rec_rx, &emit).await {
             Ok(r) => r,
             Err(e) => format!("{e:#}"),
         };
         emit(Event::Closed(reason));
     });
-    Handle { to_host, password: password_tx, files, tunnels, record, events }
+    Handle { to_host, password: password_tx, files, tunnels, record, clipboard, events }
 }
 
 async fn run(
@@ -131,6 +137,7 @@ async fn run(
     password: &str,
     kind: SessionKind,
     sync_clipboard: bool,
+    clip_on: &std::sync::atomic::AtomicBool,
     mut cmd_rx: mpsc::UnboundedReceiver<Msg>,
     mut file_rx: mpsc::UnboundedReceiver<FileCmd>,
     mut tun_rx: mpsc::UnboundedReceiver<TunnelCmd>,
@@ -252,6 +259,9 @@ async fn run(
     let mut listeners = Listeners::default();
     let mut tick = tokio::time::interval(Duration::from_millis(300));
     let screen = matches!(kind, SessionKind::Control | SessionKind::View);
+    // Delay checks for the quality monitor.
+    let mut ping = tokio::time::interval(Duration::from_secs(2));
+    let started = std::time::Instant::now();
     // Sound from the other computer: on unless muted.
     let mut playback: Option<crate::audio::Playback> = None;
     if screen && perms.audio {
@@ -376,7 +386,13 @@ async fn run(
                 }
             },
             Some(t) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
-                tx.send(&Msg::Clipboard(t)).await?
+                if clip_on.load(Ordering::Relaxed) {
+                    tx.send(&Msg::Clipboard(t)).await?
+                }
+            }
+            _ = ping.tick(), if screen => {
+                let n = started.elapsed().as_millis() as u64;
+                tx.send(&Msg::Ping(n)).await?;
             }
             m = rx.recv() => {
                 let Some(m) = m? else { return Ok("the other side closed the session".into()) };
@@ -395,13 +411,14 @@ async fn run(
                                 asked_full = std::time::Instant::now();
                             }
                         }
+                        let bytes = tiles.iter().map(|t| t.jpeg.len()).sum();
                         let patches = tokio::task::spawn_blocking(move || decode_tiles(tiles)).await?;
                         tx.send(&Msg::FrameAck { seq }).await?;
-                        emit(Event::Frame { size: (width as usize, height as usize), full, patches });
+                        emit(Event::Frame { size: (width as usize, height as usize), full, patches, bytes });
                     }
                     Msg::Cursor { x, y, .. } => emit(Event::Cursor { x, y }),
                     Msg::Clipboard(t) => {
-                        if sync_clipboard {
+                        if sync_clipboard && clip_on.load(Ordering::Relaxed) {
                             crate::clipboard::set(t.clone());
                         }
                         emit(Event::Clipboard(t));
@@ -463,6 +480,10 @@ async fn run(
                         return Ok(r);
                     }
                     Msg::Ping(n) => tx.send(&Msg::Pong(n)).await?,
+                    Msg::Pong(n) => {
+                        let now = started.elapsed().as_millis() as u64;
+                        emit(Event::Delay(now.saturating_sub(n).min(u32::MAX as u64) as u32));
+                    }
                     _ => {}
                 }
             }

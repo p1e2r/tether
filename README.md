@@ -548,6 +548,11 @@ Open the app, then Settings › Network, and enter your server, for example
   ..." button for the server's single sign-on providers). The account name is
   shown at the bottom left of Home. Change ID (in the ⋮ menu next to the ID,
   or Settings › Account) picks an easier ID: 6 to 16 letters, digits, - or _.
+- In a session, the screen menu sets original size, shrink or stretch to fit,
+  the quality, the other computer's cursor and a quality monitor (frames per
+  second, speed and delay). The keyboard menu has view only, swapped mouse
+  buttons, a reversed wheel, lock the computer when the session ends and
+  clipboard sharing off. The app keeps these for each computer.
 
 Command line:
 

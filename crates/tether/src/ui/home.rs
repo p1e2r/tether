@@ -1144,6 +1144,7 @@ impl MainWindow {
                                 macs: f.macs,
                                 lan_ip: f.ip.to_string(),
                                 tags: saved.tags,
+                                view: saved.view,
                             },
                         ))
                     })

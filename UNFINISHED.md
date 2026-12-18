@@ -587,6 +587,13 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
       session, only from the controller of that session. Tested live in the
       app and with `tether connect --note`. Not possible for direct LAN
       sessions, which the server never sees.
+- [x] View options like RustDesk's toolbar: original size (scrolls with the
+      mouse when it is bigger than the window), shrink to fit, stretch to fit;
+      the remote cursor; a quality monitor (fps, speed, delay); view only;
+      swap mouse buttons; reverse wheel; lock the computer when the session
+      ends; clipboard sharing off. Saved per computer. Tested in the app on
+      Linux. The host reads its pointer with enigo, which may not work under
+      Wayland. "Follow remote cursor" and "follow remote window" are not done.
 
 ## Known gaps
 
