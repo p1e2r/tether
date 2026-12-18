@@ -302,8 +302,12 @@ password in the normal login form, the app and the CLI; Tether's two-step
 verification still applies. Tether searches for the user as a service (bind)
 account and then checks the password by binding as the user. Use `ldaps://`
 or StartTLS so passwords aren't sent in the clear; paste your CA certificate
-if the directory's isn't publicly trusted. "Test connection" checks the
-settings without a password.
+if the directory's isn't publicly trusted. The search scope is Subtree (the
+search base and everything under it, the default) or One level (only the
+entries directly under the search base). Saving with LDAP on tries the new
+settings (connect, bind account, search base) and says if that fails; they
+are saved either way. "Test connection" checks the saved settings, and looks
+a user up when you give a username, without a password.
 
 OpenLDAP example:
 

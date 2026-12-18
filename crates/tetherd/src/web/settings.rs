@@ -515,6 +515,13 @@ pub async fn ldap(State(st): State<Shared>, c: Console) -> Response {
                     input #lbase type="text" name="base_dn" value=(l.base_dn) placeholder="ou=people,dc=example,dc=com" maxlength="500" spellcheck="false";
                 }
                 div.field {
+                    label for="lsc" { "Search scope" }
+                    select #lsc name="scope" {
+                        option value="subtree" selected[l.scope != "one"] { "Subtree (the search base and everything under it)" }
+                        option value="one" selected[l.scope == "one"] { "One level (only entries directly under the search base)" }
+                    }
+                }
+                div.field {
                     label for="lf" { "Filter" }
                     input #lf type="text" name="filter" value=(l.filter) maxlength="500" spellcheck="false";
                     span.help { "{username} is replaced (escaped). Active Directory: " code { "(&(objectClass=user)(sAMAccountName={username}))" } }
@@ -522,6 +529,7 @@ pub async fn ldap(State(st): State<Shared>, c: Console) -> Response {
                 div.field { label for="ln" { "Name attribute" } input #ln type="text" name="attr_name" value=(l.attr_name) placeholder="cn" maxlength="64"; }
                 div.field { label for="le" { "Email attribute" } input #le type="text" name="attr_email" value=(l.attr_email) placeholder="mail" maxlength="64"; }
             }
+            p.small.muted { "When LDAP sign-in is on, saving also tries the settings (connect, bind account, search base) and says if that fails; the settings are saved either way." }
             div.row.end { button.btn type="submit" { "Save" } }
         }
         form.card.span method="post" action="/settings/ldap/test" {
@@ -555,6 +563,7 @@ pub async fn ldap_save(State(st): State<Shared>, c: Console, axum::Form(f): Form
         bind_dn: field(&f, "bind_dn").trim().to_string(),
         bind_password: if pw.is_empty() { old.bind_password.clone() } else { pw.to_string() },
         base_dn: field(&f, "base_dn").trim().to_string(),
+        scope: if field(&f, "scope") == "one" { "one".into() } else { "subtree".into() },
         filter: field(&f, "filter").trim().to_string(),
         attr_name: field(&f, "attr_name").trim().to_string(),
         attr_email: field(&f, "attr_email").trim().to_string(),
@@ -572,11 +581,19 @@ pub async fn ldap_save(State(st): State<Shared>, c: Console, axum::Form(f): Form
     if idp::save_ldap(&st, &l, new_pw).is_err() {
         return flash_to(&st, &c, false, "The server couldn't save it", "/settings/ldap");
     }
-    let mut detail = format!("{}: {} base {}", if l.enabled { "on" } else { "off" }, l.url, l.base_dn);
+    let mut detail = format!("{}: {} base {} ({})", if l.enabled { "on" } else { "off" }, l.url, l.base_dn, if l.scope == "one" { "one level" } else { "subtree" });
     if !pw.is_empty() {
         detail.push_str(", bind password set");
     }
     audit(&st, &c, "ldap_settings_changed", detail);
+    // Try the new settings now, so a typo shows here rather than at someone's
+    // login. They're saved either way (the directory may be down for a moment).
+    if l.enabled {
+        if let Err(e) = ldap::test(&l, "").await {
+            return flash_to(&st, &c, false, &format!("Saved, but the settings didn't work: {e}"), "/settings/ldap");
+        }
+        return flash_to(&st, &c, true, "Saved and checked: connected, the bind account logged in and the search base exists", "/settings/ldap");
+    }
     flash_to(&st, &c, true, "Saved", "/settings/ldap")
 }
 
