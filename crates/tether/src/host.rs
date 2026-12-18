@@ -328,9 +328,9 @@ async fn serve(
         displays,
         info: Some(HostInfo {
             id: cfg_id,
-            hostname: whoami::fallible::hostname().unwrap_or_default(),
+            hostname: core.cfg().device_name(),
             os: std::env::consts::OS.into(),
-            username: whoami::username(),
+            username: core.cfg().device_username(),
             version: env!("CARGO_PKG_VERSION").into(),
         }),
     })

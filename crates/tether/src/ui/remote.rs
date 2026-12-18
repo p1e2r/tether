@@ -1195,6 +1195,16 @@ impl RemoteWindow {
     }
 
     fn toolbar(&mut self, idx: usize, t: Theme, cx: &mut Context<Self>) -> Div {
+        // Buttons a custom client or strategy hides (`hide-toolbar-*`).
+        let hide = {
+            let cfg = self.core.cfg();
+            [
+                cfg.flag("hide-toolbar-display-settings"),
+                cfg.flag("hide-toolbar-keyboard-settings"),
+                cfg.flag("hide-toolbar-voice-call"),
+                cfg.flag("hide-recording-button"),
+            ]
+        };
         let s = &self.tabs[idx];
         if !self.toolbar_open {
             return div().absolute().top_0().left_0().right_0().flex().justify_center().child(
@@ -1275,7 +1285,7 @@ impl RemoteWindow {
             display_no,
         ));
         // Display settings.
-        bar = bar.child(Self::tool("tb-quality", "tv-minimal", false).on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+        bar = bar.when(!hide[0], |bar| bar.child(Self::tool("tb-quality", "tv-minimal", false).on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
             let window_full = window.is_fullscreen();
             let Some(s) = this.tabs.get(idx) else { return };
             let cur = s.quality;
@@ -1394,9 +1404,9 @@ impl RemoteWindow {
             }
             this.menu = Some(Menu { at: ev.position(), items });
             cx.notify();
-        })));
+        }))));
         // Keyboard and mouse.
-        if s.kind == SessionKind::Control && (s.perms.input || s.perms.clipboard) {
+        if s.kind == SessionKind::Control && (s.perms.input || s.perms.clipboard) && !hide[1] {
             bar = bar.child(Self::tool("tb-input", "keyboard", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 let Some(s) = this.tabs.get(idx) else { return };
                 let (opts, perms) = (s.opts, s.perms);
@@ -1435,7 +1445,7 @@ impl RemoteWindow {
             })));
         }
         // Voice call.
-        if s.kind == SessionKind::Control && s.perms.audio {
+        if s.kind == SessionKind::Control && s.perms.audio && !hide[2] {
             let call = s.call;
             bar = bar.child(Self::tool_on("tb-call", if call == CallUi::None { "phone" } else { "phone-off" }, call != CallUi::None, call != CallUi::None).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
@@ -1465,7 +1475,7 @@ impl RemoteWindow {
             })));
         }
         // Record.
-        if s.perms.recording {
+        if s.perms.recording && !hide[3] {
             let on = s.recording.is_some();
             bar = bar.child(Self::tool_on("tb-record", if on { "square" } else { "record" }, on, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if let Some(t) = this.tabs.get(idx) {
@@ -1572,6 +1582,7 @@ impl RemoteWindow {
                         items.push(if n == 0 && !first { item.divider() } else { item });
                     }
                 }
+                super::drop_hidden(&this.core.cfg(), &mut items);
                 this.menu = Some(Menu { at: ev.position(), items });
                 cx.notify();
             })));

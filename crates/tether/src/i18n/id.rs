@@ -498,4 +498,6 @@ pub const T: &[(&str, &str)] = &[
     ("Updating...", "Memperbarui..."),
     ("Your organization provides the updates for this app", "Organisasi Anda menyediakan pembaruan untuk aplikasi ini"),
     ("{0} {1} is available", "{0} {1} tersedia"),
+    ("Other settings", "Pengaturan lain"),
+    ("This app logs in with single sign-on only, and the server has none set up.", "Aplikasi ini hanya masuk dengan single sign-on, dan server belum menyiapkannya."),
 ];

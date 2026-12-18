@@ -45,6 +45,14 @@ pub struct ProvisionConfig {
     pub client: Option<String>,
     /// Unix seconds when the server made it.
     pub issued: u64,
+    /// RustDesk's "override settings" ([`crate::options`]): set at every
+    /// start; the user can't change them.
+    #[serde(skip_serializing_if = "crate::options::Options::is_empty")]
+    pub overrides: crate::options::Options,
+    /// RustDesk's "default settings": set when the app first takes this
+    /// configuration; the user can change them.
+    #[serde(skip_serializing_if = "crate::options::Options::is_empty")]
+    pub defaults: crate::options::Options,
 }
 
 /// What signatures cover: a fixed prefix, then the config's JSON.

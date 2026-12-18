@@ -33,6 +33,20 @@ fn logo_img(png: &[u8]) -> Markup {
     html! { img.logo-preview src={ "data:image/png;base64," (B64.encode(png)) } alt="Logo"; }
 }
 
+/// The list of option keys, folded away.
+pub fn option_keys() -> Markup {
+    html! {
+        details.field {
+            summary { "Setting keys" }
+            table.keys {
+                @for k in tether_proto::options::KEYS {
+                    tr { td { code { (k.name) } } td { (k.help) } }
+                }
+            }
+        }
+    }
+}
+
 fn form_fields(st: &Shared, headers: &HeaderMap, cc: Option<&CustomClient>) -> Markup {
     let relays = st.db.relays().unwrap_or_default();
     let strategies = st.db.strategies().unwrap_or_default();
@@ -110,6 +124,17 @@ fn form_fields(st: &Shared, headers: &HeaderMap, cc: Option<&CustomClient>) -> M
                 }
                 span.help { "Incoming only: a support app for customers, with just its ID and password. Outgoing only: an app for staff that nobody can connect to." }
             }
+            div.field {
+                label for="cc-overrides" { "Override settings" }
+                textarea id="cc-overrides" name="overrides" rows="4" spellcheck="false" placeholder="hide-tray=Y\ndisable-change-id=Y" { (cc.map(|c| tether_proto::options::format(&c.overrides)).unwrap_or_default()) }
+                span.help { "One key=value per line. The app keeps these and the user can't change them." }
+            }
+            div.field {
+                label for="cc-defaults" { "Default settings" }
+                textarea id="cc-defaults" name="defaults" rows="4" spellcheck="false" placeholder="theme=dark\npreset-device-group-name=Office" { (cc.map(|c| tether_proto::options::format(&c.defaults)).unwrap_or_default()) }
+                span.help { "Used when the app is installed; the user can change them later. preset-… keys (user, strategy, device group, note, address book) are used by this server when a computer first joins, in either box." }
+            }
+            (option_keys())
         }
         div.field {
             label { "Accent color" }
@@ -298,7 +323,8 @@ async fn read_form(mut m: Multipart) -> Result<(HashMap<String, String>, Option<
     Ok((f, logo))
 }
 
-fn input(f: &HashMap<String, String>, logo: Option<Vec<u8>>, editing: bool) -> ClientInput {
+fn input(f: &HashMap<String, String>, logo: Option<Vec<u8>>, editing: bool) -> Result<ClientInput, String> {
+    let opts = |k: &str, what: &str| tether_proto::options::parse(field(f, k)).map(Some).map_err(|e| format!("{what}: {e}"));
     let id = |k: &str| field(f, k).parse::<i64>().ok();
     let accent = if field(f, "accent").trim().is_empty() { field(f, "seed") } else { field(f, "accent") };
     let password = if field(f, "remove_password") == "1" {
@@ -309,7 +335,9 @@ fn input(f: &HashMap<String, String>, logo: Option<Vec<u8>>, editing: bool) -> C
         Some(field(f, "password").to_string())
     };
     let logo = if logo.is_some() { logo } else if field(f, "remove_logo") == "1" { Some(Vec::new()) } else { None };
-    ClientInput {
+    Ok(ClientInput {
+        overrides: opts("overrides", "Override settings")?,
+        defaults: opts("defaults", "Default settings")?,
         name: field(f, "name").into(),
         app_name: field(f, "app_name").into(),
         server: field(f, "server").into(),
@@ -322,7 +350,7 @@ fn input(f: &HashMap<String, String>, logo: Option<Vec<u8>>, editing: bool) -> C
         accent: if accent == SEEDS[0].0 { String::new() } else { accent.into() },
         logo_base64: None,
         logo,
-    }
+    })
 }
 
 async fn save_form(st: Shared, c: Console, id: Option<i64>, m: Multipart) -> Response {
@@ -340,7 +368,8 @@ async fn save_form(st: Shared, c: Console, id: Option<i64>, m: Multipart) -> Res
         Some(id) => format!("/settings/clients/{id}"),
         None => "/settings/clients".into(),
     };
-    match custom::save(&st, &c.actor(), id, &input(&f, logo, id.is_some())) {
+    let saved = input(&f, logo, id.is_some()).and_then(|i| custom::save(&st, &c.actor(), id, &i));
+    match saved {
         Ok(_) => flash_to(&st, &c, true, "Saved. Download the package for each system below.", "/settings/clients"),
         Err(e) => flash_to(&st, &c, false, &e, &back),
     }

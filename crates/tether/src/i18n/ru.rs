@@ -498,4 +498,6 @@ pub const T: &[(&str, &str)] = &[
     ("Updating...", "Обновление..."),
     ("Your organization provides the updates for this app", "Обновления для этого приложения предоставляет ваша организация"),
     ("{0} {1} is available", "Доступна версия {0} {1}"),
+    ("Other settings", "Другие настройки"),
+    ("This app logs in with single sign-on only, and the server has none set up.", "Это приложение входит только через единый вход, а на сервере он не настроен."),
 ];

@@ -939,6 +939,15 @@ pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>)
                     }
                     (perm_checks("p_", &perms))
                 }
+                div.card.span {
+                    h3 { "Other settings" }
+                    div.field {
+                        label for="options" { "Settings the app keeps" }
+                        textarea #options name="options" rows="4" spellcheck="false" placeholder="hide-tray=Y\nenable-check-update=N" { (b.options.as_ref().map(tether_proto::options::format).unwrap_or_default()) }
+                        span.help { "One key=value per line, with the same keys as a custom client's override settings. The device's user can't change them while the strategy applies." }
+                    }
+                    (super::custom::option_keys())
+                }
             }
             div.row.end { button.btn type="submit" { (icon("check")) "Save strategy" } }
         }
@@ -997,6 +1006,13 @@ fn strategy_from_form(f: &HashMap<String, String>) -> Res<(Strategy, bool)> {
         max_fps: num(f, "max_fps")?,
         allow_privacy: tri("allow_privacy"),
         ask_for_note: tri("ask_for_note"),
+        options: {
+            let o = tether_proto::options::parse(field(f, "options")).map_err(|e| format!("Other settings: {e}"))?;
+            if o.keys().any(|k| tether_proto::options::key(k).is_some_and(|k| k.preset)) {
+                return Err("Other settings: preset-… keys belong in a custom client, not a strategy".into());
+            }
+            (!o.is_empty()).then_some(o)
+        },
         ip_whitelist: match field(f, "ip_whitelist_on") {
             "1" => {
                 let w = tether_proto::ipmatch::parse_list(field(f, "ip_whitelist").split(|c: char| c == '\n' || c == ',' || c == ' '))?;

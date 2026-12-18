@@ -498,4 +498,6 @@ pub const T: &[(&str, &str)] = &[
     ("Updating...", "Güncelleniyor..."),
     ("Your organization provides the updates for this app", "Bu uygulamanın güncellemelerini kuruluşunuz sağlar"),
     ("{0} {1} is available", "{0} {1} kullanılabilir"),
+    ("Other settings", "Diğer ayarlar"),
+    ("This app logs in with single sign-on only, and the server has none set up.", "Bu uygulama yalnızca çoklu oturum açma ile giriş yapar ve sunucuda ayarlanmış bir tane yok."),
 ];

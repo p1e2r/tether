@@ -45,6 +45,10 @@ pub struct Strategy {
     /// Ask the controller for a note when its session ends.
     #[serde(default)]
     pub ask_for_note: Option<bool>,
+    /// RustDesk's option keys ([`crate::options`]), between a custom
+    /// client's overrides and the user's own choice.
+    #[serde(default)]
+    pub options: Option<crate::options::Options>,
 }
 
 impl Strategy {
@@ -56,8 +60,15 @@ impl Strategy {
     /// Layer `top` over `self` (top wins where set).
     pub fn merge(&self, top: &Strategy) -> Strategy {
         macro_rules! m { ($($f:ident),*) => { Strategy { $($f: top.$f.clone().or_else(|| self.$f.clone()),)* } } }
-        m!(name, allow_incoming, accept_mode, perms, permanent_password, otp_length, require_login,
-           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, allow_privacy, ip_whitelist, ask_for_note)
+        let mut s = m!(name, allow_incoming, accept_mode, perms, permanent_password, otp_length, require_login,
+           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, allow_privacy, ip_whitelist, ask_for_note, options);
+        // Options merge key by key.
+        if let (Some(low), Some(high)) = (&self.options, &top.options) {
+            let mut o = low.clone();
+            o.extend(high.iter().map(|(k, v)| (k.clone(), v.clone())));
+            s.options = Some(o);
+        }
+        s
     }
 }
 

@@ -498,4 +498,6 @@ pub const T: &[(&str, &str)] = &[
     ("Updating...", "업데이트 중..."),
     ("Your organization provides the updates for this app", "이 앱의 업데이트는 조직에서 제공합니다"),
     ("{0} {1} is available", "{0} {1}을(를) 사용할 수 있습니다"),
+    ("Other settings", "기타 설정"),
+    ("This app logs in with single sign-on only, and the server has none set up.", "이 앱은 싱글 사인온으로만 로그인하지만 서버에 설정된 것이 없습니다."),
 ];

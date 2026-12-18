@@ -757,6 +757,17 @@ impl Db {
         Ok(rows)
     }
 
+    /// A shared (not personal) address book by name, ignoring case.
+    pub fn shared_book_by_name(&self, name: &str) -> Result<Option<BookRow>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row(
+            &format!("SELECT {BOOK_COLS} FROM books b LEFT JOIN users u ON u.id=b.owner WHERE b.personal=0 AND lower(b.name)=lower(?1) ORDER BY b.id LIMIT 1"),
+            [name],
+            book_row,
+        )
+        .optional()?)
+    }
+
     pub fn book_shares(&self, book: i64) -> Result<Vec<Share>> {
         let c = self.0.lock().unwrap();
         let mut stmt = c.prepare(

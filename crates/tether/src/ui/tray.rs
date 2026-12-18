@@ -29,7 +29,8 @@ enum Event {
 /// Put up the tray icon. Without a tray (or on an error) the app works as
 /// before: closing the main window quits it.
 pub fn start(cx: &mut App) {
-    if std::env::var_os("TETHER_NO_TRAY").is_some() {
+    // A custom client or strategy may turn it off (`hide-tray`).
+    if std::env::var_os("TETHER_NO_TRAY").is_some() || cx.global::<Windows>().core.cfg().flag("hide-tray") {
         return;
     }
     let open = MenuItem::new(trf("Open {0}", &[&brand::name()]), true, None);

@@ -498,4 +498,6 @@ pub const T: &[(&str, &str)] = &[
     ("Updating...", "アップデート中..."),
     ("Your organization provides the updates for this app", "このアプリのアップデートは組織から提供されます"),
     ("{0} {1} is available", "{0} {1} が利用可能です"),
+    ("Other settings", "その他の設定"),
+    ("This app logs in with single sign-on only, and the server has none set up.", "このアプリはシングルサインオンでのみログインしますが、サーバーに設定がありません。"),
 ];

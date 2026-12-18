@@ -8,6 +8,7 @@ use tether_proto::{
     config::ProvisionConfig,
     crypto,
     msg::Permissions,
+    options,
     rendezvous::Strategy,
 };
 
@@ -567,6 +568,10 @@ fn apply_provision(cfg: &mut Config, found: Found) -> Result<(), String> {
             cfg.set_permanent(Some(pw));
         }
         tracing::info!("provisioning from {}", found.from);
+        // Defaults go in once, when the app takes this configuration.
+        if found.cfg.defaults != cfg.provision.defaults {
+            cfg.set_options(&found.cfg.defaults);
+        }
         cfg.provision = found.cfg;
     }
     Ok(())
@@ -630,6 +635,7 @@ impl Config {
         if let Err(e) = apply_provision(&mut cfg, prov) {
             tracing::warn!("{e}");
         }
+        cfg.apply_fixed_options();
         if let Ok(s) = std::env::var("TETHER_SERVER") {
             cfg.server = s;
         }
@@ -772,17 +778,164 @@ impl Config {
             None => {}
         }
         self.managed = s;
-        changed
+        self.apply_fixed_options() || changed
+    }
+
+    // --- RustDesk's option keys (custom client and strategy) ---------------------
+
+    /// An option set above the user: the custom client's override, else the
+    /// strategy's. Settings it names can't be changed here.
+    pub fn option_fixed(&self, key: &str) -> Option<&str> {
+        self.provision.overrides.get(key).or_else(|| self.managed.options.as_ref().and_then(|o| o.get(key))).map(String::as_str)
+    }
+
+    /// A `hide-*` or `disable-*` flag: override, strategy, then default.
+    pub fn flag(&self, key: &str) -> bool {
+        self.option_fixed(key).or_else(|| self.provision.defaults.get(key).map(String::as_str)).is_some_and(options::is_yes)
+    }
+
+    /// A text option from any layer (override, strategy, default).
+    fn text_option(&self, key: &str) -> Option<&str> {
+        self.option_fixed(key).or_else(|| self.provision.defaults.get(key).map(String::as_str)).filter(|v| !v.trim().is_empty())
+    }
+
+    /// The computer name this app reports (`preset-device-name`, else the
+    /// system's).
+    pub fn device_name(&self) -> String {
+        self.text_option("preset-device-name").map(String::from).unwrap_or_else(|| whoami::fallible::hostname().unwrap_or_else(|_| "computer".into()))
+    }
+
+    /// The user name this app reports (`preset-device-username`, else the
+    /// logged-in user's).
+    pub fn device_username(&self) -> String {
+        self.text_option("preset-device-username").map(String::from).unwrap_or_else(whoami::username)
+    }
+
+    /// The options set above the user, for the "managed" card.
+    pub fn fixed_options(&self) -> options::Options {
+        let mut o = self.managed.options.clone().unwrap_or_default();
+        o.extend(self.provision.overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+        o
+    }
+
+    /// Put one option onto the setting it stands for (keys that aren't
+    /// settings, like the flags, are read where they're used).
+    fn set_option(&mut self, key: &str, v: &str, layer: &options::Options) {
+        let yes = options::is_yes(v);
+        let num = v.trim().parse::<u16>().ok();
+        match key {
+            "verification-method" => {
+                self.verify = match v {
+                    "use-temporary-password" => Verify::OneTime,
+                    "use-permanent-password" => Verify::Permanent,
+                    _ => Verify::Both,
+                }
+            }
+            "temporary-password-length" => {
+                if let Some(n @ (6 | 8 | 10)) = num {
+                    self.otp_len = n as u8;
+                }
+            }
+            "approve-mode" => {
+                self.accept = match v {
+                    "password" => Accept::Password,
+                    "click" => Accept::Click,
+                    _ => Accept::Both,
+                }
+            }
+            "enable-lan-discovery" => self.lan_discovery = yes,
+            "direct-server" => self.direct_access = yes,
+            "direct-access-port" => {
+                if let Some(n) = num.filter(|n| *n > 0) {
+                    self.direct_port = n;
+                }
+            }
+            "whitelist" => self.ip_whitelist = v.split([',', ';', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect(),
+            "enable-udp-punch" => self.punch = yes,
+            "proxy-url" => {
+                let get = |k: &str| layer.get(k).map(String::as_str).unwrap_or_default();
+                self.proxy = if v.trim().is_empty() { None } else { ProxySetting::parse(v, get("proxy-username"), get("proxy-password")) };
+            }
+            "default-connect-password" => self.default_password = v.to_string(),
+            "allow-auto-disconnect" => {
+                self.idle_minutes = match (yes, self.idle_minutes) {
+                    (false, _) => 0,
+                    (true, 0) => 10,
+                    (true, m) => m,
+                }
+            }
+            "auto-disconnect-timeout" => {
+                if let Some(n) = num.filter(|n| *n > 0) {
+                    if self.idle_minutes > 0 || layer.get("allow-auto-disconnect").is_some_and(|v| options::is_yes(v)) {
+                        self.idle_minutes = n;
+                    }
+                }
+            }
+            "allow-only-conn-window-open" => self.only_window_open = yes,
+            "theme" => {
+                self.theme = match v {
+                    "light" => ThemePref::Light,
+                    "dark" => ThemePref::Dark,
+                    _ => ThemePref::System,
+                }
+            }
+            "lang" => {
+                if v.is_empty() || crate::i18n::LANGS.iter().any(|l| l.code == v) {
+                    self.language = v.to_string();
+                }
+            }
+            "enable-check-update" => self.check_updates = yes,
+            "allow-auto-update" => self.auto_update = yes,
+            "image-quality" => {
+                self.quality = match v {
+                    "best" => Quality::Best,
+                    "low" => Quality::Fast,
+                    _ => Quality::Balanced,
+                }
+            }
+            "codec-preference" => self.codec = if v == "h264" { CodecPref::H264 } else { CodecPref::Auto },
+            "enable-open-new-connections-in-tabs" => self.new_window = !yes,
+            _ => {}
+        }
+    }
+
+    fn set_options(&mut self, layer: &options::Options) {
+        for (k, v) in layer {
+            self.set_option(k, v, layer);
+        }
+    }
+
+    /// Bring the settings in line with the strategy's options and then the
+    /// custom client's overrides, which win. Done at start, when a strategy
+    /// arrives and after every change here, so a fixed setting can't be
+    /// changed. Returns whether anything changed.
+    pub fn apply_fixed_options(&mut self) -> bool {
+        if self.managed.options.as_ref().is_none_or(|o| o.is_empty()) && self.provision.overrides.is_empty() {
+            return false;
+        }
+        let before = serde_json::to_value(&*self).ok();
+        if let Some(o) = self.managed.options.clone() {
+            self.set_options(&o);
+        }
+        let o = self.provision.overrides.clone();
+        self.set_options(&o);
+        serde_json::to_value(&*self).ok() != before
     }
 
     /// Anything is set by the server.
     pub fn is_managed(&self) -> bool {
-        !self.managed.is_empty() || self.permanent_managed || self.provision.lock_settings
+        !self.managed.is_empty() || self.permanent_managed || self.provision.lock_settings || !self.provision.overrides.is_empty()
     }
 
     /// Settings can't be changed here (the strategy locks them).
     pub fn locked(&self) -> bool {
-        self.managed.lock_settings == Some(true) || self.provision.lock_settings || self.provision.hide_settings
+        self.managed.lock_settings == Some(true) || self.provision.lock_settings || self.provision.hide_settings || self.flag("disable-settings")
+    }
+
+    /// Settings can't be changed from the command line: locked, unless the
+    /// custom client lets the command line through.
+    pub fn cli_locked(&self) -> bool {
+        self.locked() && !self.flag("allow-command-line-settings-when-settings-disabled")
     }
 
     /// A custom client set to incoming only can't connect to others.
@@ -797,7 +950,7 @@ impl Config {
 
     /// A custom client without a Settings page.
     pub fn settings_hidden(&self) -> bool {
-        self.provision.hide_settings
+        self.provision.hide_settings || self.flag("disable-settings")
     }
 
     pub fn accept_mode(&self) -> Accept {
@@ -1037,6 +1190,41 @@ mod book_tests {
         assert!(c.ip_allowed("8.8.8.8") && !c.ip_allowed("192.168.1.9"));
         c.apply_strategy(Strategy { ip_whitelist: Some(vec![]), ..Default::default() });
         assert!(c.ip_allowed("192.168.1.9") && c.ip_allowed("1.1.1.1"));
+    }
+
+    #[test]
+    fn option_layers() {
+        let o = |s: &str| options::parse(s).unwrap();
+        let mut c = cfg();
+        // Defaults go in once, when the configuration is taken.
+        let found = Found {
+            cfg: ProvisionConfig {
+                server: Some("wss://x.example".into()),
+                defaults: o("theme=dark\nhide-tray=Y\nenable-lan-discovery=N"),
+                overrides: o("temporary-password-length=10\nproxy-url=socks5://p.example:1080\nproxy-username=u\nproxy-password=pw"),
+                ..Default::default()
+            },
+            key: None,
+            trusted: true,
+            from: "test".into(),
+        };
+        apply_provision(&mut c, found).unwrap();
+        c.apply_fixed_options();
+        assert_eq!((c.theme, c.lan_discovery, c.otp_len), (ThemePref::Dark, false, 10));
+        let p = c.proxy.clone().unwrap();
+        assert_eq!((p.addr.as_str(), p.user.as_str(), p.pass.as_str(), p.http), ("p.example:1080", "u", "pw", false));
+        assert!(c.flag("hide-tray") && !c.flag("disable-ab"));
+        // The user can change a default but not an override.
+        c.theme = ThemePref::Light;
+        c.otp_len = 6;
+        c.apply_fixed_options();
+        assert_eq!((c.theme, c.otp_len), (ThemePref::Light, 10));
+        // A strategy sits between the override and the user.
+        assert!(c.apply_strategy(Strategy { options: Some(o("temporary-password-length=6\nhide-tray=N\ndirect-server=Y\ndisable-ab=Y")), ..Default::default() }));
+        assert_eq!(c.otp_len, 10, "the override wins over the strategy");
+        assert!(c.direct_access && !c.flag("hide-tray") && c.flag("disable-ab"));
+        assert_eq!(c.option_fixed("hide-tray"), Some("N"));
+        assert!(c.is_managed());
     }
 
     #[test]

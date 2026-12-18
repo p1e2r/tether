@@ -126,7 +126,7 @@ fn main() -> Result<()> {
             let arg = args.get(1).context("usage: tether --config <server config> | --import-config <file>")?;
             let text = if args[0] == "--import-config" { std::fs::read_to_string(arg).with_context(|| format!("can't read {arg}"))? } else { arg.clone() };
             let mut c = config::Config::load()?;
-            if c.locked() {
+            if c.cli_locked() {
                 bail!("the server is managed by your organization");
             }
             c.server = config::Config::parse_server_config(&text).context("that isn't a server config: copy it from Settings > Network > Export, or give a ws:// or wss:// address")?;
@@ -149,7 +149,7 @@ fn main() -> Result<()> {
         Some("set-password" | "--password") => {
             let mut c = config::Config::load()?;
             let pw = args.get(1).context("usage: tether set-password <password>")?;
-            if c.permanent_managed {
+            if c.permanent_managed || c.flag("disable-change-permanent-password") {
                 bail!("the permanent password is managed by your organization");
             }
             c.set_permanent(Some(pw.as_str()).filter(|p| !p.is_empty()));
@@ -159,7 +159,7 @@ fn main() -> Result<()> {
         }
         Some("direct-access") => {
             let mut c = config::Config::load()?;
-            if c.locked() || c.managed.allow_direct.is_some() {
+            if c.cli_locked() || c.managed.allow_direct.is_some() {
                 bail!("direct access is managed by your organization");
             }
             c.direct_access = match args.get(1).map(String::as_str) {
@@ -375,7 +375,11 @@ fn main() -> Result<()> {
         }
         Some("change-id" | "--set-id") => {
             let new_id = args.get(1).context("usage: tether change-id <new id>")?.clone();
-            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            let cfg = config::Config::load()?;
+            if cfg.flag("disable-change-id") {
+                bail!("this computer's ID can't be changed (your organization's setting)");
+            }
+            let core = core::Core::start(cfg, rt.handle().clone());
             let id = rt.block_on(async {
                 wait_online(&core).await?;
                 core.change_id(&new_id).await

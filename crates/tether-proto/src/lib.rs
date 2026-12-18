@@ -16,6 +16,7 @@ pub mod id;
 pub mod ipmatch;
 pub mod lan;
 pub mod msg;
+pub mod options;
 pub mod punch;
 pub mod relay_token;
 pub mod rendezvous;

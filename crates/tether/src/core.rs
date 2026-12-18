@@ -285,6 +285,7 @@ impl Core {
         let old = (st.cfg.otp_length(), st.cfg.otp_digits);
         let old_proxy = st.cfg.proxy();
         f(&mut st.cfg);
+        st.cfg.apply_fixed_options();
         let new_proxy = st.cfg.proxy();
         if new_proxy != old_proxy {
             transport::set_proxy(new_proxy);
@@ -317,15 +318,21 @@ impl Core {
     /// whenever an admin changes them).
     fn apply_strategy(&self, s: Strategy) {
         let mut st = self.state.lock().unwrap();
-        let old_len = st.cfg.otp_length();
+        let old = (st.cfg.otp_length(), st.cfg.otp_digits);
+        let old_proxy = st.cfg.proxy();
         if !st.cfg.apply_strategy(s) {
             return;
+        }
+        let new_proxy = st.cfg.proxy();
+        if new_proxy != old_proxy {
+            transport::set_proxy(new_proxy);
+            self.reconnect.notify_waiters();
         }
         info!("settings from the server: {}", if st.cfg.is_managed() { "managed by your organization" } else { "none" });
         if let Err(e) = st.cfg.save() {
             warn!("saving config: {e:#}");
         }
-        if st.cfg.otp_length() != old_len {
+        if (st.cfg.otp_length(), st.cfg.otp_digits) != old {
             st.otp = otp(&st.cfg);
         }
         drop(st);
@@ -612,14 +619,14 @@ impl Core {
             _ = self.reconnect.notified() => return Ok(()),
         };
         let reg = if !self.host_mode {
-            ToServer::Hello { account_token: cfg.account_token.clone(), name: whoami::fallible::hostname().unwrap_or_else(|_| "computer".into()) }
+            ToServer::Hello { account_token: cfg.account_token.clone(), name: cfg.device_name() }
         } else { ToServer::Register {
             uuid: cfg.uuid.clone(),
             secret: cfg.secret.clone(),
             pubkey: cfg.keypair.public.clone(),
-            hostname: whoami::fallible::hostname().unwrap_or_else(|_| "computer".into()),
+            hostname: cfg.device_name(),
             os: std::env::consts::OS.to_string(),
-            username: whoami::username(),
+            username: cfg.device_username(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             direct_addrs: vec![],
             account_token: cfg.account_token.clone(),

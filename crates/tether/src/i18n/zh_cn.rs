@@ -498,4 +498,6 @@ pub const T: &[(&str, &str)] = &[
     ("Updating...", "正在更新..."),
     ("Your organization provides the updates for this app", "此应用的更新由你的组织提供"),
     ("{0} {1} is available", "{0} {1} 已可用"),
+    ("Other settings", "其他设置"),
+    ("This app logs in with single sign-on only, and the server has none set up.", "此应用只能通过单点登录登录，而服务器尚未设置。"),
 ];

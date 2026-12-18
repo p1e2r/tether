@@ -296,3 +296,35 @@ fn open_remote_window(
         },
     )
 }
+
+/// Take out the menu entries a custom client or strategy hides
+/// (`hide-toolbar-*`), keeping the line above a group.
+pub(crate) fn drop_hidden<V>(cfg: &crate::config::Config, items: &mut Vec<widgets::MenuItem<V>>) {
+    const HIDE: [(&str, &str); 7] = [
+        ("hide-toolbar-tcp-tunneling", "TCP tunneling"),
+        ("hide-toolbar-terminal", "Terminal"),
+        ("hide-toolbar-view-camera", "View camera"),
+        ("hide-toolbar-switch-sides", "Switch sides"),
+        ("hide-toolbar-screenshot", "Take screenshot"),
+        ("hide-toolbar-os-password", "OS password…"),
+        ("hide-toolbar-send-clipboard-keystrokes", "Send clipboard keystrokes"),
+    ];
+    let gone: Vec<&str> = HIDE.iter().filter(|h| cfg.flag(h.0)).map(|h| crate::i18n::tr(h.1)).collect();
+    if gone.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    while i < items.len() {
+        if gone.contains(&items[i].label.as_ref()) {
+            let it = items.remove(i);
+            if it.divider && i < items.len() {
+                items[i].divider = true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(f) = items.first_mut() {
+        f.divider = false;
+    }
+}

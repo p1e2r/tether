@@ -498,4 +498,6 @@ pub const T: &[(&str, &str)] = &[
     ("Updating...", "Đang cập nhật..."),
     ("Your organization provides the updates for this app", "Tổ chức của bạn cung cấp bản cập nhật cho ứng dụng này"),
     ("{0} {1} is available", "{0} {1} đã có"),
+    ("Other settings", "Cài đặt khác"),
+    ("This app logs in with single sign-on only, and the server has none set up.", "Ứng dụng này chỉ đăng nhập bằng đăng nhập một lần, và máy chủ chưa thiết lập."),
 ];

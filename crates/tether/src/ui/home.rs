@@ -54,12 +54,32 @@ const SECTIONS: [(Section, &str, &str); 6] = [
     (Section::About, "info", n_("About")),
 ];
 
+/// A part of Settings a custom client or strategy hides.
+fn section_hidden(cfg: &crate::config::Config, s: Section) -> bool {
+    match s {
+        Section::General => cfg.flag("hide-general-settings"),
+        Section::Security => cfg.flag("hide-security-settings"),
+        Section::Network => cfg.flag("hide-network-settings"),
+        Section::Account => cfg.flag("disable-account"),
+        Section::Display | Section::About => false,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum PeerTab {
     Recent,
     Favorites,
     Discovered,
     AddressBook,
+}
+
+/// A tab a custom client or strategy hides.
+fn tab_hidden(cfg: &crate::config::Config, p: PeerTab) -> bool {
+    match p {
+        PeerTab::AddressBook => cfg.flag("disable-ab"),
+        PeerTab::Discovered => cfg.flag("disable-discovery-panel"),
+        _ => false,
+    }
 }
 
 const PEER_TABS: [(PeerTab, &str, &str); 4] = [
@@ -520,7 +540,7 @@ impl MainWindow {
     }
 
     fn finish_login(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.dialog, Some(Dialog::Login)) || self.busy {
+        if !matches!(self.dialog, Some(Dialog::Login)) || self.busy || self.core.cfg().flag("hide-account-password-login") {
             return;
         }
         let user = self.login_user.read(cx).text.trim().to_string();
@@ -1009,6 +1029,7 @@ impl MainWindow {
                                         MenuItem::new(tr("Change ID"), |this: &mut Self, window, cx| this.open_change_id(window, cx)),
                                     ]
                                     .into_iter()
+                                    .filter(|m| !(this.core.cfg().flag("disable-change-id") && m.label.as_ref() == tr("Change ID")))
                                     .chain((!this.core.cfg().settings_hidden()).then(|| MenuItem::new(tr("Settings"), |this: &mut Self, _, cx| this.open_settings(Section::General, cx))))
                                     .collect(),
                                 });
@@ -1125,7 +1146,7 @@ impl MainWindow {
                         })),
                 )
             })
-            .when(!cfg.incoming_allowed(), |d| {
+            .when(!cfg.incoming_allowed() && !cfg.flag("hide-help-cards"), |d| {
                 d.child(
                     div()
                         .mx(px(20.))
@@ -1141,7 +1162,7 @@ impl MainWindow {
             })
             .child(div().flex_1())
             // Who this computer is logged in as on the server (or a way to log in).
-            .child(
+            .when(!cfg.flag("disable-account"), |d| d.child(
                 div()
                     .id("account-chip")
                     .mx(px(12.))
@@ -1167,7 +1188,7 @@ impl MainWindow {
                             .child(account.clone().unwrap_or_else(|| tr("Not logged in").into())),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_settings(Section::Account, cx))),
-            )
+            ))
     }
 
     fn connect_box(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
@@ -1214,6 +1235,10 @@ impl MainWindow {
                                         MenuItem::new(tr("View camera"), |this: &mut Self, _, cx| this.connect(SessionKind::Camera, cx)),
                                     ],
                                 });
+                                let cfg = this.core.cfg();
+                                if let Some(m) = this.menu.as_mut() {
+                                    super::drop_hidden(&cfg, &mut m.items);
+                                }
                                 cx.notify();
                             })),
                     ),
@@ -1401,11 +1426,20 @@ impl MainWindow {
                 MenuItem::new(tr("Wake up"), move |this: &mut Self, _, cx| this.wake(name.clone(), known.macs.clone(), known.lan_ip.clone(), cx)),
             );
         }
+        if let Some(m) = self.menu.as_mut() {
+            super::drop_hidden(&cfg, &mut m.items);
+        }
     }
 
     fn peer_section(&mut self, t: Theme, cx: &mut Context<Self>) -> Div {
         let mut tabs = div().flex().items_center().gap_1();
+        if tab_hidden(&self.core.cfg(), self.peer_tab) {
+            self.peer_tab = PeerTab::Recent;
+        }
         for (n, (pt, ic, _label)) in PEER_TABS.into_iter().enumerate() {
+            if tab_hidden(&self.core.cfg(), pt) {
+                continue;
+            }
             let sel = self.peer_tab == pt;
             tabs = tabs.child(
                 div()
@@ -1665,7 +1699,7 @@ impl MainWindow {
     }
 
     fn peer_card(&mut self, t: Theme, n: usize, id: String, p: Peer, cx: &mut Context<Self>) -> impl IntoElement {
-        let who = match (p.username.is_empty(), p.hostname.is_empty()) {
+        let who = match (p.username.is_empty() || self.core.cfg().flag("hide-username-on-card"), p.hostname.is_empty()) {
             (false, false) => format!("{}@{}", p.username, p.hostname),
             (true, false) => p.hostname.clone(),
             _ => String::new(),
@@ -1723,7 +1757,11 @@ impl MainWindow {
     }
 
     fn peer_row(&mut self, t: Theme, n: usize, id: String, p: Peer, cx: &mut Context<Self>) -> impl IntoElement {
-        let who = if p.hostname.is_empty() { String::new() } else { format!("{}@{}", p.username, p.hostname) };
+        let who = match (p.hostname.is_empty(), p.username.is_empty() || self.core.cfg().flag("hide-username-on-card")) {
+            (true, _) => String::new(),
+            (false, true) => p.hostname.clone(),
+            (false, false) => format!("{}@{}", p.username, p.hostname),
+        };
         let all_tags = self.tag_order();
         let (cid, mid) = (id.clone(), id.clone());
         div()
@@ -1825,7 +1863,7 @@ impl MainWindow {
                             .pl(px(12.))
                             .flex()
                             .flex_col()
-                            .children(self.update_banner(t, cx))
+                            .children(self.update_banner(t, cx).filter(|_| !self.core.cfg().flag("hide-help-cards")))
                             .child(div().mt(px(22.)).child(self.connect_box(t, cx)))
                             .child(div().mt(px(12.)).mr(px(12.)).h(px(1.)).bg(c(t.border)))
                             .child(self.peer_section(t, cx)),
@@ -1852,7 +1890,15 @@ impl MainWindow {
 
     fn settings(&mut self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut nav = div().w(px(200.)).flex_none().h_full().bg(c(t.pane)).pt_3().px(px(12.)).flex().flex_col().gap(px(2.));
+        if section_hidden(&self.core.cfg(), self.section) {
+            if let Some(f) = SECTIONS.iter().find(|x| !section_hidden(&self.core.cfg(), x.0)) {
+                self.section = f.0;
+            }
+        }
         for (n, (s, ic, label)) in SECTIONS.into_iter().enumerate() {
+            if section_hidden(&self.core.cfg(), s) {
+                continue;
+            }
             let sel = self.section == s;
             nav = nav.child(
                 div()
@@ -1953,6 +1999,13 @@ impl MainWindow {
             }
             if let Some(v) = m.allow_privacy {
                 card = card.child(row(tr("Privacy mode"), if v { tr("Allowed").into() } else { tr("Not allowed").into() }));
+            }
+            // RustDesk option keys from the custom client or the strategy
+            // (passwords not shown).
+            let fixed = cfg.fixed_options();
+            if !fixed.is_empty() {
+                let list: Vec<String> = fixed.iter().map(|(k, v)| if k.contains("password") { format!("{k} = ••••") } else { format!("{k} = {v}") }).collect();
+                card = card.child(row(tr("Other settings"), list.join(", ")));
             }
             if locked {
                 card = card.child(row(tr("Settings"), tr("Locked").into()));
@@ -2058,7 +2111,9 @@ impl MainWindow {
                         d.child(muted(tr("Another Tether process (the service or `tether host`) is sharing this computer right now, so this window only connects to others.").into()))
                     })
                     .when(cfg.permanent.is_none(), |d| d.child(muted(tr("Set a permanent password (Security) to connect when nobody is here.").into())));
-                body = body.child(svc);
+                if !cfg.flag("disable-installation") {
+                    body = body.child(svc);
+                }
                 body = body.child(
                     Self::card(t, tr("Remote windows")).child(
                         checkbox(t, "new-window", tr("Open each session in a new window instead of a tab"), cfg.new_window)
@@ -2220,7 +2275,7 @@ impl MainWindow {
                     );
                 let pw = if cfg.permanent_managed {
                     pw_managed
-                } else if locked {
+                } else if locked || cfg.flag("disable-change-permanent-password") {
                     pw_locked
                 } else {
                     pw
@@ -2517,7 +2572,7 @@ impl MainWindow {
                                 }))),
                         )
                 };
-                body = body.child(approve).child(verify).child(pw).child(otp).child(tfa).child(sessions).child(wl).child(defpw).child(pin);
+                body = body.child(approve).child(verify).child(pw).child(otp).child(tfa).child(sessions).child(wl).child(defpw).when(!cfg.flag("disable-unlock-pin"), |b| b.child(pin));
             }
             Section::Network => {
                 let card = Self::card(t, tr("ID / Relay server"))
@@ -2618,7 +2673,7 @@ impl MainWindow {
                                 }
                             }))),
                     );
-                body = body.child(card).child(lan).child(proxy);
+                body = body.when(!cfg.flag("hide-server-settings"), |b| b.child(card)).child(lan).when(!cfg.flag("hide-proxy-settings"), |b| b.child(proxy));
             }
             Section::Display => {
                 let mut card = Self::card(t, tr("Default image quality"));
@@ -2692,10 +2747,15 @@ impl MainWindow {
                             .font_family(MONO)
                             .child(id.as_deref().map(tether_proto::id::pretty).unwrap_or_else(|| "...".into())),
                     )
-                    .child(muted(tr("Pick an easier ID to remember: 6 to 16 letters, digits, - or _.").into()))
-                    .child(div().flex().justify_end().child(button(t, "change-id", tr("Change ID"), Btn::Outline).disabled(!online).on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.open_change_id(window, cx)),
-                    )));
+                    .when(!cfg.flag("disable-change-id"), |d| {
+                        d.child(muted(tr("Pick an easier ID to remember: 6 to 16 letters, digits, - or _.").into())).child(
+                            div().flex().justify_end().child(
+                                button(t, "change-id", tr("Change ID"), Btn::Outline)
+                                    .disabled(!online)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_change_id(window, cx))),
+                            ),
+                        )
+                    });
                 body = body.child(card).child(id_card);
             }
             Section::About => {
@@ -2903,6 +2963,9 @@ impl MainWindow {
                 let need_code = self.need_code;
                 let email = self.email_to.clone();
                 let sso: Vec<_> = self.sso_buttons.clone();
+                // A custom client may allow single sign-on only.
+                let pw_login = !self.core.cfg().flag("hide-account-password-login");
+                let no_way = !pw_login && sso.is_empty();
                 Some(dialog(
                     t,
                     tr("Log in"),
@@ -2911,10 +2974,11 @@ impl MainWindow {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(self.login_user.clone())
-                        .child(self.login_pw.clone())
-                        .child(self.login_code.clone())
-                        .child(
+                        .when(no_way, |d| {
+                            d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child(tr("This app logs in with single sign-on only, and the server has none set up.")))
+                        })
+                        .when(pw_login, |d| d.child(self.login_user.clone()).child(self.login_pw.clone()).child(self.login_code.clone()))
+                        .when(pw_login, |d| d.child(
                             div()
                                 .text_size(px(font::BODY_SMALL))
                                 .text_color(c(t.muted))
@@ -2925,10 +2989,10 @@ impl MainWindow {
                                 } else {
                                     tr("Only if two-step verification is on (or the server emails you a code). A recovery code works too.").to_string()
                                 }),
-                        )
+                        ))
                         .when_some(err, |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e)))
                         .when(!sso.is_empty(), |d| {
-                            d.child(
+                            d.when(pw_login, |d| d.child(
                                 div()
                                     .flex()
                                     .items_center()
@@ -2938,7 +3002,7 @@ impl MainWindow {
                                     .child(div().flex_1().h(px(1.)).bg(c(t.border)))
                                     .child(tr("or"))
                                     .child(div().flex_1().h(px(1.)).bg(c(t.border))),
-                            )
+                            ))
                             .children(sso.into_iter().enumerate().map(|(i, b)| {
                                 let id = b.id.clone();
                                 div().flex().flex_col().child(
@@ -2948,11 +3012,13 @@ impl MainWindow {
                                 )
                             }))
                         }),
-                    div().flex().child(Self::cancel_btn(t, "login-cancel", cx)).child(
-                        button(t, "login-ok", if busy { tr("Logging in…") } else { tr("Log in") }, Btn::Primary)
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.finish_login(cx))),
-                    ),
+                    div().flex().child(Self::cancel_btn(t, "login-cancel", cx)).when(pw_login, |d| {
+                        d.child(
+                            button(t, "login-ok", if busy { tr("Logging in…") } else { tr("Log in") }, Btn::Primary)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.finish_login(cx))),
+                        )
+                    }),
                 ))
             }
             Dialog::ChangeId => {
