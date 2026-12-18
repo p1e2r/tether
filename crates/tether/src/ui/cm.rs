@@ -6,7 +6,7 @@ use super::{
     theme::{Theme, c, font, shape, theme},
     widgets::{Btn, Submit, TextField, button, icon, icon_filled, indicator},
 };
-use crate::core::{ChatLine, CoreRef};
+use crate::core::{Call, ChatLine, CoreRef};
 use gpui::{
     ClickEvent, Context, Div, Entity, FontWeight, Render, SharedString, Window, div, prelude::*, px,
 };
@@ -37,6 +37,7 @@ struct Item {
     privacy: bool,
     /// Recorded by the controller, by this computer.
     recording: (bool, bool),
+    call: Call,
 }
 
 impl CmWindow {
@@ -81,6 +82,7 @@ impl CmWindow {
                 chat: vec![],
                 privacy: false,
                 recording: (false, false),
+                call: Call::None,
             })
             .collect();
         v.extend(st.incoming.iter().map(|i| Item {
@@ -95,6 +97,7 @@ impl CmWindow {
             chat: i.chat.clone(),
             privacy: i.privacy,
             recording: (i.recording, i.host_recording),
+            call: i.call,
         }));
         v
     }
@@ -377,6 +380,36 @@ impl Render for CmWindow {
                 .child(self.perm_grid(it, t, cx));
             if it.allowed.chat() {
                 body = body.child(self.chat_view(it, t));
+            }
+            // A voice call: answer or decline it, or hang up.
+            if it.call != Call::None {
+                let (s1, s2) = (session.clone(), session.clone());
+                let ringing = it.call == Call::Ringing;
+                let mut row = div()
+                    .mx_4()
+                    .mb_2()
+                    .p_2()
+                    .rounded(px(12.))
+                    .bg(c(t.pane))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(icon("phone", 18., t.accent))
+                    .child(div().flex_1().min_w(px(120.)).text_size(px(13.)).child(if ringing { "Wants a voice call" } else { "Voice call" }));
+                if ringing {
+                    row = row.child(button(t, "cm-call-answer", "Answer", Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.core.incoming_call(&s1, true);
+                        cx.notify();
+                    })));
+                }
+                row = row.child(button(t, "cm-call-end", if ringing { "Decline" } else { "Hang up" }, Btn::Danger).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.core.incoming_call(&s2, false);
+                        cx.notify();
+                    },
+                )));
+                body = body.child(row);
             }
             actions = div().flex().child(div().flex_1().child(
                 button(t, "cm-disconnect", "Disconnect", Btn::Danger).w_full().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

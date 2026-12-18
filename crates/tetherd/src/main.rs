@@ -13,10 +13,12 @@
 
 mod access;
 mod actions;
+mod adminroles;
 mod api;
 mod assign;
 mod auth;
 mod db;
+mod geo;
 mod idp;
 mod login;
 mod policy;
@@ -56,6 +58,8 @@ pub struct AppState {
     pub relay: Arc<relay::Relay>,
     /// Relay nodes' health (distributed relays).
     pub relays: relays::Registry,
+    /// The location database, for choosing the nearest relay.
+    pub geo: geo::Geo,
     /// Failed logins, per user and per IP address.
     pub limiter: auth::Limiter,
     /// Small rate limits (ID changes, audit events, token creation).
@@ -111,6 +115,7 @@ pub fn test_state() -> Shared {
         hub: rendezvous::Hub::default(),
         relay: Arc::new(relay::Relay::default()),
         relays: relays::Registry::default(),
+        geo: geo::Geo::default(),
         limiter: auth::Limiter::default(),
         throttle: auth::Throttle::default(),
         idp: idp::Runtime::default(),
@@ -240,12 +245,14 @@ async fn main() -> anyhow::Result<()> {
     }
     let bind = cfg.bind;
     let provision_key = custom::load_key(&cfg.data_dir)?;
+    let geo = geo::Geo::open(geo::Geo::path_for(&cfg.data_dir));
     let st: Shared = Arc::new(AppState {
         cfg,
         db,
         hub: rendezvous::Hub::default(),
         relay: Arc::new(relay::Relay::default()),
         relays: relays::Registry::default(),
+        geo,
         limiter: auth::Limiter::default(),
         throttle: auth::Throttle::default(),
         idp: idp::Runtime::default(),
@@ -262,6 +269,15 @@ async fn main() -> anyhow::Result<()> {
             if n > 0 {
                 info!("log retention: removed {n} old audit entries");
             }
+        }
+    });
+    let watcher = st.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+        every.tick().await;
+        loop {
+            every.tick().await;
+            watcher.geo.reload_if_changed();
         }
     });
     let app = Router::new()

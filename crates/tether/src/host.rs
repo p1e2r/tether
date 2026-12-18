@@ -116,8 +116,24 @@ async fn serve(
     let pw_allowed = accept != Accept::Click;
     // Asking alone (no password) is only for the modes that allow a click.
     let ask_allowed = accept != Accept::Password && can_ask;
-    e.tx.send(&Msg::Challenge { salt: cfg.salt.clone(), password: pw_allowed, approval: ask_allowed }).await?;
+    // After "Switch sides" here, the other computer connects back with a
+    // one-time token instead of a password.
+    let switching = {
+        let mut st = core.state.lock().unwrap();
+        st.switch_tokens.retain(|t| t.at.elapsed() < Duration::from_secs(crate::core::SWITCH_SECONDS));
+        st.switch_tokens.iter().any(|t| t.from.is_none() || t.from == from_id)
+    };
+    e.tx.send(&Msg::Challenge { salt: cfg.salt.clone(), password: pw_allowed || switching, approval: ask_allowed }).await?;
     let hash = e.handshake_hash;
+    let switch_check = |p: &[u8]| {
+        let mut st = core.state.lock().unwrap();
+        let found = st.switch_tokens.iter().position(|t| {
+            (t.from.is_none() || t.from == from_id)
+                && crypto::ct_eq(p, &crypto::password_proof(&crypto::password_verifier(&cfg.salt, &t.token), &hash))
+        });
+        // Good for one session only.
+        found.map(|i| st.switch_tokens.remove(i)).is_some()
+    };
     let check = |p: &[u8]| {
         let otp = core.state.lock().unwrap().otp.clone();
         let otp_ok = !otp.is_empty()
@@ -175,6 +191,10 @@ async fn serve(
             }
             m = e.rx.recv() => {
                 let Ok(Some(Msg::Auth { proof, ask_approval })) = m else { break false };
+                if switching && proof.as_deref().is_some_and(|p| switch_check(p)) {
+                    info!("{who} connected back after switching sides");
+                    break true;
+                }
                 if let Some(p) = proof.filter(|_| pw_allowed) {
                     if check(&p) {
                         if !notify {
@@ -257,6 +277,7 @@ async fn serve(
             privacy: false,
             recording: false,
             host_recording: false,
+            call: Default::default(),
         });
     }
     core.changed();
@@ -321,6 +342,9 @@ async fn serve(
     let mut want_audio = false;
     let mut audio_seq = 0u32;
     let mut privacy_on: Option<privacy::Guard> = None;
+    // A voice call: this microphone out, the controller's voice played here.
+    let (voice_tx, mut voice_rx) = mpsc::channel::<Vec<u8>>(32);
+    let mut voice: Option<audio::Voice> = None;
     // Results of actions run on a blocking thread.
     let (act_tx, mut act_rx) = mpsc::unbounded_channel::<(RemoteAction, Option<String>)>();
     macro_rules! update_audio {
@@ -350,7 +374,34 @@ async fn serve(
         loop {
             tokio::select! {
                 _ = cancel.notified() => break,
-                Some(m) = peer_rx.recv() => tx.send(&m).await?,
+                Some(mut m) = peer_rx.recv() => {
+                    // The person here answered or ended a voice call.
+                    if let Msg::VoiceState { on, .. } = m {
+                        if on && voice.is_none() {
+                            let t = voice_tx.clone();
+                            match tokio::task::spawn_blocking(move || audio::Voice::start(t)).await? {
+                                Ok((v, why)) => {
+                                    if let Some(w) = why {
+                                        info!("voice call with {who} without this microphone: {w}");
+                                    }
+                                    voice = Some(v);
+                                    flag(&|i| i.call = crate::core::Call::On);
+                                    audit(AuditEvent::Action { session: session.to_string(), action: "voice_call".into(), error: None });
+                                    info!("voice call with {who}");
+                                }
+                                Err(err) => {
+                                    flag(&|i| i.call = crate::core::Call::None);
+                                    m = Msg::VoiceState { on: false, error: Some(format!("the other computer can't play sound: {err:#}")) };
+                                }
+                            }
+                        } else if !on {
+                            voice = None;
+                            flag(&|i| i.call = crate::core::Call::None);
+                        }
+                    }
+                    tx.send(&m).await?
+                }
+                Some(p) = voice_rx.recv() => if voice.is_some() { tx.send(&Msg::Voice(p)).await? },
                 Some(m) = fs_rx.recv() => {
                     if let Msg::TransferDone { xfer, error } = &m {
                         downloads.remove(xfer);
@@ -485,6 +536,54 @@ async fn serve(
                                 });
                             }
                         }
+                        Msg::SwitchSides(token) => {
+                            // The controller wants to be controlled: open a
+                            // session to it from here, with its token.
+                            let error = if !perms.input {
+                                Some("switching sides needs control of this computer")
+                            } else if !core.ui.load(Ordering::Relaxed) {
+                                Some("nobody is at the other computer to see the switched session")
+                            } else if from_id.is_none() {
+                                Some("this session came straight over the network, without an ID to connect back to")
+                            } else if token.len() < 16 || token.len() > 128 {
+                                Some("that switch request isn't valid")
+                            } else {
+                                None
+                            };
+                            match error {
+                                Some(e) => tx.send(&Msg::ActionDone { action: RemoteAction::SwitchSides, error: Some(e.into()) }).await?,
+                                None => {
+                                    info!("{who} asks to switch sides");
+                                    audit(AuditEvent::Action { session: session.to_string(), action: "switch_sides".into(), error: None });
+                                    core.state.lock().unwrap().switch_out.push((from_id.clone().unwrap_or_default(), token));
+                                    core.changed();
+                                }
+                            }
+                        }
+                        Msg::VoiceCall(true) => {
+                            let error = if !perms.audio || kind != SessionKind::Control {
+                                Some("voice calls aren't allowed in this session")
+                            } else if !core.ui.load(Ordering::Relaxed) {
+                                Some("nobody is at that computer to answer")
+                            } else {
+                                None
+                            };
+                            match error {
+                                Some(e) => tx.send(&Msg::VoiceState { on: false, error: Some(e.into()) }).await?,
+                                None if voice.is_none() => {
+                                    info!("{who} asks for a voice call");
+                                    flag(&|i| i.call = crate::core::Call::Ringing);
+                                }
+                                None => {}
+                            }
+                        }
+                        Msg::VoiceCall(false) => {
+                            if voice.take().is_some() {
+                                info!("{who} ended the voice call");
+                            }
+                            flag(&|i| i.call = crate::core::Call::None);
+                        }
+                        Msg::Voice(d) => if let Some(v) = &voice { v.push(d) },
                         Msg::AudioOn(on) => {
                             want_audio = on;
                             if on {

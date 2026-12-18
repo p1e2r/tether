@@ -41,6 +41,9 @@ pub struct Strategy {
     /// Only these addresses and ranges may connect (empty list: everyone).
     #[serde(default)]
     pub ip_whitelist: Option<Vec<String>>,
+    /// Ask the controller for a note when its session ends.
+    #[serde(default)]
+    pub ask_for_note: Option<bool>,
 }
 
 impl Strategy {
@@ -53,7 +56,7 @@ impl Strategy {
     pub fn merge(&self, top: &Strategy) -> Strategy {
         macro_rules! m { ($($f:ident),*) => { Strategy { $($f: top.$f.clone().or_else(|| self.$f.clone()),)* } } }
         m!(name, allow_incoming, accept_mode, perms, permanent_password, otp_length, require_login,
-           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, allow_privacy, ip_whitelist)
+           allow_direct, always_notify, lock_settings, record_incoming, max_quality, max_fps, allow_privacy, ip_whitelist, ask_for_note)
     }
 }
 
@@ -81,6 +84,9 @@ pub enum AuditEvent {
     /// or turned privacy mode on or off (`action`: lock, restart,
     /// ctrl_alt_del, privacy_on, privacy_off; `error` if it failed).
     Action { session: String, action: String, error: Option<String> },
+    /// The controller's note on a relay session it ran (sent by the
+    /// controller, during or after the session).
+    Note { session: String, note: String },
 }
 
 /// Device -> server.

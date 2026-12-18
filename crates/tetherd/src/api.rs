@@ -7,9 +7,10 @@
 use crate::{
     access::{ShareTo, Target},
     actions::{self, Actor},
+    adminroles::{self, On, Perm},
     policy,
     auth,
-    db::{AuditFilter, Role, Scope, TokenKind, User},
+    db::{AuditFilter, Scope, TokenKind, User},
     login, Shared,
 };
 use axum::{
@@ -61,6 +62,9 @@ pub fn routes() -> Router<Shared> {
         .route("/api/relays/builtin", post(relay_builtin))
         .route("/api/relays/{id}", get(relay_get).post(relay_update).delete(relay_delete))
         .route("/api/relays/{id}/key", post(relay_key))
+        .route("/api/admin-roles", get(admin_roles).post(create_admin_role))
+        .route("/api/admin-roles/{id}", get(admin_role).post(update_admin_role).delete(delete_admin_role))
+        .route("/api/admin-roles/{id}/members", post(admin_role_members))
         .route("/api/custom-clients", get(cc_list).post(cc_create))
         .route("/api/custom-clients/{id}", get(cc_get).post(cc_update).delete(cc_delete))
         .route("/api/custom-clients/{id}/provision", get(cc_provision))
@@ -192,13 +196,9 @@ fn device_json(d: &crate::db::Device, accounts: &std::collections::HashMap<Strin
 }
 
 async fn devices(State(st): State<Shared>, u: ApiUser) -> Response {
-    match st.db.devices(&Scope::of(&u.user)) {
-        Ok(list) => {
-            let acc = st.hub.online_accounts();
-            Json(Value::Array(list.iter().map(|d| device_json(d, &acc)).collect())).into_response()
-        }
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
+    let list = adminroles::visible_devices(&st, &u.user);
+    let acc = st.hub.online_accounts();
+    Json(Value::Array(list.iter().map(|d| device_json(d, &acc)).collect())).into_response()
 }
 
 async fn device(State(st): State<Shared>, u: ApiUser, Path(id): Path<String>) -> Response {
@@ -269,22 +269,20 @@ async fn delete_device(State(st): State<Shared>, u: ApiUser, Path(id): Path<Stri
 }
 
 async fn users(State(st): State<Shared>, u: ApiUser) -> Response {
-    if u.user.role != Role::Admin {
-        return err(StatusCode::FORBIDDEN, "Only admins can list users");
+    if let Err(r) = need_any(&st, &u, &[Perm::UsersView]) {
+        return r;
     }
-    match st.db.users() {
-        Ok(list) => Json(
-            list.iter()
-                .map(|x| {
-                    let mut v = serde_json::to_value(x).unwrap_or_default();
-                    v["two_step"] = json!(x.has_2fa());
-                    v
-                })
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
+    let list = adminroles::visible_users(&st, &u.user);
+    Json(
+        list.iter()
+            .map(|x| {
+                let mut v = serde_json::to_value(x).unwrap_or_default();
+                v["two_step"] = json!(x.has_2fa());
+                v
+            })
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
 }
 
 /// Running sessions the token's user may see.
@@ -329,7 +327,7 @@ async fn audit(State(st): State<Shared>, u: ApiUser, Query(q): Query<AuditQuery>
         limit: q.limit.unwrap_or(100).min(1000),
         offset: q.offset.unwrap_or(0),
     };
-    match st.db.audit_rows(&Scope::of(&u.user), &f) {
+    match st.db.audit_rows(&adminroles::audit_scope(&st, &u.user), &f) {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -342,6 +340,16 @@ fn admin_only(u: &ApiUser) -> Result<(), Response> {
         Ok(())
     } else {
         Err(err(StatusCode::FORBIDDEN, "Only admins can do that"))
+    }
+}
+
+/// Full admins, or an admin role with any of `perms` (a read: view or edit).
+fn need_any(st: &Shared, u: &ApiUser, perms: &[Perm]) -> Result<(), Response> {
+    let g = adminroles::Grants::of(st, &u.user);
+    if perms.iter().any(|p| g.can(*p, On::Any)) {
+        Ok(())
+    } else {
+        Err(err(StatusCode::FORBIDDEN, adminroles::denied(perms[0])))
     }
 }
 
@@ -394,13 +402,9 @@ async fn update_user(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, 
             return refused(m);
         }
     }
-    if let Err(r) = admin_only(&u) {
-        return r;
-    }
-    match st.db.user(id) {
-        Ok(Some(x)) => Json(x).into_response(),
-        Ok(None) => err(StatusCode::NOT_FOUND, "No such user"),
-        Err(e) => internal_err(e),
+    match actions::target_for(&st, &u.actor(), id, Perm::UsersView) {
+        Ok(x) => Json(x).into_response(),
+        Err(m) => refused(m),
     }
 }
 
@@ -418,11 +422,12 @@ struct GroupBody {
     strategy: Option<Option<i64>>,
 }
 
-fn group_json(st: &Shared, device: bool, id: i64) -> Response {
+/// A group with its members, as far as the caller may see them.
+fn group_json(st: &Shared, viewer: &User, device: bool, id: i64) -> Response {
     if device {
         match st.db.device_group(id) {
             Ok(Some(g)) => {
-                let members: Vec<String> = st.db.devices(&Scope::All).unwrap_or_default().into_iter().filter(|d| d.group.unwrap_or(-1) == id || (g.builtin && d.group.is_none())).map(|d| d.id).collect();
+                let members: Vec<String> = adminroles::visible_devices(st, viewer).into_iter().filter(|d| d.group.unwrap_or(-1) == id || (g.builtin && d.group.is_none())).map(|d| d.id).collect();
                 let mut v = serde_json::to_value(&g).unwrap_or_default();
                 v["members"] = json!(members);
                 Json(v).into_response()
@@ -433,7 +438,7 @@ fn group_json(st: &Shared, device: bool, id: i64) -> Response {
     } else {
         match st.db.user_group(id) {
             Ok(Some(g)) => {
-                let members: Vec<String> = st.db.users().unwrap_or_default().into_iter().filter(|u| u.group.unwrap_or(-1) == id || (g.builtin && u.group.is_none())).map(|u| u.name).collect();
+                let members: Vec<String> = adminroles::visible_users(st, viewer).into_iter().filter(|u| u.group.unwrap_or(-1) == id || (g.builtin && u.group.is_none())).map(|u| u.name).collect();
                 let mut v = serde_json::to_value(&g).unwrap_or_default();
                 v["members"] = json!(members);
                 Json(v).into_response()
@@ -465,8 +470,16 @@ fn apply_group(st: &Shared, a: &Actor, device: bool, id: i64, b: &GroupBody) -> 
     Ok(())
 }
 
+fn group_read(st: &Shared, u: &ApiUser, device: bool) -> Result<(), Response> {
+    if device {
+        need_any(st, u, &[Perm::DeviceGroupsView, Perm::DeviceGroupsEdit, Perm::DeviceGroupsChangeStrategy])
+    } else {
+        need_any(st, u, &[Perm::UserGroupsView, Perm::UserGroupsEdit])
+    }
+}
+
 async fn list_groups(st: Shared, u: ApiUser, device: bool) -> Response {
-    if let Err(r) = admin_only(&u) {
+    if let Err(r) = group_read(&st, &u, device) {
         return r;
     }
     if device {
@@ -484,16 +497,16 @@ async fn create_group(st: Shared, u: ApiUser, device: bool, b: GroupBody) -> Res
         Ok(id)
     })();
     match r {
-        Ok(id) => group_json(&st, device, id),
+        Ok(id) => group_json(&st, &u.user, device, id),
         Err(m) => refused(m),
     }
 }
 
 async fn get_group(st: Shared, u: ApiUser, device: bool, id: i64) -> Response {
-    if let Err(r) = admin_only(&u) {
+    if let Err(r) = group_read(&st, &u, device) {
         return r;
     }
-    group_json(&st, device, id)
+    group_json(&st, &u.user, device, id)
 }
 
 async fn update_group(st: Shared, u: ApiUser, device: bool, id: i64, b: GroupBody) -> Response {
@@ -598,15 +611,17 @@ fn perms_from(base: tether_proto::msg::Permissions, m: &std::collections::BTreeM
     Ok(p)
 }
 
+const ROLES_READ: &[Perm] = &[Perm::ControlRolesView, Perm::ControlRolesEdit];
+
 async fn roles(State(st): State<Shared>, u: ApiUser) -> Response {
-    if let Err(r) = admin_only(&u) {
+    if let Err(r) = need_any(&st, &u, ROLES_READ) {
         return r;
     }
     st.db.roles().map(|v| Json(v).into_response()).unwrap_or_else(internal_err)
 }
 
 async fn role(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
-    if let Err(r) = admin_only(&u) {
+    if let Err(r) = need_any(&st, &u, ROLES_READ) {
         return r;
     }
     done(policy::role(&st, id))
@@ -622,7 +637,7 @@ async fn create_role(State(st): State<Shared>, u: ApiUser, Json(b): Json<RoleBod
 
 async fn update_role(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<RoleBody>) -> Response {
     let r = (|| {
-        admin_only(&u).map_err(|_| "Only admins can do that".to_string())?;
+        adminroles::need(&st, &u.user, Perm::ControlRolesEdit, On::Any)?;
         let old = policy::role(&st, id)?;
         let p = perms_from(old.perms, &b.perms)?;
         policy::update_role(&st, &u.actor(), id, b.name.as_deref().unwrap_or(&old.name), p)
@@ -641,7 +656,7 @@ async fn delete_role(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) 
 }
 
 async fn rules(State(st): State<Shared>, u: ApiUser) -> Response {
-    if let Err(r) = admin_only(&u) {
+    if let Err(r) = need_any(&st, &u, &[Perm::UserGroupsView, Perm::UserGroupsEdit]) {
         return r;
     }
     st.db.rules().map(|v| Json(v).into_response()).unwrap_or_else(internal_err)
@@ -704,8 +719,10 @@ struct StrategyBody {
     enabled: Option<bool>,
 }
 
+const STRATEGIES_READ: &[Perm] = &[Perm::StrategiesView, Perm::StrategiesEdit];
+
 async fn strategies(State(st): State<Shared>, u: ApiUser) -> Response {
-    if let Err(r) = admin_only(&u) {
+    if let Err(r) = need_any(&st, &u, STRATEGIES_READ) {
         return r;
     }
     match st.db.strategies() {
@@ -715,7 +732,7 @@ async fn strategies(State(st): State<Shared>, u: ApiUser) -> Response {
 }
 
 async fn strategy(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
-    if let Err(r) = admin_only(&u) {
+    if let Err(r) = need_any(&st, &u, STRATEGIES_READ) {
         return r;
     }
     match policy::strategy(&st, id) {
@@ -734,7 +751,7 @@ async fn create_strategy(State(st): State<Shared>, u: ApiUser, Json(b): Json<Str
 
 async fn update_strategy(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<StrategyBody>) -> Response {
     let r = (|| {
-        admin_only(&u).map_err(|_| "Only admins can do that".to_string())?;
+        adminroles::need(&st, &u.user, Perm::StrategiesEdit, On::Any)?;
         let old = policy::strategy(&st, id)?;
         let (s, keep) = match &b.settings {
             Some(v) => strategy_from(v)?,
@@ -769,7 +786,7 @@ async fn delete_strategy(State(st): State<Shared>, u: ApiUser, Path(id): Path<i6
 }
 
 async fn default_strategy(State(st): State<Shared>, u: ApiUser) -> Response {
-    if let Err(r) = admin_only(&u) {
+    if let Err(r) = need_any(&st, &u, STRATEGIES_READ) {
         return r;
     }
     st.db.default_strategy().map(|v| Json(json!({ "strategy": v })).into_response()).unwrap_or_else(internal_err)
@@ -947,7 +964,8 @@ struct RelayPatch {
     name: Option<String>,
     url: Option<String>,
     region: Option<String>,
-    networks: Option<String>,
+    /// Geo override, `lat, lon` (empty: look the address up).
+    geo: Option<String>,
     enabled: Option<bool>,
 }
 
@@ -961,7 +979,7 @@ async fn relay_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>,
         name: b.name.unwrap_or(old.name),
         url: b.url.unwrap_or(old.url),
         region: b.region.unwrap_or(old.region),
-        networks: b.networks.unwrap_or(old.networks),
+        geo: b.geo.unwrap_or(old.geo),
         enabled: b.enabled,
     };
     match crate::relays::edit(&st, &u.actor(), id, &i) {
@@ -998,8 +1016,10 @@ async fn relay_builtin(State(st): State<Shared>, u: ApiUser, Json(b): Json<PoolB
 
 // --- custom clients -------------------------------------------------------------------
 
+const CLIENTS_READ: &[Perm] = &[Perm::CustomClientsView, Perm::CustomClientsEdit];
+
 async fn cc_list(State(st): State<Shared>, u: ApiUser) -> Response {
-    if let Err(r) = admin_only(&u) {
+    if let Err(r) = need_any(&st, &u, CLIENTS_READ) {
         return r;
     }
     let v: Vec<Value> = st.db.custom_clients().unwrap_or_default().iter().map(|c| crate::custom::client_json(&st, c)).collect();
@@ -1007,7 +1027,7 @@ async fn cc_list(State(st): State<Shared>, u: ApiUser) -> Response {
 }
 
 fn cc_load(st: &Shared, u: &ApiUser, id: i64) -> Result<crate::custom::CustomClient, Response> {
-    admin_only(u)?;
+    need_any(st, u, CLIENTS_READ)?;
     match st.db.custom_client(id) {
         Ok(Some(c)) => Ok(c),
         Ok(None) => Err(err(StatusCode::NOT_FOUND, "No such custom client")),
@@ -1064,5 +1084,215 @@ async fn cc_download(State(st): State<Shared>, u: ApiUser, Path((id, os)): Path<
     match crate::custom::download(&st, &u.actor(), id, t) {
         Ok((name, bytes)) => crate::web::attachment(&name, bytes),
         Err(m) => refused(m),
+    }
+}
+
+// --- round 8: admin roles (full admins only) ------------------------------------------
+
+/// A permission given by name (`users.view`) or by RustDesk's number (257).
+fn perm_of(v: &Value) -> actions::Res<Perm> {
+    let p = match v {
+        Value::Number(n) => n.as_u64().and_then(|n| u16::try_from(n).ok()).and_then(Perm::from_id),
+        Value::String(s) => Perm::from_name(s),
+        _ => None,
+    };
+    p.ok_or_else(|| format!("Unknown permission {v}"))
+}
+
+#[derive(Deserialize, Default)]
+struct AdminRoleBody {
+    name: Option<String>,
+    /// `global`, `individual` or `group`; fixed once made.
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    note: Option<String>,
+    permissions: Option<Vec<Value>>,
+    user_groups: Option<Vec<i64>>,
+    device_groups: Option<Vec<i64>>,
+    unassigned: Option<bool>,
+}
+
+fn admin_role_json(r: &adminroles::AdminRole) -> Value {
+    let mut v = serde_json::to_value(r).unwrap_or_default();
+    v["type"] = json!(r.kind);
+    v["permission_names"] = json!(r.perm_names());
+    v
+}
+
+fn admin_role_input(b: &AdminRoleBody, old: Option<&adminroles::AdminRole>) -> actions::Res<adminroles::RoleInput> {
+    let kind = match &b.kind {
+        Some(k) => Some(adminroles::Kind::parse(k).ok_or("type is global, individual or group")?),
+        None => None,
+    };
+    let permissions = match &b.permissions {
+        Some(list) => list.iter().map(perm_of).collect::<actions::Res<Vec<_>>>()?,
+        None => old.map(|o| o.permissions.iter().filter_map(|i| Perm::from_id(*i)).collect()).unwrap_or_default(),
+    };
+    Ok(adminroles::RoleInput {
+        name: b.name.clone().or_else(|| old.map(|o| o.name.clone())).unwrap_or_default(),
+        kind,
+        note: b.note.clone().or_else(|| old.map(|o| o.note.clone())).unwrap_or_default(),
+        permissions,
+        unassigned: b.unassigned.or(old.map(|o| o.unassigned)).unwrap_or(false),
+        user_groups: b.user_groups.clone().or_else(|| old.map(|o| o.user_groups.clone())).unwrap_or_default(),
+        device_groups: b.device_groups.clone().or_else(|| old.map(|o| o.device_groups.clone())).unwrap_or_default(),
+    })
+}
+
+async fn admin_roles(State(st): State<Shared>, u: ApiUser) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    match st.db.admin_roles() {
+        Ok(v) => Json(v.iter().map(admin_role_json).collect::<Vec<_>>()).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn admin_role(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    if let Err(r) = admin_only(&u) {
+        return r;
+    }
+    match adminroles::role(&st, id) {
+        Ok(r) => Json(admin_role_json(&r)).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+async fn create_admin_role(State(st): State<Shared>, u: ApiUser, Json(b): Json<AdminRoleBody>) -> Response {
+    let r = admin_role_input(&b, None).and_then(|i| adminroles::create(&st, &u.actor(), &i));
+    match r {
+        Ok(id) => admin_role(State(st), u, Path(id)).await,
+        Err(m) => refused(m),
+    }
+}
+
+async fn update_admin_role(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<AdminRoleBody>) -> Response {
+    let r = (|| {
+        u.actor().admin()?;
+        let old = adminroles::role(&st, id)?;
+        let i = admin_role_input(&b, Some(&old))?;
+        adminroles::update(&st, &u.actor(), id, &i)
+    })();
+    match r {
+        Ok(()) => admin_role(State(st), u, Path(id)).await,
+        Err(m) => refused(m),
+    }
+}
+
+async fn delete_admin_role(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match adminroles::delete(&st, &u.actor(), id) {
+        Ok(()) => Json(json!({ "deleted": id })).into_response(),
+        Err(m) => refused(m),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RoleMembers {
+    /// User ids or names.
+    #[serde(default)]
+    add: Vec<Value>,
+    #[serde(default)]
+    remove: Vec<Value>,
+}
+
+async fn admin_role_members(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<RoleMembers>) -> Response {
+    let user_of = |v: &Value| -> actions::Res<i64> {
+        let found = match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(name) => st.db.user_by_name(name).ok().flatten().map(|x| x.id),
+            _ => None,
+        };
+        found.ok_or_else(|| format!("No such user: {v}"))
+    };
+    let r = (|| {
+        for v in &b.add {
+            adminroles::set_member(&st, &u.actor(), id, user_of(v)?, true)?;
+        }
+        for v in &b.remove {
+            adminroles::set_member(&st, &u.actor(), id, user_of(v)?, false)?;
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => admin_role(State(st), u, Path(id)).await,
+        Err(m) => refused(m),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Role;
+
+    /// A real HTTP round trip: an admin makes a group role over the API, and
+    /// a user holding it sees exactly the users it covers.
+    #[tokio::test]
+    async fn admin_roles_over_http() {
+        let st = crate::test_state();
+        let mk = |name: &str, role: Role| st.db.create_user(name, &auth::hash_password(&auth::random_password()), role, false).unwrap();
+        let (boss, ana, bob, _cy) = (mk("boss", Role::Admin), mk("ana", Role::User), mk("bob", Role::User), mk("cy", Role::User));
+        let token = |user: i64, scopes: Option<&str>| {
+            let (t, h) = auth::new_token(auth::API_PREFIX);
+            let id = st.db.create_token(user, TokenKind::Api, "test", &h, "", None, None).unwrap();
+            if scopes.is_some() {
+                st.db.set_token_scopes(id, scopes).unwrap();
+            }
+            t
+        };
+        let (boss_t, ana_t) = (token(boss, None), token(ana, None));
+        let (boss_users_only, boss_roles_read) = (token(boss, Some("users:r")), token(boss, Some("admin_roles:r")));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes().with_state(st.clone());
+        tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = |p: &str| format!("http://{addr}{p}");
+        let get = |p: &str, t: &str| http.get(url(p)).bearer_auth(t).send();
+        let post = |p: &str, t: &str, b: Value| http.post(url(p)).bearer_auth(t).json(&b).send();
+
+        // A user without roles can't list users, as before.
+        assert_eq!(get("/api/users", &ana_t).await.unwrap().status(), 403);
+
+        let a = Actor { user: &st.db.user(boss).unwrap().unwrap(), ip: "127.0.0.1", via: "test" };
+        let sales = policy::create_group(&st, &a, false, "Sales", "").unwrap();
+        policy::move_users(&st, &a, &[bob], sales).unwrap();
+
+        // The type decides which permissions are allowed.
+        let bad = post("/api/admin-roles", &boss_t, json!({ "name": "x", "type": "group", "permissions": ["users.change_group"] })).await.unwrap();
+        assert_eq!(bad.status(), 400);
+        let r = post("/api/admin-roles", &boss_t, json!({ "name": "Sales desk", "type": "group", "permissions": ["users.view", 264], "user_groups": [sales] })).await.unwrap();
+        assert_eq!(r.status(), 200);
+        let role: Value = r.json().await.unwrap();
+        assert_eq!(role["type"], "group");
+        assert_eq!(role["permissions"], json!([257, 264]));
+        let id = role["id"].as_i64().unwrap();
+        let r: Value = post(&format!("/api/admin-roles/{id}/members"), &boss_t, json!({ "add": ["ana"] })).await.unwrap().json().await.unwrap();
+        assert_eq!(r["members"], json!([ana]));
+
+        // Ana now sees the users in Sales, and nothing about roles themselves.
+        let users: Value = get("/api/users", &ana_t).await.unwrap().json().await.unwrap();
+        let names: Vec<&str> = users.as_array().unwrap().iter().filter_map(|u| u["name"].as_str()).collect();
+        assert_eq!(names, ["bob"]);
+        assert_eq!(get("/api/admin-roles", &ana_t).await.unwrap().status(), 403);
+        assert_eq!(post(&format!("/api/users/{bob}"), &ana_t, json!({})).await.unwrap().status(), 200);
+        assert_eq!(post(&format!("/api/users/{boss}"), &ana_t, json!({})).await.unwrap().status(), 404, "outside her role");
+
+        // Token scopes: the admin roles area, read or read and write.
+        assert_eq!(get("/api/admin-roles", &boss_users_only).await.unwrap().status(), 403);
+        assert_eq!(get("/api/admin-roles", &boss_roles_read).await.unwrap().status(), 200);
+        assert_eq!(post(&format!("/api/admin-roles/{id}"), &boss_roles_read, json!({ "note": "x" })).await.unwrap().status(), 403);
+
+        // The type can't change; deleting takes the role away.
+        assert_eq!(post(&format!("/api/admin-roles/{id}"), &boss_t, json!({ "type": "global" })).await.unwrap().status(), 400);
+        assert_eq!(http.delete(url(&format!("/api/admin-roles/{id}"))).bearer_auth(&boss_t).send().await.unwrap().status(), 200);
+        assert_eq!(get("/api/users", &ana_t).await.unwrap().status(), 403);
+
+        let audit: Value = get("/api/audit?category=console", &boss_t).await.unwrap().json().await.unwrap();
+        let acts: Vec<&str> = audit.as_array().unwrap().iter().filter_map(|r| r["action"].as_str()).collect();
+        for want in ["admin_role_create", "admin_role_member_add", "admin_role_delete"] {
+            assert!(acts.contains(&want), "{want} is in the audit log");
+        }
     }
 }

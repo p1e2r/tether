@@ -32,6 +32,42 @@ fn status(st: &Shared, r: &RelayNode) -> Markup {
     }
 }
 
+/// Where a node is, as a line under its address.
+fn place(st: &Shared, r: &RelayNode, ip: &str) -> Markup {
+    html! {
+        @match relays::locate_node(st, r, ip) {
+            Some((p, from)) => span.sub { (crate::geo::format_point(p)) " (" (from) ")" },
+            None => span.sub { "location unknown" },
+        }
+    }
+}
+
+/// The location database card.
+fn geo_card(st: &Shared, c: &Console) -> Markup {
+    let g = st.geo.status();
+    html! {
+        div.card {
+            h3 { (icon("info")) "Location database" }
+            dl.kv {
+                dt { "File" } dd.mono { (g.path) }
+                dt { "Status" } dd {
+                    @if g.loaded { span.chip.ok { span.dot.on {} "Loaded" } " " (g.kind) ", built " (datetime(g.built as i64)) }
+                    @else if let Some(e) = &g.error { span.chip.err { "Can't read it" } span.sub { (e) } }
+                    @else { span.chip.warn { "No file" } }
+                }
+            }
+            p.muted {
+                "To send sessions through the nearest relay, put MaxMind's free GeoLite2 City database (" code { "GeoLite2-City.mmdb" } ") at that path, "
+                "or set " code { "TETHER_GEOIP_FILE" } ". Sign up at maxmind.com to download it. A new file is picked up within a minute; Reload reads it now."
+            }
+            form method="post" action="/settings/relays/geo" {
+                (view::csrf(&c.csrf))
+                div.row.end { button.btn.tonal type="submit" { "Reload" } }
+            }
+        }
+    }
+}
+
 fn uptime(started: u64) -> String {
     if started == 0 {
         return "-".into();
@@ -57,9 +93,9 @@ fn form_fields(r: Option<&RelayNode>) -> Markup {
                 span.help { "A label for you; shown in the list." }
             }
             div.field {
-                label for="rw" { "Networks it serves first" }
-                input #rw type="text" name="networks" maxlength="2000" spellcheck="false" value=[r.map(|r| r.networks.as_str())] placeholder="10.20.0.0/16, 203.0.113.0/24";
-                span.help { "IP prefixes. A session goes through this relay when the computer being reached (or else the one connecting) has an address in them. Empty: only the least busy rule." }
+                label for="rw" { "Location (Geo override)" }
+                input #rw type="text" name="geo" maxlength="64" spellcheck="false" value=[r.map(|r| r.geo.as_str())] placeholder="48.8566, 2.3522";
+                span.help { "Latitude, longitude. Empty: looked up from its address in the location database." }
             }
         }
     }
@@ -107,7 +143,7 @@ fn list_body(st: &Shared, c: &Console, headers: &HeaderMap, shown: Option<Markup
             h3 { (icon("swap")) "Relay nodes" }
             p.muted {
                 "Relay nodes carry session traffic (end-to-end encrypted; a relay can't read it) closer to the computers. "
-                "Each session goes through a node whose networks hold the reached computer's address, else the connecting one's, else the least busy node. "
+                "Each session goes through the node nearest the two computers (with a location database, below), else the least busy node. "
                 "A node that stops reporting for " (relays::STALE_SECS) " seconds is skipped, and with no node online this server's own relay is used."
             }
             div.table-wrap {
@@ -121,7 +157,7 @@ fn list_body(st: &Shared, c: &Console, headers: &HeaderMap, shown: Option<Markup
                                 @let h = st.relays.health(r.id).unwrap_or_default();
                                 tr {
                                     td { a href={ "/settings/relays/" (r.id) } { (r.name) } @if !r.region.is_empty() { span.sub { (r.region) } } }
-                                    td.mono { (r.url) @if !r.networks.is_empty() { span.sub { (r.networks) } } }
+                                    td.mono { (r.url) (place(st, r, &h.ip)) }
                                     td { (status(st, r)) }
                                     td { (h.active) span.sub { (h.total) " since it started" } }
                                     td { (size(h.bytes as i64)) span.sub { "up " (uptime(h.started)) } }
@@ -164,6 +200,11 @@ fn list_body(st: &Shared, c: &Console, headers: &HeaderMap, shown: Option<Markup
                 }
                 form method="post" action="/settings/relays/builtin" {
                     (view::csrf(&c.csrf))
+                    div.field {
+                        label for="mg" { "Location (Geo override)" }
+                        input #mg type="text" name="geo" maxlength="64" spellcheck="false" value=(relays::main_geo(st).map(crate::geo::format_point).unwrap_or_default()) placeholder="48.8566, 2.3522";
+                        span.help { "Latitude, longitude, so it can be the nearest relay too. Empty: it's chosen by load only." }
+                    }
                     label.check {
                         input type="checkbox" name="pool" value="1" checked[pool];
                         span { "Also take sessions while relay nodes are online"
@@ -172,6 +213,7 @@ fn list_body(st: &Shared, c: &Console, headers: &HeaderMap, shown: Option<Markup
                     div.row.end { button.btn.tonal type="submit" { "Save" } }
                 }
             }
+            (geo_card(st, c))
             div.card {
                 h3 { (icon("add")) "Add a relay node" }
                 form method="post" action="/settings/relays" {
@@ -193,7 +235,7 @@ pub async fn list(State(st): State<Shared>, c: Console, headers: HeaderMap) -> R
 }
 
 fn input(f: &std::collections::HashMap<String, String>, enabled: Option<bool>) -> RelayInput {
-    RelayInput { name: field(f, "name").into(), url: field(f, "url").into(), region: field(f, "region").into(), networks: field(f, "networks").into(), enabled }
+    RelayInput { name: field(f, "name").into(), url: field(f, "url").into(), region: field(f, "region").into(), geo: field(f, "geo").into(), enabled }
 }
 
 pub async fn create(State(st): State<Shared>, c: Console, headers: HeaderMap, axum::Form(f): Form) -> Response {
@@ -219,8 +261,23 @@ pub async fn builtin(State(st): State<Shared>, c: Console, axum::Form(f): Form) 
     if let Err(r) = check_csrf(&c, &f) {
         return r;
     }
-    match relays::set_pool(&st, &c.actor(), checked(&f, "pool")) {
+    match relays::set_pool(&st, &c.actor(), checked(&f, "pool")).and_then(|_| relays::set_main_geo(&st, &c.actor(), field(&f, "geo"))) {
         Ok(()) => flash_to(&st, &c, true, "Saved", "/settings/relays"),
+        Err(e) => flash_to(&st, &c, false, &e, "/settings/relays"),
+    }
+}
+
+/// `POST /settings/relays/geo`: read the location database again.
+pub async fn reload_geo(State(st): State<Shared>, c: Console, axum::Form(f): Form) -> Response {
+    if let Some(r) = admins(&st, &c) {
+        return r;
+    }
+    if let Err(r) = check_csrf(&c, &f) {
+        return r;
+    }
+    match relays::reload_geo(&st, &c.actor()) {
+        Ok(g) if g.loaded => flash_to(&st, &c, true, &format!("Location database loaded ({})", g.kind), "/settings/relays"),
+        Ok(g) => flash_to(&st, &c, false, &g.error.unwrap_or_else(|| format!("No file at {}", g.path)), "/settings/relays"),
         Err(e) => flash_to(&st, &c, false, &e, "/settings/relays"),
     }
 }
@@ -249,6 +306,7 @@ pub async fn edit(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                     dt { "Status" } dd { (status(&st, &r)) }
                     dt { "Last report" } dd { (if h.last > 0 { datetime(h.last as i64) } else { "never".into() }) }
                     dt { "Reports from" } dd.mono { @if h.ip.is_empty() { "-" } @else { (h.ip) } }
+                    dt { "Location" } dd { (place(&st, &r, &h.ip)) }
                     dt { "Version" } dd { @if h.version.is_empty() { "-" } @else { (h.version) } }
                     dt { "Sessions now" } dd { (h.active) }
                     dt { "Since it started" } dd { (h.total) " sessions, " (size(h.bytes as i64)) ", up " (uptime(h.started)) }

@@ -441,8 +441,9 @@ Built (second half of round 6):
       runs only the relay and reports to the main server every 10 s with a
       heartbeat signed by its key (HMAC-SHA256). Settings › Relays and
       `/api/relays` add, edit, disable and delete nodes, show health and load,
-      and make new keys. The main server picks a relay per session (networks
-      first, then a custom client's preferred relay, then the least loaded),
+      and make new keys. The main server picks a relay per session (a custom
+      client's preferred relay, then by location since round 8, then the
+      least loaded),
       falls back to itself when no node is online, and signs relay tokens per
       node, so a node only admits sessions the main server sent it. The
       sessions page and the audit log show the relay.
@@ -515,8 +516,7 @@ Not done or not tested:
   job and the release's web step haven't run yet.
 - Relays: a node killed without warning can still be picked for up to 30 s,
   and its sessions drop (the apps reconnect, through another relay). No
-  relay-to-relay traffic or geo lookup: networks are IP prefixes you type.
-  Bandwidth limits per node aren't there.
+  relay-to-relay traffic. Bandwidth limits per node aren't there.
 - Custom clients: the macOS app isn't re-signed after the rename, so
   Gatekeeper asks once; the Windows package carries an Inno Setup script the
   admin compiles (the server doesn't build an installer); packages need the
@@ -577,6 +577,71 @@ Added from RustDesk Pro in round 7:
 
 Kept though RustDesk lacks them: the login lockout after wrong passwords
 (protects accounts), GitHub sign-in (asked for), and the CLI (tests use it).
+
+## Round 8, more RustDesk
+
+- [x] Connection notes (RustDesk Pro's "note on connection"): the app asks
+      for a note when a session you started ends (Settings › General, or a
+      strategy's "Ask for a note"), and the pencil in the toolbar adds one
+      during the session. The server stores it in the audit log next to the
+      session, only from the controller of that session. Tested live in the
+      app and with `tether connect --note`. Not possible for direct LAN
+      sessions, which the server never sees.
+- [x] View options like RustDesk's toolbar: original size (scrolls with the
+      mouse when it is bigger than the window), shrink to fit, stretch to fit;
+      the remote cursor; a quality monitor (fps, speed, delay); view only;
+      swap mouse buttons; reverse wheel; lock the computer when the session
+      ends; clipboard sharing off. Saved per computer. Tested in the app on
+      Linux. The host reads its pointer with enigo, which may not work under
+      Wayland. "Follow remote cursor" and "follow remote window" are not done.
+- [x] Switch sides: the controlled computer connects back with a one-time
+      token (good once, for 30 seconds, only from that ID) and the first
+      session closes. Tested live between two apps. Needs the app open on
+      both sides, and the app (not the background service) sharing the screen
+      on the side that asks; LAN direct sessions can't switch.
+- [x] Voice call: asked from the session toolbar, answered or declined in
+      the connection window, Opus both ways, hang up from either side.
+      Tested on Linux with PulseAudio test sources (sound arrives both
+      ways). Not tried with real microphones, on Windows or on macOS (macOS
+      will ask for microphone access). No echo cancellation yet, so
+      headphones work best.
+- [x] Tabs as windows: "Move to a new window" in the screen menu moves a
+      tab to its own window without reconnecting, and Settings › General can
+      open every session in a new window. "Keep this window on top" (the
+      screen menu) uses the system directly, since GPUI has no switch for it:
+      _NET_WM_STATE_ABOVE on X11, HWND_TOPMOST on Windows, a floating window
+      level on macOS. Tested on Linux (X11 with Openbox); the Windows and
+      macOS code builds but wasn't run. Not possible on Wayland, which
+      doesn't let apps do it. Dragging a tab out of the window isn't done
+      (GPUI 0.3 can't drag between windows), and a moved tab can't go back.
+
+- [x] Admin roles (RustDesk Pro's console admin roles): global, individual
+      and group roles with RustDesk's 34 permissions and numbers; the server
+      refuses a permission the role's type can't have, and the type is fixed.
+      Group roles name target user groups and device groups, and can include
+      devices in no group. One check decides everywhere (console, API,
+      bulk moves); lists of users, devices and audit records show only what
+      a role covers. Holders can't manage admins or other role holders, and
+      only admins manage roles, settings, sign-in, relays and other people's
+      tokens. Console page at Admin roles, API at `/api/admin-roles`, and an
+      "Admin roles" token scope. Audited. Tested with unit tests (scoping,
+      types, cleanup) and a real HTTP round trip; the console pages were
+      built but not clicked through in a browser. Not used yet, because
+      Tether has nothing they change: users.edit_note, users.change_strategy,
+      users.change_control_role, users.edit_display_name and audits.edit.
+      Changing a device's ID stays with its owner and admins (RustDesk has no
+      permission for it). Sessions and address books don't follow roles.
+- [x] Relay choice by location (RustDesk Pro's GeoIP): with MaxMind's
+      GeoLite2 City database in the data folder (or `TETHER_GEOIP_FILE`), each
+      session goes through the online relay nearest the two computers, then
+      the least busy. Geo override per relay and for this server's own relay,
+      a Reload button, and a new file is picked up within a minute. This
+      replaces the "networks" (IP prefixes) of round 6, which RustDesk
+      doesn't have; old values are ignored. Tested with MaxMind's
+      GeoIP2-City-Test database (set `TETHER_TEST_GEOIP` to run that test)
+      and in the console; not with the real GeoLite2 file, which needs a
+      MaxMind account. Computers on a private network have no location, so
+      their sessions go by load.
 
 ## Known gaps
 

@@ -332,7 +332,7 @@ pub fn menu_layer<V: HasMenu + Render>(view: &mut V, cx: &mut Context<V>) -> Opt
         .id("menu")
         .occlude()
         .min_w(px(180.))
-        .max_w(px(280.))
+        .max_w(px(400.))
         .py(px(8.))
         .rounded(px(shape::XS))
         .bg(c(t.pane))
@@ -362,7 +362,7 @@ pub fn menu_layer<V: HasMenu + Render>(view: &mut V, cx: &mut Context<V>) -> Opt
                 .when(any_check, |d| {
                     d.child(div().w(px(20.)).flex_none().when(item.checked == Some(true), |d| d.child(icon("check", 20., t.accent))))
                 })
-                .child(div().flex_1().child(item.label.clone()))
+                .child(div().flex_1().whitespace_nowrap().child(item.label.clone()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     *this.menu_slot() = None;
                     on(this, window, cx);

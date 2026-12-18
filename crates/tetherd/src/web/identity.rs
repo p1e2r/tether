@@ -289,10 +289,10 @@ pub fn admin_user_action(st: &Shared, c: &Console, id: i64, action: &str, f: &Ha
         return None;
     }
     let back = format!("/users/{id}");
-    if !c.user.is_admin() {
-        return Some(flash_to(st, c, false, "Only admins can do that", &back));
-    }
-    let Some(u) = st.db.user(id).ok().flatten() else { return Some(flash_to(st, c, false, "No such user", "/users")) };
+    let u = match crate::actions::target_for(st, &c.actor(), id, crate::adminroles::Perm::UsersEditEmail) {
+        Ok(u) => u,
+        Err(e) => return Some(flash_to(st, c, false, &e, if e.starts_with("No such") { "/users" } else { &back })),
+    };
     let r = match action {
         "email" => {
             let raw = field(f, "email").trim();

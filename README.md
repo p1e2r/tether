@@ -151,7 +151,12 @@ Nobody can become admin just by opening the console first.
 - **Audit log**: connections, file transfers, tunnels, alarms (wrong
   passwords, login lockouts, disconnected sessions) and console actions, with
   search, dates and CSV export. Settings › General sets how many days it is
-  kept (log retention; by default everything is kept).
+  kept (log retention; by default everything is kept). Session notes show
+  here too: with Settings › General › "Ask for a note when a session I
+  started ends" (or a strategy), the app asks what was done when you close a
+  session, and the pencil in the session toolbar adds one any time.
+  `tether connect ... --note text` does the same from scripts. Direct LAN
+  sessions have no server record, so they take no notes.
 - **Users** (admins): add users (they choose their own password at the first
   login) or invite them by email (a link to choose a password, valid 7 days;
   needs email set up), change the role (admin or user), reset a password, require or turn
@@ -159,6 +164,13 @@ Nobody can become admin just by opening the console first.
   every logged-in app), disable or delete. A user who must use two-step
   verification sees only its setup until it's on, and can't log in from the
   app before that.
+- **Admin roles** (admins): as in RustDesk Pro, give users who aren't admins
+  part of the console. A role is global (everything), individual (their own
+  devices and records) or group (the users and devices in the groups it
+  names), with RustDesk's permissions (users, devices, user and device
+  groups, audit log, strategies, custom clients, control roles). A user can
+  hold several roles. Role holders can't manage admins or other role
+  holders, and only admins manage admin roles, settings, sign-in and relays.
 - **Account**: change your password, set up two-step verification (any TOTP
   authenticator app; 10 one-time recovery codes), your email address and
   emailed login codes, linked sign-in methods (single sign-on accounts), API
@@ -182,8 +194,8 @@ Nobody can become admin just by opening the console first.
   sessions on or off, how sessions are accepted, a permanent password, the
   one-time password's length, logged-in controllers only, direct LAN, ask
   every time, lock the app's settings, highest quality and frame rate,
-  what controllers may do, an IP whitelist, and letting access rules skip
-  the password. A strategy can be turned off (its devices fall back to the
+  what controllers may do, an IP whitelist, asking for a note after each
+  session, and letting access rules skip the password. A strategy can be turned off (its devices fall back to the
   next one) or duplicated as a starting point. Give
   one to a device, a device group, a user group (for its members' devices)
   or make it the server's default; the most specific wins, field by field.
@@ -353,8 +365,8 @@ minutes), so a relay is never open to anyone else.
 
 1. Settings › Relays › Add relay: a name, its public address
    (`wss://relay-eu.example.com`, or `ws://10.0.0.5:21800` on a LAN), an
-   optional region and the networks it serves first (IP prefixes like
-   `10.1.0.0/16`). The console shows the relay's key once.
+   optional region and, if you like, its location (`48.8566, 2.3522`, the
+   Geo override). The console shows the relay's key once.
 2. Run the same image or binary there as a relay node:
 
    ```yaml
@@ -379,13 +391,24 @@ minutes), so a relay is never open to anyone else.
    key). Settings › Relays shows each one online or offline, its sessions now
    and in total, the bytes passed and its version.
 
-How a relay is chosen for a session: a relay whose networks contain the
-computer's address (or else the controller's) comes first; then a custom
-client's preferred relay; then the one with the fewest sessions. Offline,
+How a relay is chosen for a session, as in RustDesk Server Pro: a custom
+client's preferred relay first; else, with a location database, the relays
+nearest the two computers (within 200 km of the nearest); else all of them;
+the one with the fewest sessions among those. Offline,
 disabled or stopping relays get nothing new, and with none online the main
 server relays itself. "Also take sessions while relay nodes are online" puts
 the main server's own relay in the pool next to the nodes. A relay that stops cleanly tells the main
 server first; one that dies is dropped after 30 seconds without a report.
+
+The location database is MaxMind's free GeoLite2 City (sign up at
+maxmind.com, download `GeoLite2-City.mmdb`; tether doesn't ship it). Put it
+in the main server's data folder (the `/data` volume in Docker), or point
+`TETHER_GEOIP_FILE` at it. Settings › Relays shows whether it's loaded and has
+a Reload button; a new file is also picked up within a minute, so a cron job
+can keep it current. A relay's place is its Geo override if you typed one,
+else where the database puts its address (or where its reports come from).
+This server's own relay can have a Geo override too. Without the database,
+relays are chosen by load alone.
 Sessions already on it end, and the apps reconnect through another. The
 Sessions page and the audit log show which relay carried each session. New
 key makes a new key and stops the old one at once.
@@ -458,7 +481,7 @@ A JSON REST API under `/api/`. Make a token under Account › API tokens (it
 starts with `tth_` and is shown once) and send it as a bearer token. As in
 RustDesk Pro, a token can be limited per area (devices, users, groups, access
 control, strategies, address books, sessions, audit log, relays and custom
-clients) to read and write, read only or no access; a request outside its
+clients, admin roles) to read and write, read only or no access; a request outside its
 permissions gets 403. By default it can do what you can.
 
 ```sh
@@ -466,7 +489,8 @@ curl -H "Authorization: Bearer tth_..." http://localhost:21800/api/devices
 ```
 
 A token can do what its user can do (admins see everything, users their own
-devices and records).
+devices and records, and admin roles add what they cover). Where the table
+says "admins", an admin role with the matching permission works too.
 
 | Method and path | What it does |
 | --- | --- |
@@ -496,8 +520,10 @@ devices and records).
 | `GET/POST /api/books/{id}/entries`, `DELETE /api/books/{id}/entries/{peer}` | entries: `id`, `alias`, `tags`, `note` (needs write access) |
 | `GET/POST /api/books/{id}/shares`, `DELETE /api/books/{id}/shares/{share}` | `{"user": name}` or `{"group": id}`, and `"write": true/false` (owner or admin) |
 | `POST /api/login` | `{"username", "password", "code"}` gives a device-login token (`tthd_`), the kind the app keeps after `tether login`; answers 401 with `"need_code": true` and `"method": "totp"` or `"email"` (with `"to"`, the masked address the code went to) when a code is missing, 503 if the email couldn't be sent. LDAP users log in here too |
-| `GET/POST /api/relays`, `GET/POST/DELETE /api/relays/{id}` | relay nodes (admins); `name`, `url`, `region`, `networks`, `enabled`. Adding one answers with its `key` (once) and the environment to run it with; each node has its health (`online`, `stopping`, `last_heartbeat`, sessions and bytes) |
+| `GET/POST /api/relays`, `GET/POST/DELETE /api/relays/{id}` | relay nodes (admins); `name`, `url`, `region`, `geo` (`lat, lon`), `enabled`; each node also has its resolved `location`. Adding one answers with its `key` (once) and the environment to run it with; each node has its health (`online`, `stopping`, `last_heartbeat`, sessions and bytes) |
 | `POST /api/relays/{id}/key` | a new key for the node; the old one stops working |
+| `GET/POST /api/admin-roles`, `GET/POST/DELETE /api/admin-roles/{id}` | admin roles (admins); `name`, `type` (`global`, `individual` or `group`, fixed once made), `note`, `permissions` (names like `"users.view"` or RustDesk's numbers like `257`), `user_groups`, `device_groups`, `unassigned` (group roles: devices in no group) |
+| `POST /api/admin-roles/{id}/members` | `{"add": [id or name, ...], "remove": [...]}` |
 | `POST /api/relays/builtin` | `{"in_pool": true}` lets the main server's own relay take sessions next to the nodes |
 | `GET/POST /api/custom-clients`, `GET/POST/DELETE /api/custom-clients/{id}` | custom clients (admins); `name`, `app_name`, `server`, `accent` (`#rrggbb`), `logo_base64` (PNG), `password`, `strategy`, `device_group`, `relay`, `settings` (`open`, `locked`, `hidden`), `direction` (`both`, `incoming`, `outgoing`). The list also gives the signing key's fingerprint |
 | `GET /api/custom-clients/{id}/provision` | the signed `tether.cfg` |
@@ -543,6 +569,20 @@ Open the app, then Settings › Network, and enter your server, for example
   ..." button for the server's single sign-on providers). The account name is
   shown at the bottom left of Home. Change ID (in the ⋮ menu next to the ID,
   or Settings › Account) picks an easier ID: 6 to 16 letters, digits, - or _.
+- In a session, the screen menu sets original size, shrink or stretch to fit,
+  the quality, the other computer's cursor and a quality monitor (frames per
+  second, speed and delay). The keyboard menu has view only, swapped mouse
+  buttons, a reversed wheel, lock the computer when the session ends and
+  clipboard sharing off. The app keeps these for each computer.
+- Switch sides (in the power menu of a session) lets the other computer
+  control yours instead: it connects back with a one-time password that only
+  it can use, within 30 seconds, and your session to it closes.
+- The phone button in a session starts a voice call. The person at the other
+  computer answers or declines in the connection window; then both
+  microphones are heard on the other side until either one hangs up.
+- The screen menu can also keep the session window on top of other windows,
+  and move a tab, still connected, to a window of its own. Settings › General
+  › "Open each session in a new window" opens every session that way.
 
 Command line:
 

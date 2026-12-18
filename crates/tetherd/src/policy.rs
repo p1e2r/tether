@@ -5,6 +5,7 @@
 use crate::{
     access::{BookRight, ShareTo, Target},
     actions::{internal, Actor, Res},
+    adminroles::{On, Perm},
     db::User,
     store::{BookRow, Role, StrategyRow},
     AppState,
@@ -15,7 +16,7 @@ use tether_proto::{
     rendezvous::Strategy,
 };
 
-fn name_of(s: &str, what: &str) -> Res<String> {
+pub(crate) fn name_of(s: &str, what: &str) -> Res<String> {
     let s = s.trim();
     if s.is_empty() || s.chars().count() > 64 || s.chars().any(char::is_control) {
         return Err(format!("Give the {what} a name (up to 64 characters)"));
@@ -23,7 +24,7 @@ fn name_of(s: &str, what: &str) -> Res<String> {
     Ok(s.to_string())
 }
 
-fn note_of(s: &str) -> Res<String> {
+pub(crate) fn note_of(s: &str) -> Res<String> {
     let s = s.trim();
     if s.chars().count() > 500 {
         return Err("Notes are up to 500 characters".into());
@@ -31,7 +32,7 @@ fn note_of(s: &str) -> Res<String> {
     Ok(s.to_string())
 }
 
-fn taken(e: anyhow::Error) -> String {
+pub(crate) fn taken(e: anyhow::Error) -> String {
     if e.to_string().contains("taken") {
         "That name is taken".into()
     } else {
@@ -41,6 +42,11 @@ fn taken(e: anyhow::Error) -> String {
 
 fn kind(device: bool) -> &'static str {
     if device { "device group" } else { "user group" }
+}
+
+/// `user_groups.edit` or `device_groups.edit`.
+fn edit_groups(st: &AppState, a: &Actor, device: bool) -> Res {
+    a.need(st, if device { Perm::DeviceGroupsEdit } else { Perm::UserGroupsEdit }, On::Any)
 }
 
 // --- groups ----------------------------------------------------------------------
@@ -55,7 +61,7 @@ pub fn group_name(st: &AppState, device: bool, id: i64) -> Res<String> {
 }
 
 pub fn create_group(st: &AppState, a: &Actor, device: bool, name: &str, note: &str) -> Res<i64> {
-    a.admin()?;
+    edit_groups(st, a, device)?;
     let name = name_of(name, "group")?;
     let id = st.db.create_group(device, &name, &note_of(note)?).map_err(taken)?;
     a.audit(st, "group_create", "", format!("{} \"{name}\"", kind(device)));
@@ -63,7 +69,7 @@ pub fn create_group(st: &AppState, a: &Actor, device: bool, name: &str, note: &s
 }
 
 pub fn update_group(st: &AppState, a: &Actor, device: bool, id: i64, name: &str, note: &str) -> Res {
-    a.admin()?;
+    edit_groups(st, a, device)?;
     let old = group_name(st, device, id)?;
     let name = name_of(name, "group")?;
     st.db.rename_group(device, id, &name, &note_of(note)?).map_err(taken)?;
@@ -72,7 +78,7 @@ pub fn update_group(st: &AppState, a: &Actor, device: bool, id: i64, name: &str,
 }
 
 pub fn delete_group(st: &AppState, a: &Actor, device: bool, id: i64) -> Res {
-    a.admin()?;
+    edit_groups(st, a, device)?;
     let name = group_name(st, device, id)?;
     st.db.delete_group(device, id).map_err(|e| {
         let m = e.to_string();
@@ -85,7 +91,7 @@ pub fn delete_group(st: &AppState, a: &Actor, device: bool, id: i64) -> Res {
 
 /// "Members reach each other's devices" and with which role (`None`: full control).
 pub fn user_group_options(st: &AppState, a: &Actor, id: i64, same_group: bool, member_role: Option<i64>) -> Res {
-    a.admin()?;
+    a.need(st, Perm::UserGroupsEdit, On::Any)?;
     let name = group_name(st, false, id)?;
     let role = match member_role {
         Some(r) => Some(role(st, r)?),
@@ -100,8 +106,10 @@ pub fn user_group_options(st: &AppState, a: &Actor, id: i64, same_group: bool, m
     Ok(())
 }
 
+/// A group's strategy: `device_groups.change_strategy`, or for user groups
+/// `user_groups.edit`.
 pub fn group_strategy(st: &AppState, a: &Actor, device: bool, id: i64, strategy: Option<i64>) -> Res {
-    a.admin()?;
+    a.need(st, if device { Perm::DeviceGroupsChangeStrategy } else { Perm::UserGroupsEdit }, On::Any)?;
     let name = group_name(st, device, id)?;
     let s = strategy_name(st, strategy)?;
     st.db.set_group_strategy(device, id, strategy).map_err(internal)?;
@@ -117,13 +125,13 @@ fn strategy_name(st: &AppState, id: Option<i64>) -> Res<String> {
     })
 }
 
-/// Put users in a user group (admins only).
+/// Put users in a user group (admins and `users.change_group`).
 pub fn move_users(st: &AppState, a: &Actor, users: &[i64], group: i64) -> Res<usize> {
-    a.admin()?;
+    a.need(st, Perm::UsersChangeGroup, On::Any)?;
     let gname = group_name(st, false, group)?;
     let mut names = Vec::new();
     for u in users {
-        names.push(st.db.user(*u).map_err(internal)?.ok_or("No such user")?.name);
+        names.push(crate::actions::target_for(st, a, *u, Perm::UsersChangeGroup)?.name);
     }
     let n = st.db.set_users_group(users, Some(group)).map_err(internal)?;
     a.audit(st, "group_members", "", format!("{} → user group \"{gname}\"", names.join(", ")));
@@ -131,12 +139,13 @@ pub fn move_users(st: &AppState, a: &Actor, users: &[i64], group: i64) -> Res<us
     Ok(n)
 }
 
-/// Put devices in a device group (admins only).
+/// Put devices in a device group (admins and `devices.change_group`).
 pub fn move_devices(st: &AppState, a: &Actor, devices: &[String], group: i64) -> Res<usize> {
-    a.admin()?;
+    a.need(st, Perm::DevicesChangeGroup, On::Any)?;
     let gname = group_name(st, true, group)?;
     for d in devices {
-        crate::actions::device(st, a, d)?;
+        let dev = crate::actions::device(st, a, d)?;
+        a.need(st, Perm::DevicesChangeGroup, On::Device(&dev))?;
     }
     let n = st.db.set_devices_group(devices, Some(group)).map_err(internal)?;
     for d in devices {
@@ -146,12 +155,14 @@ pub fn move_devices(st: &AppState, a: &Actor, devices: &[String], group: i64) ->
     Ok(n)
 }
 
-/// Give devices their own strategy, or take it off (admins only).
+/// Give devices their own strategy, or take it off (admins and
+/// `devices.change_strategy`).
 pub fn device_strategy(st: &AppState, a: &Actor, devices: &[String], strategy: Option<i64>) -> Res<usize> {
-    a.admin()?;
+    a.need(st, Perm::DevicesChangeStrategy, On::Any)?;
     let s = strategy_name(st, strategy)?;
     for d in devices {
-        crate::actions::device(st, a, d)?;
+        let dev = crate::actions::device(st, a, d)?;
+        a.need(st, Perm::DevicesChangeStrategy, On::Device(&dev))?;
     }
     let n = st.db.set_devices_strategy(devices, strategy).map_err(internal)?;
     for d in devices {
@@ -173,7 +184,7 @@ fn perms_text(p: &Permissions) -> String {
 }
 
 pub fn create_role(st: &AppState, a: &Actor, name: &str, perms: Permissions) -> Res<i64> {
-    a.admin()?;
+    a.need(st, Perm::ControlRolesEdit, On::Any)?;
     let name = name_of(name, "role")?;
     let id = st.db.create_role(&name, &perms).map_err(taken)?;
     a.audit(st, "role_create", "", format!("\"{name}\": {}", perms_text(&perms)));
@@ -181,7 +192,7 @@ pub fn create_role(st: &AppState, a: &Actor, name: &str, perms: Permissions) -> 
 }
 
 pub fn update_role(st: &AppState, a: &Actor, id: i64, name: &str, perms: Permissions) -> Res {
-    a.admin()?;
+    a.need(st, Perm::ControlRolesEdit, On::Any)?;
     let old = role(st, id)?;
     let name = name_of(name, "role")?;
     st.db.update_role(id, &name, &perms).map_err(taken)?;
@@ -190,7 +201,7 @@ pub fn update_role(st: &AppState, a: &Actor, id: i64, name: &str, perms: Permiss
 }
 
 pub fn delete_role(st: &AppState, a: &Actor, id: i64) -> Res {
-    a.admin()?;
+    a.need(st, Perm::ControlRolesEdit, On::Any)?;
     let r = role(st, id)?;
     let uses = st.db.role_uses(id).map_err(internal)?;
     if uses > 0 {
@@ -213,7 +224,7 @@ pub fn rule_text(st: &AppState, user_group: i64, target: Target, role_id: i64) -
 }
 
 pub fn put_rule(st: &AppState, a: &Actor, user_group: i64, target: Target, role_id: i64) -> Res<i64> {
-    a.admin()?;
+    a.need(st, Perm::UserGroupsEdit, On::Any)?;
     let text = rule_text(st, user_group, target, role_id)?;
     let id = st.db.put_rule(user_group, target, role_id).map_err(internal)?;
     a.audit(st, "rule_put", "", text);
@@ -221,7 +232,7 @@ pub fn put_rule(st: &AppState, a: &Actor, user_group: i64, target: Target, role_
 }
 
 pub fn delete_rule(st: &AppState, a: &Actor, id: i64) -> Res {
-    a.admin()?;
+    a.need(st, Perm::UserGroupsEdit, On::Any)?;
     let r = st.db.rule(id).map_err(internal)?.ok_or("No such rule")?;
     let text = rule_text(st, r.user_group, r.target(), r.role).unwrap_or_else(|_| format!("rule {id}"));
     st.db.delete_rule(id).map_err(internal)?;
@@ -305,6 +316,9 @@ pub fn strategy_text(s: &Strategy) -> String {
     if let Some(x) = s.record_incoming {
         v.push(format!("record {}", b(x)));
     }
+    if let Some(x) = s.ask_for_note {
+        v.push(format!("ask for a note {}", b(x)));
+    }
     if let Some(x) = s.max_quality {
         v.push(format!("quality ≤ {x}"));
     }
@@ -332,7 +346,7 @@ pub fn strategy_json(s: &Strategy) -> serde_json::Value {
 }
 
 pub fn create_strategy(st: &AppState, a: &Actor, name: &str, body: &Strategy) -> Res<i64> {
-    a.admin()?;
+    a.need(st, Perm::StrategiesEdit, On::Any)?;
     let name = name_of(name, "strategy")?;
     check_strategy(body)?;
     let id = st.db.create_strategy(&name, body).map_err(taken)?;
@@ -343,7 +357,7 @@ pub fn create_strategy(st: &AppState, a: &Actor, name: &str, body: &Strategy) ->
 /// Change a strategy. `keep_password`: keep the stored permanent password
 /// when `body` has none (forms never show it, so blank means "unchanged").
 pub fn update_strategy(st: &AppState, a: &Actor, id: i64, name: &str, body: &Strategy, keep_password: bool) -> Res {
-    a.admin()?;
+    a.need(st, Perm::StrategiesEdit, On::Any)?;
     let old = strategy(st, id)?;
     let name = name_of(name, "strategy")?;
     let mut body = body.clone();
@@ -361,7 +375,7 @@ pub fn update_strategy(st: &AppState, a: &Actor, id: i64, name: &str, body: &Str
 /// Turn a strategy off or on. Off keeps where it's assigned, but devices
 /// stop getting its settings until it's on again.
 pub fn set_strategy_enabled(st: &AppState, a: &Actor, id: i64, on: bool) -> Res {
-    a.admin()?;
+    a.need(st, Perm::StrategiesEdit, On::Any)?;
     let s = strategy(st, id)?;
     if s.enabled == on {
         return Ok(());
@@ -374,7 +388,7 @@ pub fn set_strategy_enabled(st: &AppState, a: &Actor, id: i64, on: bool) -> Res 
 
 /// A copy of a strategy, unassigned, named "<name> copy" (or "copy 2", ...).
 pub fn duplicate_strategy(st: &AppState, a: &Actor, id: i64) -> Res<i64> {
-    a.admin()?;
+    a.need(st, Perm::StrategiesEdit, On::Any)?;
     let s = strategy(st, id)?;
     let names: Vec<String> = st.db.strategies().map_err(internal)?.into_iter().map(|r| r.name.to_lowercase()).collect();
     let base: String = s.name.chars().take(58).collect();
@@ -388,7 +402,7 @@ pub fn duplicate_strategy(st: &AppState, a: &Actor, id: i64) -> Res<i64> {
 }
 
 pub fn delete_strategy(st: &AppState, a: &Actor, id: i64) -> Res {
-    a.admin()?;
+    a.need(st, Perm::StrategiesEdit, On::Any)?;
     let s = strategy(st, id)?;
     st.db.delete_strategy(id).map_err(internal)?;
     a.audit(st, "strategy_delete", "", format!("\"{}\" (taken off everything it was assigned to)", s.name));
@@ -397,7 +411,7 @@ pub fn delete_strategy(st: &AppState, a: &Actor, id: i64) -> Res {
 }
 
 pub fn set_default_strategy(st: &AppState, a: &Actor, id: Option<i64>) -> Res {
-    a.admin()?;
+    a.need(st, Perm::StrategiesEdit, On::Any)?;
     let s = strategy_name(st, id)?;
     st.db.set_default_strategy(id).map_err(internal)?;
     a.audit(st, "strategy_assign", "", format!("server default: {s}"));

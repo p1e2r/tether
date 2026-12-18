@@ -9,6 +9,7 @@ use std::{collections::HashMap, sync::OnceLock};
 
 /// Lucide-style name to Material Symbol name.
 const SYMBOLS: &[(&str, &str)] = &[
+    ("activity", "speed"),
     ("arrow-down", "arrow_downward"),
     ("arrow-down-up", "swap_vert"),
     ("arrow-left", "arrow_back"),
@@ -50,6 +51,7 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("palette", "palette"),
     ("pencil", "edit"),
     ("phone", "call"),
+    ("phone-off", "call_end"),
     ("pin", "push_pin"),
     ("pin-off", "keep_off"),
     ("plus", "add"),
