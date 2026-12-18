@@ -160,6 +160,8 @@ pub struct Token {
     pub expires: Option<i64>,
     pub last_used: i64,
     pub device_id: Option<String>,
+    /// API token permissions (see `scopes`); `None` is full access.
+    pub scopes: Option<String>,
 }
 
 /// A console login session.
@@ -296,7 +298,7 @@ pub(crate) fn user_row(r: &Row) -> rusqlite::Result<User> {
     })
 }
 
-const TOKEN_COLS: &str = "id, user_id, kind, name, hint, created, expires, last_used, device_id";
+const TOKEN_COLS: &str = "id, user_id, kind, name, hint, created, expires, last_used, device_id, scopes";
 
 fn token_row(r: &Row) -> rusqlite::Result<Token> {
     Ok(Token {
@@ -309,6 +311,7 @@ fn token_row(r: &Row) -> rusqlite::Result<Token> {
         expires: r.get(6)?,
         last_used: r.get(7)?,
         device_id: r.get(8)?,
+        scopes: r.get(9)?,
     })
 }
 
@@ -778,6 +781,12 @@ impl Db {
     pub fn delete_user_device_tokens(&self, user_id: i64) -> Result<usize> {
         let c = self.0.lock().unwrap();
         Ok(c.execute("DELETE FROM tokens WHERE kind='device' AND user_id=?1", [user_id])?)
+    }
+
+    pub fn set_token_scopes(&self, id: i64, scopes: Option<&str>) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE tokens SET scopes=?2 WHERE id=?1", params![id, scopes])?;
+        Ok(())
     }
 
     pub fn set_require_2fa(&self, user_id: i64, on: bool) -> Result<()> {

@@ -98,7 +98,13 @@ impl FromRequestParts<Shared> for ApiUser {
             return Err(err(StatusCode::UNAUTHORIZED, "send an API token: Authorization: Bearer tth_..."));
         };
         match st.db.check_token(&auth::hash_token(token), TokenKind::Api) {
-            Ok(Some((_, user))) => Ok(ApiUser { user, ip }),
+            Ok(Some((tok, user))) => {
+                let write = !matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD);
+                if !crate::scopes::allows(tok.scopes.as_deref(), parts.uri.path(), write) {
+                    return Err(err(StatusCode::FORBIDDEN, "this token's permissions don't include that"));
+                }
+                Ok(ApiUser { user, ip })
+            }
             Ok(None) => Err(err(StatusCode::UNAUTHORIZED, "invalid, expired or revoked token")),
             Err(e) => Err(err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
         }

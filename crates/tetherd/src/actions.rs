@@ -259,7 +259,7 @@ pub fn reset_2fa(st: &AppState, a: &Actor, id: i64) -> Res {
 // --- tokens ----------------------------------------------------------------------
 
 /// Make an API token for the actor. Returns the token (shown once).
-pub fn create_api_token(st: &AppState, a: &Actor, name: &str, days: Option<i64>) -> Res<String> {
+pub fn create_api_token(st: &AppState, a: &Actor, name: &str, days: Option<i64>, scopes: Option<&str>) -> Res<String> {
     let name = name.trim();
     if name.is_empty() || name.len() > 64 {
         return Err("Give the token a name (up to 64 characters)".into());
@@ -274,8 +274,11 @@ pub fn create_api_token(st: &AppState, a: &Actor, name: &str, days: Option<i64>)
     };
     let (token, hash) = auth::new_token(auth::API_PREFIX);
     let hint: String = token.chars().take(8).collect();
-    st.db.create_token(a.user.id, TokenKind::Api, name, &hash, &hint, expires, None).map_err(internal)?;
-    a.audit(st, "token_create", "", format!("API token \"{name}\""));
+    let id = st.db.create_token(a.user.id, TokenKind::Api, name, &hash, &hint, expires, None).map_err(internal)?;
+    if scopes.is_some() {
+        st.db.set_token_scopes(id, scopes).map_err(internal)?;
+    }
+    a.audit(st, "token_create", "", format!("API token \"{name}\" ({})", crate::scopes::describe(scopes)));
     Ok(token)
 }
 

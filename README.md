@@ -435,7 +435,11 @@ it, then `/usr/share/tether/web`, then `<data>/web`.
 ## API
 
 A JSON REST API under `/api/`. Make a token under Account › API tokens (it
-starts with `tth_` and is shown once) and send it as a bearer token:
+starts with `tth_` and is shown once) and send it as a bearer token. As in
+RustDesk Pro, a token can be limited per area (devices, users, groups, access
+control, strategies, address books, sessions, audit log, relays and custom
+clients) to read and write, read only or no access; a request outside its
+permissions gets 403. By default it can do what you can.
 
 ```sh
 curl -H "Authorization: Bearer tth_..." http://localhost:21800/api/devices

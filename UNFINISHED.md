@@ -552,6 +552,9 @@ Added from RustDesk Pro in round 7:
       message, and the user can't turn it off.
 - [x] Log retention: Settings › General keeps the audit log for a number of
       days (0 keeps everything); older entries are deleted every hour.
+- [x] API token permissions: per area, read and write, read only or none
+      (the token list shows them). Tested live: allowed reads, refused
+      reads and writes (403), `/api/me` open to every token.
 
 Kept though RustDesk lacks them: the login lockout after wrong passwords
 (protects accounts), GitHub sign-in (asked for), and the CLI (tests use it).

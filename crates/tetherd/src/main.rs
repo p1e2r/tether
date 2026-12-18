@@ -23,6 +23,7 @@ mod relay;
 mod relays;
 mod custom;
 mod rendezvous;
+mod scopes;
 mod store;
 mod web;
 mod webclient;

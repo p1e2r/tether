@@ -19,6 +19,7 @@ pub fn migrate(c: &Connection) -> Result<()> {
     add_column(c, "users", "source", "TEXT NOT NULL DEFAULT 'local'")?;
     add_column(c, "users", "display_name", "TEXT NOT NULL DEFAULT ''")?;
     add_column(c, "users", "require_2fa", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(c, "tokens", "scopes", "TEXT")?;
     add_column(c, "web_sessions", "after", "TEXT")?;
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS sso_providers (

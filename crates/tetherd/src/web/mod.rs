@@ -189,7 +189,7 @@ impl FromRequestParts<Shared> for Console {
             return Err(Redirect::to("/account/password").into_response());
         }
         // Two-step verification required by an admin: only its setup.
-        if user.needs_2fa_setup() && !matches!(path, "/account" | "/account/2fa-start" | "/account/2fa-confirm" | "/account/2fa-cancel" | "/logout") {
+        if !user.must_change && user.needs_2fa_setup() && !matches!(path, "/account" | "/account/2fa-start" | "/account/2fa-confirm" | "/account/2fa-cancel" | "/logout") {
             return Err(Redirect::to("/account").into_response());
         }
         Ok(Console {

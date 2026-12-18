@@ -1098,12 +1098,27 @@ fn tokens_cards(c: &Console, tokens: &[crate::db::Token]) -> Markup {
                     select #te name="days" { option value="30" { "In 30 days" } option value="90" selected { "In 90 days" } option value="365" { "In a year" } option value="" { "Never" } }
                 }
                 button.btn.tonal type="submit" { (icon("add")) "New token" }
+                details.grow {
+                    summary { "Permissions (default: everything you can do)" }
+                    div.form-grid {
+                        @for (key, label) in crate::scopes::AREAS {
+                            div.field {
+                                label for={ "sc-" (key) } { (label) }
+                                select id={ "sc-" (key) } name={ "scope_" (key) } {
+                                    option value="rw" selected { "Read and write" }
+                                    option value="r" { "Read only" }
+                                    option value="none" { "No access" }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             @if api.is_empty() { p.muted { "No API tokens." } } @else {
                 div.table-wrap { table {
                     thead { tr { th { "Name" } th { "Token" } th { "Created" } th { "Expires" } th { "Last used" } th {} } }
                     tbody { @for t in &api { tr {
-                        td { (t.name) }
+                        td { (t.name) span.sub { (crate::scopes::describe(t.scopes.as_deref())) } }
                         td.mono { (t.hint) "…" }
                         td { (when(t.created)) }
                         td { @match t.expires { Some(e) if e <= now => { span.chip.err { "Expired" } } Some(e) => { span title=(datetime(e)) { (datetime(e).split(' ').next().unwrap_or("").to_string()) } } None => { "Never" } } }
@@ -1303,7 +1318,17 @@ pub async fn account_action(State(st): State<Shared>, c: Console, Path(action): 
         }
         "token" => {
             let days = field(&f, "days").parse::<i64>().ok();
-            match actions::create_api_token(&st, &c.actor(), field(&f, "name"), days) {
+            // No permission fields (an old form): full access.
+            let scopes = if crate::scopes::AREAS.iter().any(|(k, _)| f.contains_key(&format!("scope_{k}"))) {
+                let m = crate::scopes::AREAS
+                    .iter()
+                    .map(|(k, _)| (*k, crate::scopes::Level::parse(f.get(&format!("scope_{k}")).map(String::as_str).unwrap_or("none"))))
+                    .collect();
+                crate::scopes::format(&m)
+            } else {
+                None
+            };
+            match actions::create_api_token(&st, &c.actor(), field(&f, "name"), days, scopes.as_deref()) {
                 Ok(token) => {
                     let shown = html! {
                         div.card.outlined {
