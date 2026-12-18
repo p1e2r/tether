@@ -575,6 +575,9 @@ Added from RustDesk Pro in round 7:
   the apps need upgrading together (an older app can't read a newer
   server's strategy, and the other way round).
 
+Kept though RustDesk lacks them: the login lockout after wrong passwords
+(protects accounts), GitHub sign-in (asked for), and the CLI (tests use it).
+
 ## Round 8, more RustDesk
 
 - [x] Connection notes (RustDesk Pro's "note on connection"): the app asks
@@ -584,9 +587,6 @@ Added from RustDesk Pro in round 7:
       session, only from the controller of that session. Tested live in the
       app and with `tether connect --note`. Not possible for direct LAN
       sessions, which the server never sees.
-
-Kept though RustDesk lacks them: the login lockout after wrong passwords
-(protects accounts), GitHub sign-in (asked for), and the CLI (tests use it).
 
 ## Known gaps
 
