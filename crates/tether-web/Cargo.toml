@@ -26,6 +26,6 @@ getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] 
 web-sys = { version = "0.3", features = [
   "BinaryType", "Blob", "BlobPropertyBag", "CanvasRenderingContext2d", "ClipboardEvent", "CloseEvent", "DataTransfer",
   "Document", "DomRect", "DomTokenList", "Element", "Event", "EventTarget", "FocusEvent", "HtmlButtonElement", "HtmlCanvasElement",
-  "HtmlElement", "HtmlFormElement", "HtmlInputElement", "ImageBitmap", "KeyboardEvent", "Location", "MessageEvent", "MouseEvent",
+  "File", "FileList", "HtmlAnchorElement", "HtmlElement", "HtmlFormElement", "HtmlInputElement", "HtmlSelectElement", "Navigator", "Url", "ImageBitmap", "KeyboardEvent", "Location", "MessageEvent", "MouseEvent",
   "Storage", "WebSocket", "WheelEvent", "Window", "console",
 ] }

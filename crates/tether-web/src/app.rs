@@ -5,16 +5,24 @@
 use crate::machine::{Action, Options, Session};
 use std::{
     cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
 };
-use tether_proto::msg::{Key, MouseButton, Msg, RemoteAction, Tile};
+use tether_proto::msg::{
+    FileEntry, Key, MouseButton, Msg, Permissions, RemoteAction, Tile, FILE_CHUNK,
+};
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{
-    BinaryType, Blob, CanvasRenderingContext2d, ClipboardEvent, CloseEvent, Document, Element, HtmlCanvasElement, HtmlInputElement,
-    ImageBitmap, KeyboardEvent, MessageEvent, MouseEvent, WebSocket, WheelEvent,
+    BinaryType, Blob, CanvasRenderingContext2d, ClipboardEvent, CloseEvent, Document, Element,
+    HtmlCanvasElement, HtmlInputElement, HtmlSelectElement, ImageBitmap, KeyboardEvent,
+    MessageEvent, MouseEvent, WebSocket, WheelEvent,
 };
+
+/// The most a single downloaded file may take in the page's memory.
+const DOWNLOAD_MAX: usize = 1 << 30;
+/// Pause sending an upload while the relay socket holds more than this.
+const UPLOAD_BUFFER: u32 = 4 << 20;
 
 struct Frame {
     seq: u32,
@@ -38,6 +46,35 @@ struct State {
     wheel: (f64, f64),
     /// Bumped per session, so callbacks of an old one do nothing.
     epoch: u32,
+    /// Request and transfer numbers for the file panel.
+    next_id: u32,
+    files: Files,
+    /// The text the other computer last copied.
+    remote_clip: String,
+}
+
+#[derive(Default)]
+struct Files {
+    /// The folder shown; `None` is the list of drives and the home folder.
+    path: Option<String>,
+    /// Only the answer to the newest listing is shown.
+    list_req: u32,
+    downloads: HashMap<u32, Download>,
+    uploads: HashSet<u32>,
+    /// Shown once the folder list that follows comes in.
+    note: Option<String>,
+}
+
+#[derive(Default)]
+struct Download {
+    /// The file coming in now (its path in the transfer).
+    name: String,
+    data: Vec<u8>,
+    files: u32,
+    /// Bytes so far, for the size limit.
+    total: usize,
+    /// A folder: its files go into one zip, saved as `<folder>.zip`.
+    folder: Option<(String, crate::zip::Zip)>,
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -81,8 +118,14 @@ fn show(id: &str, on: bool) {
     }
 }
 
-fn on<E: JsCast + 'static>(target: &web_sys::EventTarget, ev: &str, mut f: impl FnMut(E) + 'static) {
-    let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| f(e.unchecked_into::<E>()));
+fn on<E: JsCast + 'static>(
+    target: &web_sys::EventTarget,
+    ev: &str,
+    mut f: impl FnMut(E) + 'static,
+) {
+    let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
+        f(e.unchecked_into::<E>())
+    });
     let _ = target.add_event_listener_with_callback(ev, cb.as_ref().unchecked_ref());
     cb.forget();
 }
@@ -92,7 +135,11 @@ fn storage() -> Option<web_sys::Storage> {
 }
 
 fn pinned(id: &str) -> Option<Vec<u8>> {
-    storage()?.get_item(&format!("tether.hostkey.{id}")).ok().flatten().and_then(|h| hex::decode(h).ok())
+    storage()?
+        .get_item(&format!("tether.hostkey.{id}"))
+        .ok()
+        .flatten()
+        .and_then(|h| hex::decode(h).ok())
 }
 
 /// Called by the page's loader.
@@ -101,9 +148,19 @@ pub fn start() -> Result<(), JsValue> {
     let win = web_sys::window().ok_or("no window")?;
     let doc = win.document().ok_or("no document")?;
     let root = doc.get_element_by_id("web").ok_or("no #web")?;
-    let canvas: HtmlCanvasElement = doc.get_element_by_id("w-canvas").ok_or("no canvas")?.dyn_into()?;
+    let canvas: HtmlCanvasElement = doc
+        .get_element_by_id("w-canvas")
+        .ok_or("no canvas")?
+        .dyn_into()?;
     let ctx: CanvasRenderingContext2d = canvas.get_context("2d")?.ok_or("no 2d")?.dyn_into()?;
-    UI.with(|u| *u.borrow_mut() = Some(Rc::new(Ui { doc: doc.clone(), root, canvas: canvas.clone(), ctx })));
+    UI.with(|u| {
+        *u.borrow_mut() = Some(Rc::new(Ui {
+            doc: doc.clone(),
+            root,
+            canvas: canvas.clone(),
+            ctx,
+        }))
+    });
     let st: Shared = Rc::new(RefCell::new(State::default()));
 
     // The connect form.
@@ -121,7 +178,10 @@ pub fn start() -> Result<(), JsValue> {
                 let _ = s.remove_item(&format!("tether.hostkey.{id}"));
             }
             show("w-forget", false);
-            set_text("w-msg", "The old key is forgotten. Connect again to trust the computer's new key.");
+            set_text(
+                "w-msg",
+                "The old key is forgotten. Connect again to trust the computer's new key.",
+            );
         });
     }
     // The password the host asked for.
@@ -133,7 +193,12 @@ pub fn start() -> Result<(), JsValue> {
             if let Some(i) = input("w-pw2") {
                 i.set_value("");
             }
-            let acts = st.borrow_mut().session.as_mut().map(|s| s.password(&pw)).unwrap_or_default();
+            let acts = st
+                .borrow_mut()
+                .session
+                .as_mut()
+                .map(|s| s.password(&pw))
+                .unwrap_or_default();
             if !acts.is_empty() {
                 show("w-pwform", false);
                 status("Checking the password…");
@@ -149,7 +214,10 @@ pub fn start() -> Result<(), JsValue> {
             if let Some(s) = st.borrow_mut().session.as_mut() {
                 s.set_view_only(c2.checked());
             }
-            ui().root.class_list().toggle_with_force("view-only", c2.checked()).ok();
+            ui().root
+                .class_list()
+                .toggle_with_force("view-only", c2.checked())
+                .ok();
         });
     }
     if let Some(b) = el("w-cad") {
@@ -184,10 +252,17 @@ pub fn start() -> Result<(), JsValue> {
     if let Some(b) = el("w-bye") {
         let st = st.clone();
         on(&b, "click", move |_: MouseEvent| {
-            let acts = st.borrow_mut().session.as_mut().map(|s| s.disconnect()).unwrap_or_default();
+            let acts = st
+                .borrow_mut()
+                .session
+                .as_mut()
+                .map(|s| s.disconnect())
+                .unwrap_or_default();
             run(&st, acts);
         });
     }
+
+    panels(&st);
 
     // Mouse.
     let target: &web_sys::EventTarget = canvas.as_ref();
@@ -222,7 +297,9 @@ pub fn start() -> Result<(), JsValue> {
             send(&st, Msg::MouseButton { button, down });
         });
     }
-    on(target, "contextmenu", move |e: MouseEvent| e.prevent_default());
+    on(target, "contextmenu", move |e: MouseEvent| {
+        e.prevent_default()
+    });
     {
         let st = st.clone();
         on(target, "wheel", move |e: WheelEvent| {
@@ -273,7 +350,13 @@ pub fn start() -> Result<(), JsValue> {
             }
             if let Some(k) = crate::keys::map(&e.code(), &e.key()) {
                 st.borrow_mut().held.remove(&e.code());
-                send(&st, Msg::Key { key: k, down: false });
+                send(
+                    &st,
+                    Msg::Key {
+                        key: k,
+                        down: false,
+                    },
+                );
             }
         });
     }
@@ -283,7 +366,13 @@ pub fn start() -> Result<(), JsValue> {
             let held: Vec<String> = st.borrow_mut().held.drain().collect();
             for code in held {
                 if let Some(k) = crate::keys::map(&code, "") {
-                    send(&st, Msg::Key { key: k, down: false });
+                    send(
+                        &st,
+                        Msg::Key {
+                            key: k,
+                            down: false,
+                        },
+                    );
                 }
             }
         });
@@ -318,15 +407,27 @@ fn paste(st: &Shared, e: ClipboardEvent) {
     e.prevent_default();
     e.stop_propagation();
     st.borrow_mut().paste_pending = false;
-    let text = e.clipboard_data().and_then(|d| d.get_data("text").ok()).unwrap_or_default();
+    let text = e
+        .clipboard_data()
+        .and_then(|d| d.get_data("text").ok())
+        .unwrap_or_default();
     if text.is_empty() {
         return;
     }
     // Put the text on the other computer's clipboard, then press its paste keys.
-    let mac = st.borrow().session.as_ref().is_some_and(|s| s.host_os().contains("mac"));
+    let mac = st
+        .borrow()
+        .session
+        .as_ref()
+        .is_some_and(|s| s.host_os().contains("mac"));
     let m = if mac { Key::Meta } else { Key::Control };
     send(st, Msg::Clipboard(text));
-    for (key, down) in [(m, true), (Key::Char('v'), true), (Key::Char('v'), false), (m, false)] {
+    for (key, down) in [
+        (m, true),
+        (Key::Char('v'), true),
+        (Key::Char('v'), false),
+        (m, false),
+    ] {
         send(st, Msg::Key { key, down });
     }
 }
@@ -340,7 +441,10 @@ fn remote_xy(e: &MouseEvent) -> (i32, i32) {
     }
     let x = (e.client_x() as f64 - r.left()) * c.width() as f64 / r.width();
     let y = (e.client_y() as f64 - r.top()) * c.height() as f64 / r.height();
-    (x.clamp(0.0, c.width().saturating_sub(1) as f64) as i32, y.clamp(0.0, c.height().saturating_sub(1) as f64) as i32)
+    (
+        x.clamp(0.0, c.width().saturating_sub(1) as f64) as i32,
+        y.clamp(0.0, c.height().saturating_sub(1) as f64) as i32,
+    )
 }
 
 fn status(t: &str) {
@@ -348,7 +452,12 @@ fn status(t: &str) {
 }
 
 fn send(st: &Shared, m: Msg) {
-    let acts = st.borrow_mut().session.as_mut().map(|s| s.input(m)).unwrap_or_default();
+    let acts = st
+        .borrow_mut()
+        .session
+        .as_mut()
+        .map(|s| s.input(m))
+        .unwrap_or_default();
     run(st, acts);
 }
 
@@ -358,14 +467,23 @@ fn connect(st: &Shared) {
     let view = input("w-view").is_some_and(|i| i.checked());
     let ticket = ui().root.get_attribute("data-ticket").unwrap_or_default();
     let target = tether_proto::id::normalize(&id).unwrap_or_default();
-    let session = Session::new(Options { ticket, target: id.clone(), password: pw, view_only: view, pinned: pinned(&target) });
+    let session = Session::new(Options {
+        ticket,
+        target: id.clone(),
+        password: pw,
+        view_only: view,
+        pinned: pinned(&target),
+    });
     show("w-forget", false);
     set_text("w-msg", "");
     set_text("w-title", &tether_proto::id::pretty(&target));
     if let Some(c) = input("w-viewonly") {
         c.set_checked(view);
     }
-    ui().root.class_list().toggle_with_force("view-only", view).ok();
+    ui().root
+        .class_list()
+        .toggle_with_force("view-only", view)
+        .ok();
     let epoch = {
         let mut s = st.borrow_mut();
         close_sockets(&mut s);
@@ -381,7 +499,11 @@ fn connect(st: &Shared) {
     ui().root.class_list().add_1("connecting").ok();
     status("Connecting to the server…");
     let loc = web_sys::window().unwrap().location();
-    let proto = if loc.protocol().unwrap_or_default() == "https:" { "wss:" } else { "ws:" };
+    let proto = if loc.protocol().unwrap_or_default() == "https:" {
+        "wss:"
+    } else {
+        "ws:"
+    };
     let url = format!("{proto}//{}/ws/rendezvous", loc.host().unwrap_or_default());
     match open_ws(st, &url, false, epoch) {
         Ok(ws) => st.borrow_mut().rv = Some(ws),
@@ -399,7 +521,18 @@ fn open_ws(st: &Shared, url: &str, relay: bool, epoch: u32) -> Result<WebSocket,
             if st.borrow().epoch != epoch {
                 return;
             }
-            let acts = st.borrow_mut().session.as_mut().map(|s| if relay { s.relay_open() } else { s.rendezvous_open() }).unwrap_or_default();
+            let acts = st
+                .borrow_mut()
+                .session
+                .as_mut()
+                .map(|s| {
+                    if relay {
+                        s.relay_open()
+                    } else {
+                        s.rendezvous_open()
+                    }
+                })
+                .unwrap_or_default();
             run(&st, acts);
         });
     }
@@ -409,9 +542,22 @@ fn open_ws(st: &Shared, url: &str, relay: bool, epoch: u32) -> Result<WebSocket,
             if st.borrow().epoch != epoch {
                 return;
             }
-            let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() else { return };
+            let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() else {
+                return;
+            };
             let b = js_sys::Uint8Array::new(&buf).to_vec();
-            let acts = st.borrow_mut().session.as_mut().map(|s| if relay { s.relay_message(&b) } else { s.rendezvous_message(&b) }).unwrap_or_default();
+            let acts = st
+                .borrow_mut()
+                .session
+                .as_mut()
+                .map(|s| {
+                    if relay {
+                        s.relay_message(&b)
+                    } else {
+                        s.rendezvous_message(&b)
+                    }
+                })
+                .unwrap_or_default();
             run(&st, acts);
         });
     }
@@ -421,7 +567,12 @@ fn open_ws(st: &Shared, url: &str, relay: bool, epoch: u32) -> Result<WebSocket,
             if st.borrow().epoch != epoch {
                 return;
             }
-            let acts = st.borrow_mut().session.as_mut().map(|s| s.socket_closed(relay)).unwrap_or_default();
+            let acts = st
+                .borrow_mut()
+                .session
+                .as_mut()
+                .map(|s| s.socket_closed(relay))
+                .unwrap_or_default();
             run(&st, acts);
         });
     }
@@ -441,6 +592,21 @@ fn ended(st: &Shared, why: &str) {
         s.epoch += 1;
         s.session = None;
         s.frames.clear();
+        s.files = Files::default();
+        s.remote_clip.clear();
+    }
+    for id in [
+        "w-chat",
+        "w-files",
+        "w-clip",
+        "w-screens",
+        "w-chat-btn",
+        "w-files-btn",
+    ] {
+        show(id, false);
+    }
+    if let Some(e) = el("w-chat-log") {
+        e.set_inner_html("");
     }
     let r = &ui().root;
     r.class_list().remove_2("connecting", "live").ok();
@@ -484,7 +650,11 @@ fn run(st: &Shared, acts: Vec<Action>) {
             Action::Status(t) => status(&t),
             Action::NeedPassword { error } => {
                 show("w-pwform", true);
-                status(&error.map(|e| format!("{e}. Type the password again.")).unwrap_or_else(|| "This computer wants its password".into()));
+                status(
+                    &error
+                        .map(|e| format!("{e}. Type the password again."))
+                        .unwrap_or_else(|| "This computer wants its password".into()),
+                );
                 if let Some(i) = input("w-pw2") {
                     let _ = i.focus();
                 }
@@ -497,13 +667,22 @@ fn run(st: &Shared, acts: Vec<Action>) {
                     }
                 }
             }
-            Action::Connected { name, os, perms, .. } => {
+            Action::Connected {
+                name, os, perms, ..
+            } => {
                 let r = &ui().root;
                 r.class_list().remove_1("connecting").ok();
                 r.class_list().add_1("live").ok();
                 show("w-pwform", false);
                 set_text("w-title", &name);
-                let mut note = format!("Connected{}", if os.is_empty() { String::new() } else { format!(" ({os})") });
+                let mut note = format!(
+                    "Connected{}",
+                    if os.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({os})")
+                    }
+                );
                 if !perms.input {
                     note.push_str(": view only (no mouse and keyboard allowed)");
                 }
@@ -511,12 +690,25 @@ fn run(st: &Shared, acts: Vec<Action>) {
                 if let Some(b) = el("w-cad") {
                     let _ = b.toggle_attribute_with_force("disabled", !perms.actions);
                 }
+                screens(st);
+                panel_perms(perms);
                 let _ = ui().canvas.focus();
             }
-            Action::Frame { seq, width, height, tiles, .. } => {
+            Action::Frame {
+                seq,
+                width,
+                height,
+                tiles,
+                ..
+            } => {
                 let start = {
                     let mut s = st.borrow_mut();
-                    s.frames.push_back(Frame { seq, width, height, tiles });
+                    s.frames.push_back(Frame {
+                        seq,
+                        width,
+                        height,
+                        tiles,
+                    });
                     !std::mem::replace(&mut s.drawing, true)
                 };
                 if start {
@@ -524,11 +716,25 @@ fn run(st: &Shared, acts: Vec<Action>) {
                     spawn_local(async move { draw_frames(st).await });
                 }
             }
-            Action::Clipboard(_) => {}
+            Action::Clipboard(t) => {
+                show("w-clip", !t.is_empty());
+                st.borrow_mut().remote_clip = t.clone();
+                copy_text(t, false);
+            }
+            Action::Chat(t) => {
+                chat_line(&t, false);
+                if el("w-chat").is_some_and(|e| e.has_attribute("hidden")) {
+                    if let Some(b) = el("w-chat-btn") {
+                        let _ = b.class_list().add_1("badge-dot");
+                    }
+                }
+            }
+            Action::Files(m) => file_msg(st, m),
             Action::Perms(p) => {
                 if let Some(b) = el("w-cad") {
                     let _ = b.toggle_attribute_with_force("disabled", !p.actions);
                 }
+                panel_perms(p);
             }
             Action::Closed(why) => {
                 ended(st, &why);
@@ -563,8 +769,12 @@ async fn draw_frames(st: Shared) {
             arr.push(&js_sys::Uint8Array::from(&t.jpeg[..]));
             let opts = web_sys::BlobPropertyBag::new();
             opts.set_type("image/jpeg");
-            let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&arr, &opts) else { continue };
-            let Ok(p) = win.create_image_bitmap_with_blob(&blob) else { continue };
+            let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&arr, &opts) else {
+                continue;
+            };
+            let Ok(p) = win.create_image_bitmap_with_blob(&blob) else {
+                continue;
+            };
             pending.push((t.x, t.y, p));
         }
         let all = js_sys::Array::new();
@@ -583,7 +793,637 @@ async fn draw_frames(st: Shared) {
         if st.borrow().epoch != epoch {
             continue;
         }
-        let acts = st.borrow_mut().session.as_mut().map(|s| s.frame_drawn(f.seq)).unwrap_or_default();
+        let acts = st
+            .borrow_mut()
+            .session
+            .as_mut()
+            .map(|s| s.frame_drawn(f.seq))
+            .unwrap_or_default();
         run(&st, acts);
+    }
+}
+
+// --- screens, chat, files and the clipboard ----------------------------------------------
+
+/// The screen picker, shown when the other computer has more than one.
+fn screens(st: &Shared) {
+    let Some(sel) = el("w-screens").and_then(|e| e.dyn_into::<HtmlSelectElement>().ok()) else {
+        return;
+    };
+    sel.set_inner_html("");
+    let (list, cur) = match st.borrow().session.as_ref() {
+        Some(s) => (s.displays().to_vec(), s.display()),
+        None => return,
+    };
+    for (n, d) in list.iter().enumerate() {
+        let Ok(o) = ui().doc.create_element("option") else {
+            continue;
+        };
+        let _ = o.set_attribute("value", &d.index.to_string());
+        let name = if d.name.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", d.name)
+        };
+        o.set_text_content(Some(&format!(
+            "Screen {}{name} ({}×{}){}",
+            n + 1,
+            d.width,
+            d.height,
+            if d.primary { ", main" } else { "" }
+        )));
+        if d.index == cur {
+            let _ = o.set_attribute("selected", "");
+        }
+        let _ = sel.append_child(&o);
+    }
+    show("w-screens", list.len() > 1);
+}
+
+/// Chat and file buttons follow what the other computer allows.
+fn panel_perms(p: Permissions) {
+    show("w-chat-btn", p.chat);
+    show("w-files-btn", p.file_transfer);
+    if !p.chat {
+        show("w-chat", false);
+    }
+    if !p.file_transfer {
+        show("w-files", false);
+    }
+}
+
+fn panels(st: &Shared) {
+    if let Some(sel) = el("w-screens").and_then(|e| e.dyn_into::<HtmlSelectElement>().ok()) {
+        let st = st.clone();
+        let s2 = sel.clone();
+        on(&sel, "change", move |_: web_sys::Event| {
+            if let Ok(i) = s2.value().parse::<u8>() {
+                let acts = st
+                    .borrow_mut()
+                    .session
+                    .as_mut()
+                    .map(|s| s.select_display(i))
+                    .unwrap_or_default();
+                run(&st, acts);
+            }
+            ui().canvas.focus().ok();
+        });
+    }
+    // Chat.
+    if let Some(b) = el("w-chat-btn") {
+        on(&b.clone(), "click", move |_: MouseEvent| {
+            let open = el("w-chat").is_some_and(|e| e.has_attribute("hidden"));
+            show("w-chat", open);
+            let _ = b.class_list().remove_1("badge-dot");
+            if open {
+                if let Some(i) = input("w-chat-in") {
+                    let _ = i.focus();
+                }
+            }
+        });
+    }
+    if let Some(b) = el("w-chat-x") {
+        on(&b, "click", move |_: MouseEvent| show("w-chat", false));
+    }
+    if let Some(f) = el("w-chat-form") {
+        let st = st.clone();
+        on(&f, "submit", move |e: web_sys::Event| {
+            e.prevent_default();
+            let Some(i) = input("w-chat-in") else { return };
+            let t = i.value();
+            if t.trim().is_empty() {
+                return;
+            }
+            let acts = st
+                .borrow_mut()
+                .session
+                .as_mut()
+                .map(|s| s.input(Msg::Chat(t.clone())))
+                .unwrap_or_default();
+            if !acts.is_empty() {
+                chat_line(&t, true);
+                i.set_value("");
+            }
+            run(&st, acts);
+        });
+    }
+    // Files.
+    if let Some(b) = el("w-files-btn") {
+        let st = st.clone();
+        on(&b, "click", move |_: MouseEvent| {
+            let open = el("w-files").is_some_and(|e| e.has_attribute("hidden"));
+            show("w-files", open);
+            if open {
+                let path = st.borrow().files.path.clone();
+                list(&st, path);
+            }
+        });
+    }
+    if let Some(b) = el("w-files-x") {
+        on(&b, "click", move |_: MouseEvent| show("w-files", false));
+    }
+    if let Some(b) = el("w-files-up") {
+        let st = st.clone();
+        on(&b, "click", move |_: MouseEvent| {
+            let up = st.borrow().files.path.as_deref().and_then(parent);
+            list(&st, up);
+        });
+    }
+    if let Some(ul) = el("w-files-list") {
+        let st = st.clone();
+        on(&ul, "click", move |e: MouseEvent| {
+            let Some(b) = e
+                .target()
+                .and_then(|t| t.dyn_into::<Element>().ok())
+                .and_then(|t| t.closest("button").ok().flatten())
+            else {
+                return;
+            };
+            let Some(path) = b.get_attribute("data-path") else {
+                return;
+            };
+            match b.get_attribute("data-act").as_deref() {
+                Some("open") => list(&st, Some(path)),
+                Some("get") => download(&st, path, false),
+                Some("getdir") => download(&st, path, true),
+                _ => {}
+            }
+        });
+    }
+    if let Some(pick) = input("w-files-pick") {
+        let st = st.clone();
+        let p2 = pick.clone();
+        on(&pick, "change", move |_: web_sys::Event| {
+            let mut files = Vec::new();
+            if let Some(l) = p2.files() {
+                for i in 0..l.length() {
+                    if let Some(f) = l.get(i) {
+                        files.push(f);
+                    }
+                }
+            }
+            p2.set_value("");
+            let (dir, epoch) = {
+                let s = st.borrow();
+                (s.files.path.clone(), s.epoch)
+            };
+            match dir {
+                Some(dir) if !files.is_empty() => {
+                    let st = st.clone();
+                    spawn_local(async move { upload(st, files, dir, epoch).await });
+                }
+                Some(_) => {}
+                None => files_note("Open a folder first, then upload into it."),
+            }
+        });
+    }
+    // The other computer's clipboard.
+    if let Some(b) = el("w-clip") {
+        let st = st.clone();
+        on(&b, "click", move |_: MouseEvent| {
+            let t = st.borrow().remote_clip.clone();
+            copy_text(t, true);
+        });
+    }
+}
+
+fn chat_line(t: &str, me: bool) {
+    let Some(log) = el("w-chat-log") else { return };
+    let Ok(p) = ui().doc.create_element("p") else {
+        return;
+    };
+    p.set_text_content(Some(&format!("{}: {t}", if me { "You" } else { "Them" })));
+    if me {
+        let _ = p.class_list().add_1("me");
+    }
+    let _ = log.append_child(&p);
+    log.set_scroll_top(log.scroll_height());
+}
+
+/// Put text on this computer's clipboard. Browsers allow it only on a secure
+/// page, and some only right after a click, so the button is the fallback.
+fn copy_text(t: String, clicked: bool) {
+    let Some(nav) = web_sys::window().map(|w| w.navigator()) else {
+        return;
+    };
+    let clip = js_sys::Reflect::get(&nav, &"clipboard".into())
+        .ok()
+        .filter(|v| v.is_object());
+    let f = clip
+        .as_ref()
+        .and_then(|c| js_sys::Reflect::get(c, &"writeText".into()).ok())
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+    let (Some(clip), Some(f)) = (clip, f) else {
+        if clicked {
+            status("This browser only allows copying on an https page");
+        }
+        return;
+    };
+    let Ok(p) = f
+        .call1(&clip, &JsValue::from_str(&t))
+        .and_then(|p| p.dyn_into::<js_sys::Promise>())
+    else {
+        return;
+    };
+    spawn_local(async move {
+        match JsFuture::from(p).await {
+            Ok(_) => status("Copied the other computer's clipboard"),
+            Err(_) if clicked => status("The browser didn't allow copying"),
+            Err(_) => {
+                status("The other computer copied text: press Copy their clipboard to copy it here")
+            }
+        }
+    });
+}
+
+fn files_note(t: &str) {
+    set_text("w-files-msg", t);
+}
+
+fn next_id(st: &Shared) -> u32 {
+    let mut s = st.borrow_mut();
+    s.next_id = s.next_id.wrapping_add(1).max(1);
+    s.next_id
+}
+
+/// List a folder on the other computer, or its drives and home folder.
+fn list(st: &Shared, path: Option<String>) {
+    let req = next_id(st);
+    st.borrow_mut().files.list_req = req;
+    files_note("Loading…");
+    send(
+        st,
+        match path {
+            Some(path) => Msg::ListDir { req, path },
+            None => Msg::Roots { req },
+        },
+    );
+}
+
+fn download(st: &Shared, path: String, folder: bool) {
+    let xfer = next_id(st);
+    let folder = folder.then(|| {
+        (
+            format!("{}.zip", base_name(&path)),
+            crate::zip::Zip::default(),
+        )
+    });
+    st.borrow_mut().files.downloads.insert(
+        xfer,
+        Download {
+            folder,
+            ..Default::default()
+        },
+    );
+    files_note(&format!("Downloading {}…", base_name(&path)));
+    send(st, Msg::Download { xfer, path });
+}
+
+async fn upload(st: Shared, files: Vec<web_sys::File>, dir: String, epoch: u32) {
+    let xfer = next_id(&st);
+    st.borrow_mut().files.uploads.insert(xfer);
+    let n = files.len();
+    files_note(&format!(
+        "Sending {n} file{}…",
+        if n == 1 { "" } else { "s" }
+    ));
+    send(&st, Msg::Upload { xfer, dir });
+    for f in files {
+        let name: String = f
+            .name()
+            .chars()
+            .map(|c| if c == '/' || c == '\\' { '_' } else { c })
+            .collect();
+        let size = f.size();
+        send(
+            &st,
+            Msg::FileStart {
+                xfer,
+                path: name.clone(),
+                size: size as u64,
+            },
+        );
+        let mut off = 0.0;
+        while off < size {
+            let end = (off + FILE_CHUNK as f64).min(size);
+            let Ok(part) = f.slice_with_f64_and_f64(off, end) else {
+                return fail_upload(&st, xfer, &name);
+            };
+            let Ok(buf) = JsFuture::from(part.array_buffer()).await else {
+                return fail_upload(&st, xfer, &name);
+            };
+            if st.borrow().epoch != epoch {
+                return;
+            }
+            send(
+                &st,
+                Msg::FileChunk {
+                    xfer,
+                    data: js_sys::Uint8Array::new(&buf).to_vec(),
+                },
+            );
+            off = end;
+            while st
+                .borrow()
+                .relay
+                .as_ref()
+                .is_some_and(|ws| ws.buffered_amount() > UPLOAD_BUFFER)
+            {
+                sleep(50).await;
+                if st.borrow().epoch != epoch {
+                    return;
+                }
+            }
+        }
+        send(&st, Msg::FileEnd { xfer });
+    }
+    send(&st, Msg::TransferDone { xfer, error: None });
+}
+
+fn fail_upload(st: &Shared, xfer: u32, name: &str) {
+    send(st, Msg::FileCancel { xfer });
+    st.borrow_mut().files.uploads.remove(&xfer);
+    files_note(&format!("Couldn't read {name} on this computer"));
+}
+
+async fn sleep(ms: i32) {
+    let p = js_sys::Promise::new(&mut |done, _| {
+        if let Some(w) = web_sys::window() {
+            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&done, ms);
+        }
+    });
+    let _ = JsFuture::from(p).await;
+}
+
+/// Answers from the other computer for the file panel.
+fn file_msg(st: &Shared, m: Msg) {
+    match m {
+        Msg::RootsList { req, roots } if req == st.borrow().files.list_req => {
+            st.borrow_mut().files.path = None;
+            let entries: Vec<(String, String, Option<u64>)> =
+                roots.into_iter().map(|r| (r.clone(), r, None)).collect();
+            show_list("Drives and home folder", &entries, true);
+            if let Some(n) = st.borrow_mut().files.note.take() {
+                files_note(&n);
+            }
+        }
+        Msg::DirEntries {
+            req,
+            path,
+            mut entries,
+        } if req == st.borrow().files.list_req => {
+            entries.sort_by(|a: &FileEntry, b: &FileEntry| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            let rows: Vec<(String, String, Option<u64>)> = entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.name.clone(),
+                        join(&path, &e.name),
+                        (!e.is_dir).then_some(e.size),
+                    )
+                })
+                .collect();
+            show_list(&path, &rows, false);
+            st.borrow_mut().files.path = Some(path);
+            if let Some(n) = st.borrow_mut().files.note.take() {
+                files_note(&n);
+            }
+        }
+        Msg::FsError { req, msg } if req == st.borrow().files.list_req => files_note(&msg),
+        Msg::FileStart { xfer, path, size } => {
+            let mut s = st.borrow_mut();
+            if let Some(d) = s.files.downloads.get_mut(&xfer) {
+                if path.ends_with('/') {
+                    if let Some((_, z)) = d.folder.as_mut() {
+                        z.add(&path, b"");
+                    }
+                } else {
+                    d.name = if d.folder.is_some() {
+                        path
+                    } else {
+                        base_name(&path).to_string()
+                    };
+                    d.data = Vec::with_capacity(
+                        (size as usize).min(DOWNLOAD_MAX - d.total.min(DOWNLOAD_MAX)),
+                    );
+                }
+            }
+        }
+        Msg::FileChunk { xfer, data } => {
+            let over = {
+                let mut s = st.borrow_mut();
+                let Some(d) = s.files.downloads.get_mut(&xfer) else {
+                    return;
+                };
+                d.total += data.len();
+                if d.total > DOWNLOAD_MAX {
+                    true
+                } else {
+                    d.data.extend_from_slice(&data);
+                    false
+                }
+            };
+            if over {
+                st.borrow_mut().files.downloads.remove(&xfer);
+                send(st, Msg::FileCancel { xfer });
+                files_note("That's over 1 GB, too much to download in a browser. Use the Tether app for it.");
+            }
+        }
+        Msg::FileEnd { xfer } => {
+            let done = {
+                let mut s = st.borrow_mut();
+                let Some(d) = s
+                    .files
+                    .downloads
+                    .get_mut(&xfer)
+                    .filter(|d| !d.name.is_empty())
+                else {
+                    return;
+                };
+                d.files += 1;
+                let (name, data) = (std::mem::take(&mut d.name), std::mem::take(&mut d.data));
+                match d.folder.as_mut() {
+                    Some((_, z)) => {
+                        z.add(&name, &data);
+                        None
+                    }
+                    None => Some((name, data)),
+                }
+            };
+            if let Some((name, data)) = done {
+                save(&name, &data);
+            }
+        }
+        Msg::FileError { xfer, msg } => {
+            if st.borrow().files.downloads.contains_key(&xfer)
+                || st.borrow().files.uploads.contains(&xfer)
+            {
+                files_note(&msg);
+            }
+        }
+        Msg::TransferDone { xfer, error } => {
+            let down = st.borrow_mut().files.downloads.remove(&xfer);
+            let up = st.borrow_mut().files.uploads.remove(&xfer);
+            if let Some(d) = down {
+                match error {
+                    Some(e) => files_note(&format!("The download stopped: {e}")),
+                    None => {
+                        if let Some((name, z)) = d.folder {
+                            save(&name, &z.finish());
+                        }
+                        files_note(&format!(
+                            "Downloaded {} file{}",
+                            d.files,
+                            if d.files == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+            } else if up {
+                match error {
+                    Some(e) => files_note(&format!("The upload stopped: {e}")),
+                    None => {
+                        let path = st.borrow().files.path.clone();
+                        list(st, path);
+                        st.borrow_mut().files.note = Some("Sent".into());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Fill the file list: (name, path on the other computer, size for a file).
+fn show_list(title: &str, rows: &[(String, String, Option<u64>)], roots: bool) {
+    set_text("w-files-path", title);
+    files_note(if rows.is_empty() {
+        "This folder is empty"
+    } else {
+        ""
+    });
+    let Some(ul) = el("w-files-list") else { return };
+    ul.set_inner_html("");
+    let doc = ui().doc.clone();
+    for (name, path, size) in rows {
+        let (Ok(li), Ok(b)) = (doc.create_element("li"), doc.create_element("button")) else {
+            continue;
+        };
+        let _ = b.set_attribute("type", "button");
+        let _ = b.set_attribute("data-path", path);
+        let _ = b.set_attribute("data-act", if size.is_some() { "get" } else { "open" });
+        let _ = b.set_attribute("title", if size.is_some() { "Download" } else { "Open" });
+        let folder_name = if name.ends_with(['/', '\\']) {
+            name.clone()
+        } else {
+            format!("{name}/")
+        };
+        b.set_text_content(Some(&if size.is_some() {
+            name.clone()
+        } else {
+            folder_name
+        }));
+        let _ = li.append_child(&b);
+        if roots {
+            let _ = ul.append_child(&li);
+            continue;
+        }
+        let Ok(extra) = doc.create_element(if size.is_some() { "span" } else { "button" }) else {
+            continue;
+        };
+        match size {
+            Some(n) => {
+                let _ = extra.set_attribute("class", "size");
+                extra.set_text_content(Some(&pretty_size(*n)));
+            }
+            None => {
+                let _ = extra.set_attribute("type", "button");
+                let _ = extra.set_attribute("class", "size");
+                let _ = extra.set_attribute("data-path", path);
+                let _ = extra.set_attribute("data-act", "getdir");
+                let _ = extra.set_attribute("title", "Download this folder as a zip");
+                extra.set_text_content(Some("Download"));
+            }
+        }
+        let _ = li.append_child(&extra);
+        let _ = ul.append_child(&li);
+    }
+}
+
+/// Hand a downloaded file to the browser.
+fn save(name: &str, data: &[u8]) {
+    let arr = js_sys::Array::new();
+    arr.push(&js_sys::Uint8Array::from(data));
+    let Ok(blob) = Blob::new_with_u8_array_sequence(&arr) else {
+        return;
+    };
+    let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else {
+        return;
+    };
+    if let Ok(a) = ui().doc.create_element("a").and_then(|a| {
+        a.dyn_into::<web_sys::HtmlAnchorElement>()
+            .map_err(Into::into)
+    }) {
+        a.set_href(&url);
+        a.set_download(name);
+        a.click();
+    }
+    // Let the download start before the memory goes.
+    let revoke = Closure::once_into_js(move || {
+        let _ = web_sys::Url::revoke_object_url(&url);
+    });
+    if let Some(w) = web_sys::window() {
+        let _ =
+            w.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 60_000);
+    }
+}
+
+fn sep_of(p: &str) -> char {
+    if p.contains('\\') && !p.contains('/') {
+        '\\'
+    } else {
+        '/'
+    }
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir.ends_with(['/', '\\']) {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}{}{name}", sep_of(dir))
+    }
+}
+
+/// The folder above `p`, or `None` at a drive or `/` (back to the drive list).
+fn parent(p: &str) -> Option<String> {
+    let t = p.trim_end_matches(['/', '\\']);
+    let i = t.rfind(['/', '\\'])?;
+    let head = &t[..i];
+    if head.is_empty() {
+        return (!t.is_empty()).then(|| "/".to_string());
+    }
+    if head.ends_with(':') {
+        return Some(format!("{head}\\"));
+    }
+    Some(head.to_string())
+}
+
+fn base_name(p: &str) -> &str {
+    p.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(p)
+}
+
+fn pretty_size(n: u64) -> String {
+    let f = n as f64;
+    match n {
+        0..=1023 => format!("{n} B"),
+        1024..=1_048_575 => format!("{:.0} KB", f / 1024.0),
+        1_048_576..=1_073_741_823 => format!("{:.1} MB", f / 1_048_576.0),
+        _ => format!("{:.1} GB", f / 1_073_741_824.0),
     }
 }

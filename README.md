@@ -402,7 +402,9 @@ re-signed after the change: right-click it and choose Open the first time.
 People can control a computer from a browser at `https://<server>/web/`:
 the ID and password, then the screen with mouse and keyboard, pasting text
 (Ctrl+V into the screen, or the "Type it" box), view only, Ctrl+Alt+Del,
-full screen and disconnect. It is the Rust client compiled to WebAssembly
+full screen and disconnect. It also has what RustDesk's web client has: a
+screen picker, chat, file transfer (download files, a folder as a .zip,
+upload into the open folder) and the other computer's clipboard. It is the Rust client compiled to WebAssembly
 (`crates/tether-web`), so sessions are end-to-end encrypted like the app's:
 the server and relays only see ciphertext. The browser remembers each
 computer's key the first time (in its local storage) and refuses a computer
