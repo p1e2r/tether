@@ -8893,7 +8893,7 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "tether-proto",
  "windows 0.61.3",
- "winreg",
+ "winreg 0.56.0",
  "winresource",
 ]
 
