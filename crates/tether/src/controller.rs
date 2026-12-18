@@ -73,6 +73,10 @@ pub enum Event {
     FollowDisplay(u8),
     /// An action (lock, restart, Ctrl+Alt+Del) ran over there, or why not.
     ActionDone { action: RemoteAction, error: Option<String> },
+    /// Terminal sessions: what the shell over there printed.
+    Term(Vec<u8>),
+    /// The shell over there ended, or couldn't start (why).
+    TermExit { code: Option<i32>, error: Option<String> },
     Closed(String),
 }
 
@@ -585,6 +589,8 @@ async fn run(
                         }
                     }
                     Msg::Chat(t) => emit(Event::Chat(t)),
+                    Msg::TermData(d) => emit(Event::Term(d)),
+                    Msg::TermExit { code, error } => emit(Event::TermExit { code, error }),
                     Msg::Perms(p) => emit(Event::Perms(p)),
                     m @ (Msg::RootsList { .. } | Msg::DirEntries { .. } | Msg::FsOk { .. } | Msg::FsError { .. }) => emit(Event::Fs(m)),
                     Msg::FileError { xfer, msg } => {

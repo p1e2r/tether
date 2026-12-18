@@ -30,7 +30,7 @@
 //! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--note text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                [--forward local_port:host:port]... [--record] [--privacy] [--wait seconds]
-//!                [--action lock|restart|ctrl-alt-del] [--resolution WxH]
+//!                [--action lock|restart|ctrl-alt-del] [--resolution WxH] [--terminal command]
 //!                                connect without a window (scripting, tunnels and tests)
 //! tether recordings [export <file.tether-rec> [out.avi] [--fps n]]
 //!                                list session recordings, or turn one into a video
@@ -59,6 +59,7 @@ mod recording;
 mod resolution;
 mod service;
 mod sso;
+mod term;
 mod tunnel;
 mod ui;
 
@@ -583,7 +584,10 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
             tunnel::Forward::parse(s).with_context(|| format!("{s:?}: use --forward local_port:host:port, e.g. 8080:localhost:80"))
         })
         .collect::<Result<_>>()?;
-    let kind = if !forwards.is_empty() {
+    let terminal = flag(args, "--terminal").map(str::to_string);
+    let kind = if terminal.is_some() {
+        SessionKind::Terminal
+    } else if !forwards.is_empty() {
         SessionKind::Tunnel
     } else if args.iter().any(|a| a == "--view-only") {
         SessionKind::View
@@ -712,6 +716,12 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 if let Some((width, height)) = resolution {
                     h.to_host.send(Msg::SetResolution { display: 0, width, height })?;
                 }
+                if let Some(c) = &terminal {
+                    // Run the command in the other computer's shell, then end it.
+                    h.to_host.send(Msg::TermSize { cols: 120, rows: 40 })?;
+                    h.to_host.send(Msg::TermData(format!("{c}\rexit\r").into_bytes()))?;
+                    pending += 1;
+                }
                 if let Some(p) = &ls {
                     h.to_host.send(Msg::ListDir { req: 1, path: p.clone() })?;
                     pending += 1;
@@ -748,6 +758,20 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
             controller::Event::Resolutions { display, current, list } => {
                 let l: Vec<String> = list.iter().map(|(w, h)| format!("{w}x{h}")).collect();
                 println!("display {} is {}x{}; can switch to {}", display + 1, current.0, current.1, l.join(", "));
+            }
+            controller::Event::Term(d) => {
+                use std::io::Write;
+                let mut out = std::io::stdout();
+                out.write_all(&d)?;
+                out.flush()?;
+            }
+            controller::Event::TermExit { code, error } => {
+                pending = pending.saturating_sub(1);
+                finish_at = Some(tokio::time::Instant::now());
+                match error {
+                    Some(e) => println!("\nterminal: {e}"),
+                    None => println!("\nthe shell ended ({})", code.map_or("no exit code".into(), |c| format!("exit code {c}"))),
+                }
             }
             controller::Event::Clipboard(t) => println!("remote clipboard: {t}"),
             controller::Event::Chat(t) => println!("chat: {t}"),

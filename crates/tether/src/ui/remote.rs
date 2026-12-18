@@ -4,6 +4,7 @@
 
 use super::{
     files::FilesView,
+    terminal::TermView,
     tunnels::TunnelView,
     theme::{Theme, c, font, shape, theme},
     open_remote_window,
@@ -68,7 +69,7 @@ pub struct Session {
     pub(super) info: Option<HostInfo>,
     key_changed: bool,
     quality: Quality,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     /// Where the screen was last drawn and its scale (window px per remote px).
     view: Rc<Cell<Option<(Bounds<Pixels>, f32)>>>,
     last_mouse: (i32, i32),
@@ -81,6 +82,8 @@ pub struct Session {
     chat_input: Entity<TextField>,
     pub(super) files: Option<FilesView>,
     pub(super) tunnel: Option<TunnelView>,
+    /// Terminal sessions: the shell's screen.
+    pub(super) term: Option<TermView>,
     /// This side records the session: the file and when it started.
     recording: Option<(std::path::PathBuf, Instant)>,
     /// The other computer records the session itself.
@@ -220,6 +223,20 @@ impl Session {
             Event::Status(s) => {
                 if self.restarting.is_none() {
                     self.status = s
+                }
+            }
+            Event::Term(d) => {
+                if let Some(t) = self.term.as_mut() {
+                    t.feed(&d)
+                }
+            }
+            Event::TermExit { code, error } => {
+                if let Some(t) = self.term.as_mut() {
+                    t.ended = Some(match (error, code) {
+                        (Some(e), _) => format!("The terminal closed: {e}."),
+                        (None, Some(c)) => format!("The shell ended (exit code {c})."),
+                        (None, None) => "The shell ended.".into(),
+                    });
                 }
             }
             Event::NeedPassword { waiting, error } => self.need_pw = Some(NeedPassword { waiting, error }),
@@ -788,6 +805,7 @@ impl RemoteWindow {
             FilesView::new(None, input)
         });
         let tunnel = (kind == SessionKind::Tunnel).then(|| TunnelView::new(cx));
+        let term = (kind == SessionKind::Terminal).then(TermView::new);
         let s = Session {
             target,
             kind,
@@ -820,6 +838,7 @@ impl RemoteWindow {
             chat_input,
             files,
             tunnel,
+            term,
             recording: None,
             host_recording: false,
             sound: false,
@@ -1072,6 +1091,7 @@ impl RemoteWindow {
             let ic = match s.kind {
                 SessionKind::FileTransfer => "folder",
                 SessionKind::Tunnel => "cable",
+                SessionKind::Terminal => "terminal",
                 _ => "monitor",
             };
             let dot = if s.connected { t.ok } else if s.closed.is_some() { t.err } else { t.warn };
@@ -2251,6 +2271,8 @@ impl Render for RemoteWindow {
                 body = body.child(self.files_tab(idx, t, cx));
             } else if self.tabs[idx].kind == SessionKind::Tunnel {
                 body = body.child(self.tunnel_tab(idx, t, cx));
+            } else if self.tabs[idx].kind == SessionKind::Terminal {
+                body = body.child(self.terminal_tab(idx, t, window, cx));
             } else {
                 body = body.child(self.screen(idx, window, cx));
                 if self.tabs[idx].connected {

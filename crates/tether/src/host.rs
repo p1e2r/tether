@@ -349,6 +349,9 @@ async fn serve(
     // controller numbers its own from 1.
     let mut clip_xfer = 0xC000_0000u32;
     let (mut tunnels, mut tunnel_rx) = crate::tunnel::Tunnels::new();
+    // A Terminal session's shell, started when the controller says its size.
+    let (term_tx, mut term_rx) = mpsc::channel::<crate::term::Ev>(64);
+    let mut shell: Option<crate::term::Shell> = None;
     // Show something about this session in the connection window.
     let flag = |f: &dyn Fn(&mut crate::core::Incoming)| {
         if let Some(i) = core.state.lock().unwrap().incoming.iter_mut().find(|i| i.session == session) {
@@ -459,6 +462,14 @@ async fn serve(
                     tx.send(&m).await?
                 }
                 Some(p) = voice_rx.recv() => if voice.is_some() { tx.send(&Msg::Voice(p)).await? },
+                Some(ev) = term_rx.recv() => match ev {
+                    crate::term::Ev::Data(d) => tx.send(&Msg::TermData(d)).await?,
+                    crate::term::Ev::Exit(code) => {
+                        info!("the terminal for {who} ended ({code:?})");
+                        shell = None;
+                        tx.send(&Msg::TermExit { code, error: None }).await?;
+                    }
+                },
                 Some(m) = fs_rx.recv() => {
                     if let Msg::TransferDone { xfer, error } = &m {
                         downloads.remove(xfer);
@@ -536,7 +547,9 @@ async fn serve(
                     audit(AuditEvent::Action { session: session.to_string(), action: crate::actions::name(action).into(), error: error.clone() });
                     tx.send(&Msg::ActionDone { action, error }).await?;
                 }
-                f = frame_rx.recv() => match f {
+                // Only while capturing: a closed channel is always ready and
+                // would spin this loop (file transfer, tunnel and terminal sessions).
+                f = frame_rx.recv(), if capture_thread.is_some() => match f {
                     Some(f) => {
                         if let (Some(r), Msg::Frame { width, height, full, tiles, .. }) = (rec.as_mut(), &f) {
                             r.frame(*width, *height, *full, tiles);
@@ -555,6 +568,10 @@ async fn serve(
                         // The person here turned privacy mode off.
                         flag(&|i| i.privacy = false);
                         tx.send(&Msg::PrivacyState { on: false, error: Some("the person at that computer turned privacy mode off".into()) }).await?;
+                    }
+                    if !perms.terminal && shell.take().is_some() {
+                        // The person here turned the terminal off.
+                        tx.send(&Msg::TermExit { code: None, error: Some("the person at that computer turned the terminal off".into()) }).await?;
                     }
                     if !perms.tunnel && !tunnels.is_empty() {
                         // The person here turned tunnels off.
@@ -823,6 +840,26 @@ async fn serve(
                         Msg::TunnelData { id, data } if perms.tunnel => tunnels.data(id, data),
                         Msg::TunnelClose { id } => {
                             tunnels.close(id);
+                        }
+                        Msg::TermSize { cols, rows } if kind == SessionKind::Terminal && perms.terminal => match &shell {
+                            Some(sh) => sh.resize(cols, rows),
+                            None => {
+                                let t = term_tx.clone();
+                                match tokio::task::spawn_blocking(move || crate::term::Shell::spawn(cols, rows, t)).await? {
+                                    Ok(sh) => {
+                                        info!("{who} opened a terminal");
+                                        shell = Some(sh);
+                                    }
+                                    Err(err) => tx.send(&Msg::TermExit { code: None, error: Some(format!("{err:#}")) }).await?,
+                                }
+                            }
+                        },
+                        Msg::TermData(d) if perms.terminal => {
+                            if let Some(sh) = shell.as_mut() {
+                                if let Err(err) = sh.write(&d) {
+                                    info!("terminal for {who}: {err:#}");
+                                }
+                            }
                         }
                         Msg::Ping(n) => tx.send(&Msg::Pong(n)).await?,
                         Msg::Bye(_) => break,

@@ -17,6 +17,7 @@ mod ontop;
 mod recordings;
 mod remote;
 mod theme;
+mod terminal;
 mod tunnels;
 mod widgets;
 
@@ -44,6 +45,7 @@ pub struct Windows {
     pub remote: Option<WindowHandle<remote::RemoteWindow>>,
     pub files: Option<WindowHandle<remote::RemoteWindow>>,
     pub tunnels: Option<WindowHandle<remote::RemoteWindow>>,
+    pub terminals: Option<WindowHandle<remote::RemoteWindow>>,
     pub cm: Option<WindowHandle<cm::CmWindow>>,
     pub recordings: Option<WindowHandle<recordings::RecordingsWindow>>,
     /// The connection window is being opened.
@@ -66,7 +68,7 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
         brand::init(&core.cfg().provision);
         cx.set_global(theme::Pref(core.cfg().theme));
         theme::sync(cx);
-        cx.set_global(Windows { core: core.clone(), remote: None, files: None, tunnels: None, cm: None, recordings: None, cm_opening: false });
+        cx.set_global(Windows { core: core.clone(), remote: None, files: None, tunnels: None, terminals: None, cm: None, recordings: None, cm_opening: false });
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -145,11 +147,12 @@ pub fn open_session(cx: &mut App, target: String, password: String, kind: Sessio
     // File transfer and port forwarding each get a window of their own, as in RustDesk.
     let files = kind == SessionKind::FileTransfer;
     let tunnel = kind == SessionKind::Tunnel;
+    let terminal = kind == SessionKind::Terminal;
     let w = cx.global::<Windows>();
     let core = w.core.clone();
     // "Open each session in a new window" (RustDesk's tabs off).
-    let own = !files && !tunnel && core.cfg().new_window;
-    let existing = if files { w.files } else if tunnel { w.tunnels } else { w.remote };
+    let own = !files && !tunnel && !terminal && core.cfg().new_window;
+    let existing = if files { w.files } else if tunnel { w.tunnels } else if terminal { w.terminals } else { w.remote };
     if let Some(h) = existing.filter(|_| !own) {
         let (t, p) = (target.clone(), password.clone());
         let ok = h.update(cx, move |view, window, cx| {
@@ -164,6 +167,8 @@ pub fn open_session(cx: &mut App, target: String, password: String, kind: Sessio
         "File Transfer"
     } else if tunnel {
         "Port Forward"
+    } else if terminal {
+        "Terminal"
     } else {
         "Remote Desktop"
     };
@@ -179,6 +184,8 @@ pub fn open_session(cx: &mut App, target: String, password: String, kind: Sessio
                     w.files = Some(h)
                 } else if tunnel {
                     w.tunnels = Some(h)
+                } else if terminal {
+                    w.terminals = Some(h)
                 } else {
                     w.remote = Some(h)
                 }
@@ -199,6 +206,7 @@ fn open_remote_window(
     let (wd, ht) = match title {
         "File Transfer" => (1000., 640.),
         "Port Forward" => (760., 480.),
+        "Terminal" => (900., 560.),
         _ => (1200., 760.),
     };
     let bounds = Bounds::centered(None, size(px(wd), px(ht)), cx);

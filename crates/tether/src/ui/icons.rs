@@ -63,6 +63,7 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("settings", "settings"),
     ("shield-check", "verified_user"),
     ("star", "star"),
+    ("terminal", "terminal"),
     ("trash", "delete"),
     ("tv-minimal", "tv"),
     ("user", "person"),
