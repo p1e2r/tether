@@ -138,6 +138,8 @@ async fn serve(
         Some("your IP address isn't on this computer's whitelist")
     } else if cfg.require_login() && controller.user.is_none() {
         Some("this computer only lets in people logged in to its server")
+    } else if cfg.only_window_open && !core.ui.load(Ordering::Relaxed) {
+        Some("this computer only lets people in while its Tether window is open")
     } else {
         kind_refused(kind, perms)
     };
@@ -173,9 +175,13 @@ async fn serve(
     };
     let check = |p: &[u8]| {
         let otp = core.state.lock().unwrap().otp.clone();
+        // "Password verification method": the one-time password, the
+        // permanent one, or both. A permanent password set by the
+        // organization always counts.
         let otp_ok = !otp.is_empty()
+            && cfg.verify.one_time()
             && crypto::ct_eq(p, &crypto::password_proof(&crypto::password_verifier(&cfg.salt, &otp), &hash));
-        let perm_ok = cfg.permanent.as_deref().is_some_and(|v| {
+        let perm_ok = (cfg.verify.permanent() || cfg.permanent_managed) && cfg.permanent.as_deref().is_some_and(|v| {
             <[u8; 32]>::try_from(v).is_ok_and(|v| crypto::ct_eq(p, &crypto::password_proof(&v, &hash)))
         });
         otp_ok || perm_ok
@@ -486,9 +492,21 @@ async fn serve(
                 }
             }
         }
+        // "Auto disconnect after inactivity": nothing from the other side
+        // (mouse, keys, files, chat) for this long closes the session.
+        let idle = (cfg.idle_minutes > 0).then(|| Duration::from_secs(u64::from(cfg.idle_minutes) * 60));
+        let mut last_active = tokio::time::Instant::now();
+        let mut idle_check = tokio::time::interval(Duration::from_secs(15));
         loop {
             tokio::select! {
                 _ = cancel.notified() => break,
+                _ = idle_check.tick(), if idle.is_some() => {
+                    if idle.is_some_and(|d| last_active.elapsed() >= d) {
+                        info!("closing the session with {who}: no activity for {} minutes", cfg.idle_minutes);
+                        let _ = tx.send(&Msg::Bye(format!("closed after {} minutes without activity", cfg.idle_minutes))).await;
+                        break;
+                    }
+                }
                 Some(mut m) = peer_rx.recv() => {
                     // The person here answered or ended a voice call.
                     if let Msg::VoiceState { on, .. } = m {
@@ -633,6 +651,9 @@ async fn serve(
                         for id in tunnels.close_all() {
                             tx.send(&Msg::TunnelClose { id }).await?;
                         }
+                    }
+                    if !matches!(m, Msg::FrameAck { .. } | Msg::Ping(_) | Msg::Pong(_)) {
+                        last_active = tokio::time::Instant::now();
                     }
                     match m {
                         Msg::FrameAck { .. } => ctl.ack(),

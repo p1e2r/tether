@@ -111,6 +111,58 @@ pub struct Config {
     /// asking (Wayland), when the portal gives one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wayland_token: Option<String>,
+    /// Which password lets people in (RustDesk's "Password verification
+    /// method").
+    #[serde(default)]
+    pub verify: Verify,
+    /// Length of the one-time password: 6, 8 or 10.
+    #[serde(default = "six")]
+    pub otp_len: u8,
+    /// One-time passwords made of digits only.
+    #[serde(default)]
+    pub otp_digits: bool,
+    /// Verifier of the PIN that unlocks Settings (salted with `salt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_pin: Option<Vec<u8>>,
+    /// Close an incoming session after this many minutes with no mouse or
+    /// keyboard from the other side (0: never).
+    #[serde(default)]
+    pub idle_minutes: u16,
+    /// Only let people in while this app's window is open.
+    #[serde(default)]
+    pub only_window_open: bool,
+}
+
+fn six() -> u8 {
+    6
+}
+
+/// Which password lets an incoming session in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verify {
+    /// The one-time password or the permanent one.
+    #[default]
+    Both,
+    OneTime,
+    Permanent,
+}
+
+impl Verify {
+    pub const ALL: [Verify; 3] = [Verify::OneTime, Verify::Permanent, Verify::Both];
+    pub fn label(self) -> &'static str {
+        match self {
+            Verify::OneTime => "Use one-time password",
+            Verify::Permanent => "Use permanent password",
+            Verify::Both => "Use both passwords",
+        }
+    }
+    pub fn one_time(self) -> bool {
+        self != Verify::Permanent
+    }
+    pub fn permanent(self) -> bool {
+        self != Verify::OneTime
+    }
 }
 
 fn default_direct_port() -> u16 {
@@ -466,6 +518,12 @@ impl Config {
                 book_merged: Vec::new(),
                 language: String::new(),
                 wayland_token: None,
+                verify: Verify::Both,
+                otp_len: 6,
+                otp_digits: false,
+                settings_pin: None,
+                idle_minutes: 0,
+                only_window_open: false,
             },
         };
         if let Err(e) = apply_provision(&mut cfg, prov) {
@@ -680,8 +738,33 @@ impl Config {
     }
 
     /// Length of the one-time password (0: none).
+    /// Set or remove the PIN that unlocks the security settings.
+    pub fn set_pin(&mut self, pin: Option<&str>) {
+        self.settings_pin = pin.map(|p| crypto::password_verifier(&self.salt, p.trim()).to_vec());
+    }
+
+    /// The PIN unlocks the security settings (or none is set).
+    pub fn pin_ok(&self, pin: &str) -> bool {
+        match &self.settings_pin {
+            None => true,
+            Some(v) => crypto::ct_eq(v, &crypto::password_verifier(&self.salt, pin.trim())),
+        }
+    }
+
+    /// The one-time password's length: the strategy's when it sets one
+    /// (0 turns one-time passwords off), else this computer's choice.
+    /// "Use permanent password" turns it off too.
     pub fn otp_length(&self) -> usize {
-        self.managed.otp_length.map(usize::from).unwrap_or(6)
+        if let Some(n) = self.managed.otp_length {
+            return usize::from(n);
+        }
+        if !self.verify.one_time() {
+            return 0;
+        }
+        match self.otp_len {
+            8 | 10 => usize::from(self.otp_len),
+            _ => 6,
+        }
     }
 
     /// Highest image quality and frame rate a session may ask for. A
@@ -843,6 +926,29 @@ mod book_tests {
         c.set_permanent(Some(&crypto::random_password(12)));
         assert!(c.apply_strategy(Strategy::default()));
         assert!(c.permanent.is_some() && !c.is_managed() && c.direct_on());
+    }
+
+    #[test]
+    fn security_options() {
+        let mut c = cfg();
+        assert_eq!(c.otp_length(), 6);
+        c.otp_len = 10;
+        assert_eq!(c.otp_length(), 10);
+        c.otp_len = 7;
+        assert_eq!(c.otp_length(), 6, "only 6, 8 or 10");
+        c.otp_len = 8;
+        c.verify = Verify::Permanent;
+        assert_eq!(c.otp_length(), 0, "permanent only: no one-time password");
+        c.verify = Verify::OneTime;
+        assert!(c.apply_strategy(Strategy { otp_length: Some(10), ..Default::default() }));
+        assert_eq!(c.otp_length(), 10, "the strategy's length wins");
+        assert!(c.pin_ok("anything"), "no PIN set");
+        c.set_pin(Some("4321"));
+        assert!(c.pin_ok(" 4321 ") && !c.pin_ok("1234"));
+        c.set_pin(None);
+        assert!(c.settings_pin.is_none());
+        let d = tether_proto::crypto::random_digits(10);
+        assert!(d.len() == 10 && d.bytes().all(|b| b.is_ascii_digit()));
     }
 }
 

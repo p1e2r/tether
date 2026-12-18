@@ -224,7 +224,7 @@ impl Core {
                 id: cfg.last_id.clone(),
                 account: cfg.account.clone(),
                 link: Link::Connecting,
-                otp: otp(cfg.otp_length()),
+                otp: otp(&cfg),
                 cfg,
                 incoming: Vec::new(),
                 asks: Vec::new(),
@@ -281,7 +281,12 @@ impl Core {
 
     pub fn update_cfg(&self, f: impl FnOnce(&mut Config)) {
         let mut st = self.state.lock().unwrap();
+        let old = (st.cfg.otp_length(), st.cfg.otp_digits);
         f(&mut st.cfg);
+        // A new length or kind of one-time password takes effect at once.
+        if (st.cfg.otp_length(), st.cfg.otp_digits) != old {
+            st.otp = otp(&st.cfg);
+        }
         if let Err(e) = st.cfg.save() {
             warn!("saving config: {e:#}");
         }
@@ -296,7 +301,7 @@ impl Core {
 
     pub fn new_otp(&self) {
         let mut st = self.state.lock().unwrap();
-        st.otp = otp(st.cfg.otp_length());
+        st.otp = otp(&st.cfg);
         drop(st);
         self.changed();
     }
@@ -314,7 +319,7 @@ impl Core {
             warn!("saving config: {e:#}");
         }
         if st.cfg.otp_length() != old_len {
-            st.otp = otp(st.cfg.otp_length());
+            st.otp = otp(&st.cfg);
         }
         drop(st);
         self.changed();
@@ -751,8 +756,15 @@ fn host_of(authority: &str) -> &str {
 }
 
 /// A new one-time password (empty when they're turned off).
-fn otp(len: usize) -> String {
-    if len == 0 { String::new() } else { crypto::random_password(len) }
+fn otp(cfg: &Config) -> String {
+    let len = cfg.otp_length();
+    if len == 0 {
+        String::new()
+    } else if cfg.otp_digits {
+        crypto::random_digits(len)
+    } else {
+        crypto::random_password(len)
+    }
 }
 
 #[cfg(test)]

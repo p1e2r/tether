@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     books::Which,
-    config::{Accept, Peer, Quality, ThemePref},
+    config::{Accept, Peer, Quality, ThemePref, Verify},
     core::{CoreRef, Link},
 };
 use crate::i18n::{n_, tr, trf};
@@ -107,6 +107,12 @@ pub struct MainWindow {
     server: Entity<TextField>,
     perm: Entity<TextField>,
     perm2: Entity<TextField>,
+    pin: Entity<TextField>,
+    pin2: Entity<TextField>,
+    /// The PIN typed to unlock the security settings.
+    pin_unlock: Entity<TextField>,
+    /// The security settings were unlocked with the PIN in this window.
+    unlocked: bool,
     whitelist: Entity<TextField>,
     rename: Entity<TextField>,
     search: Entity<TextField>,
@@ -167,6 +173,10 @@ impl MainWindow {
         let server = cx.new(|cx| TextField::new("wss://remote.example.com", false, cx).mono());
         let perm = cx.new(|cx| TextField::new(n_("Password"), true, cx));
         let perm2 = cx.new(|cx| TextField::new(n_("Confirm password"), true, cx));
+        let pin = cx.new(|cx| TextField::new(n_("PIN"), true, cx));
+        let pin2 = cx.new(|cx| TextField::new(n_("Confirm PIN"), true, cx));
+        let pin_unlock = cx.new(|cx| TextField::new(n_("PIN"), true, cx));
+        cx.subscribe_in(&pin_unlock, window, |this, _, _: &Submit, _, cx| this.unlock(cx)).detach();
         let whitelist = cx.new(|cx| TextField::new("192.168.1.0/24, 10.0.0.5", false, cx).mono());
         let rename = cx.new(|cx| TextField::new(n_("Name"), false, cx));
         let search = cx.new(|cx| TextField::new(n_("Search ID, name or user"), false, cx));
@@ -200,6 +210,10 @@ impl MainWindow {
             server,
             perm,
             perm2,
+            pin,
+            pin2,
+            pin_unlock,
+            unlocked: false,
             whitelist,
             rename,
             search,
@@ -668,6 +682,19 @@ impl MainWindow {
                 cx.global_mut::<Windows>().cm = None;
             }
             (false, None) => {}
+        }
+    }
+
+    /// Unlock the security settings with the PIN typed.
+    fn unlock(&mut self, cx: &mut Context<Self>) {
+        let pin = self.pin_unlock.read(cx).text.clone();
+        let cfg = self.core.cfg();
+        if cfg.pin_ok(&pin) {
+            self.unlocked = true;
+            self.pin_unlock.update(cx, |f, cx| f.set("", cx));
+            cx.notify();
+        } else {
+            self.toast(tr("Wrong PIN"), cx);
         }
     }
 
@@ -1861,7 +1888,21 @@ impl MainWindow {
             }
             body = body.child(card);
         }
+        // A PIN keeps the security and network settings shut until typed
+        // (RustDesk's "Unlock security settings").
+        let pin_gate = cfg.settings_pin.is_some() && !self.unlocked && matches!(self.section, Section::Security | Section::Network);
+        if pin_gate {
+            body = body.child(
+                Self::card(t, tr("Unlock security settings"))
+                    .child(muted(tr("Type this computer's PIN to change its security and network settings.").into()))
+                    .child(self.pin_unlock.clone())
+                    .child(div().flex().justify_end().child(button(t, "pin-unlock", tr("Unlock"), Btn::Primary).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| this.unlock(cx),
+                    )))),
+            );
+        }
         match self.section {
+            _ if pin_gate => {}
             Section::General => {
                 let mut card = Self::card(t, tr("Theme"));
                 for (n, (v, label)) in [(ThemePref::Light, tr("Light")), (ThemePref::Dark, tr("Dark")), (ThemePref::System, tr("Follow system"))].into_iter().enumerate() {
@@ -2091,19 +2132,129 @@ impl MainWindow {
                 } else {
                     pw
                 };
+                let mut verify = Self::card(t, tr("Password verification"));
+                for (n, v) in Verify::ALL.into_iter().enumerate() {
+                    verify = verify.child(
+                        radio(t, ("verify", n), tr(v.label()), cfg.verify == v)
+                            .disabled(locked)
+                            .on_change(cx.listener(move |this, _: &bool, _, cx| {
+                                this.core.update_cfg(|c| c.verify = v);
+                                cx.notify();
+                            })),
+                    );
+                }
+                let otp_fixed = locked || m.otp_length.is_some();
                 let otp = Self::card(t, tr("One-time password")).child(muted(
-                    if cfg.otp_length() == 0 {
+                    if m.otp_length == Some(0) {
                         tr("Your organization turned one-time passwords off for this computer.").to_string()
+                    } else if cfg.otp_length() == 0 {
+                        tr("One-time passwords are off: only the permanent password lets people in.").to_string()
                     } else {
                         trf("A new one-time password ({0} characters) is made after every session.", &[&cfg.otp_length()])
                     },
                 ))
-                .child(
-                    div().flex().child(button(t, "otp-renew", tr("Make a new one now"), Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.core.new_otp();
-                        this.toast(tr("New one-time password made"), cx);
-                    }))),
-                );
+                .when(cfg.verify.one_time(), |card| {
+                    let mut lens = div().flex().flex_wrap().gap_4();
+                    for (n, len) in [6u8, 8, 10].into_iter().enumerate() {
+                        lens = lens.child(
+                            radio(t, ("otp-len", n), trf("{0} characters", &[&len]), cfg.otp_length() == usize::from(len))
+                                .disabled(otp_fixed)
+                                .on_change(cx.listener(move |this, _: &bool, _, cx| {
+                                    this.core.update_cfg(|c| c.otp_len = len);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    card.child(lens)
+                        .child(
+                            checkbox(t, "otp-digits", tr("Numbers only"), cfg.otp_digits).disabled(locked).on_change(cx.listener(
+                                |this, on: &CheckboxState, _, cx| {
+                                    let on = *on == CheckboxState::Checked;
+                                    this.core.update_cfg(|c| c.otp_digits = on);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(div().flex().child(button(t, "otp-renew", tr("Make a new one now"), Btn::Outline).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.core.new_otp();
+                                this.toast(tr("New one-time password made"), cx);
+                            },
+                        ))))
+                })
+                .when(m.otp_length.is_some(), |d| d.child(managed_note(tr("The one-time password's length is managed by your organization"))));
+
+                let mut idle_row = div().flex().flex_wrap().gap_4().pl(px(32.));
+                for (n, mins) in [5u16, 10, 30, 60].into_iter().enumerate() {
+                    idle_row = idle_row.child(
+                        radio(t, ("idle", n), trf("{0} minutes", &[&mins]), cfg.idle_minutes == mins)
+                            .disabled(locked)
+                            .on_change(cx.listener(move |this, _: &bool, _, cx| {
+                                this.core.update_cfg(|c| c.idle_minutes = mins);
+                                cx.notify();
+                            })),
+                    );
+                }
+                let sessions = Self::card(t, tr("Incoming sessions"))
+                    .child(
+                        checkbox(t, "only-window", tr("Only allow connections while the Tether window is open"), cfg.only_window_open)
+                            .disabled(locked)
+                            .on_change(cx.listener(|this, on: &CheckboxState, _, cx| {
+                                let on = *on == CheckboxState::Checked;
+                                this.core.update_cfg(|c| c.only_window_open = on);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        checkbox(t, "idle-close", tr("Close a session after the other side is inactive"), cfg.idle_minutes > 0)
+                            .disabled(locked)
+                            .on_change(cx.listener(|this, on: &CheckboxState, _, cx| {
+                                let on = *on == CheckboxState::Checked;
+                                this.core.update_cfg(|c| c.idle_minutes = if on { 10 } else { 0 });
+                                cx.notify();
+                            })),
+                    )
+                    .when(cfg.idle_minutes > 0, |d| d.child(idle_row));
+
+                let pin = Self::card(t, tr("PIN for security settings"))
+                    .child(muted(
+                        if cfg.settings_pin.is_some() {
+                            tr("A PIN is set. The security and network settings ask for it each time this window opens.")
+                        } else {
+                            tr("Set a PIN so nobody else at this computer can change its security and network settings.")
+                        }
+                        .into(),
+                    ))
+                    .when(!locked, |card| {
+                        card.child(self.pin.clone()).child(self.pin2.clone()).child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .justify_end()
+                                .when(cfg.settings_pin.is_some(), |d| {
+                                    d.child(button(t, "rm-pin", tr("Remove"), Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.core.update_cfg(|c| c.set_pin(None));
+                                        this.toast(tr("PIN removed"), cx);
+                                    })))
+                                })
+                                .child(button(t, "set-pin", tr("Set"), Btn::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    let (a, b) = (this.pin.read(cx).text.trim().to_string(), this.pin2.read(cx).text.trim().to_string());
+                                    if a.chars().count() < 4 {
+                                        this.toast(tr("Use at least 4 characters"), cx);
+                                        return;
+                                    }
+                                    if a != b {
+                                        this.toast(tr("The two PINs don't match"), cx);
+                                        return;
+                                    }
+                                    this.pin.update(cx, |f, cx| f.set("", cx));
+                                    this.pin2.update(cx, |f, cx| f.set("", cx));
+                                    this.core.update_cfg(|c| c.set_pin(Some(&a)));
+                                    this.unlocked = true;
+                                    this.toast(tr("PIN set"), cx);
+                                }))),
+                        )
+                    });
                 let wl_managed = m.ip_whitelist.is_some();
                 let wl_on = !cfg.ip_whitelist().is_empty();
                 let wl = Self::card(t, tr("IP whitelist"))
@@ -2140,7 +2291,7 @@ impl MainWindow {
                             }))),
                     )
                 };
-                body = body.child(approve).child(pw).child(otp).child(wl);
+                body = body.child(approve).child(verify).child(pw).child(otp).child(sessions).child(wl).child(pin);
             }
             Section::Network => {
                 let card = Self::card(t, tr("ID / Relay server"))
