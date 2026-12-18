@@ -2462,14 +2462,34 @@ impl MainWindow {
                     .child(muted(tr("Your own tetherd server. Leave it as it is unless you run a different one.").into()))
                     .child(self.server.clone())
                     .when(locked, |d| d.child(managed_note(tr("The server is managed by your organization"))))
-                    .child(div().flex().justify_end().child(button(t, "save-server", tr("Apply"), Btn::Primary).disabled(locked).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            let s = this.server.read(cx).text.trim().to_string();
-                            this.core.update_cfg(|c| c.server = s);
-                            this.core.reconnect();
-                            this.toast(tr("Server saved"), cx);
-                        },
-                    ))));
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(button(t, "export-server", tr("Export"), Btn::Text).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let line = this.core.cfg().server_config_string();
+                                cx.write_to_clipboard(ClipboardItem::new_string(line));
+                                this.toast(tr("Server config copied"), cx);
+                            })))
+                            .child(button(t, "import-server", tr("Import"), Btn::Text).disabled(locked).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+                                let Some(server) = crate::config::Config::parse_server_config(&text) else {
+                                    this.toast(tr("The clipboard has no server config"), cx);
+                                    return;
+                                };
+                                this.server.update(cx, |f, cx| f.set(&server, cx));
+                                this.core.update_cfg(|c| c.server = server);
+                                this.core.reconnect();
+                                this.toast(tr("Server saved"), cx);
+                            })))
+                            .child(button(t, "save-server", tr("Apply"), Btn::Primary).disabled(locked).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let s = this.server.read(cx).text.trim().to_string();
+                                this.core.update_cfg(|c| c.server = s);
+                                this.core.reconnect();
+                                this.toast(tr("Server saved"), cx);
+                            }))),
+                    );
                 let lan = Self::card(t, tr("Local network"))
                     .child(checkbox(t, "direct-access", tr("Enable direct IP access"), cfg.direct_on()).disabled(locked || m.allow_direct == Some(false) || !cfg.incoming_allowed()).on_change(cx.listener(
                         |this, on: &CheckboxState, _, cx| {

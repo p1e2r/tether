@@ -480,4 +480,8 @@ pub const T: &[(&str, &str)] = &[
     ("Reach the server and relays through a SOCKS5 or HTTP proxy.", "SOCKS5 または HTTP プロキシ経由でサーバーとリレーに接続します。"),
     ("Use socks5://host:port or http://host:port", "socks5://host:port または http://host:port の形式で入力してください"),
     ("User name", "ユーザー名"),
+    ("Export", "エクスポート"),
+    ("Import", "インポート"),
+    ("Server config copied", "サーバー設定をコピーしました"),
+    ("The clipboard has no server config", "クリップボードにサーバー設定がありません"),
 ];

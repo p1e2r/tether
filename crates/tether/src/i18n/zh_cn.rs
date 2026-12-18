@@ -480,4 +480,8 @@ pub const T: &[(&str, &str)] = &[
     ("Reach the server and relays through a SOCKS5 or HTTP proxy.", "通过 SOCKS5 或 HTTP 代理连接服务器和中继。"),
     ("Use socks5://host:port or http://host:port", "请使用 socks5://host:port 或 http://host:port"),
     ("User name", "用户名"),
+    ("Export", "导出"),
+    ("Import", "导入"),
+    ("Server config copied", "已复制服务器配置"),
+    ("The clipboard has no server config", "剪贴板中没有服务器配置"),
 ];

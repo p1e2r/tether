@@ -613,10 +613,10 @@ impl Config {
                 idle_minutes: 0,
                 only_window_open: false,
                 default_password: String::new(),
-            two_factor: None,
-            two_factor_step: 0,
-            trusted: Vec::new(),
-            proxy: None,
+                two_factor: None,
+                two_factor_step: 0,
+                trusted: Vec::new(),
+                proxy: None,
             },
         };
         if let Err(e) = apply_provision(&mut cfg, prov) {
@@ -627,6 +627,29 @@ impl Config {
         }
         cfg.save()?;
         Ok(cfg)
+    }
+
+    /// The server settings as one line to paste on another computer
+    /// (Settings > Network > Export, `tether --config`).
+    pub fn server_config_string(&self) -> String {
+        use base64::Engine;
+        // Only the server: the same form as a provisioning code, kept short.
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::json!({ "server": self.server_base() }).to_string())
+    }
+
+    /// The server named by an exported line or a plain `ws://`/`wss://` address.
+    /// Only the server is taken: other settings need a signed file.
+    pub fn parse_server_config(s: &str) -> Option<String> {
+        let s = s.trim();
+        let server = if s.contains("://") { s.to_string() } else { ProvisionConfig::from_code(s)?.server? };
+        let server = server.trim().trim_end_matches('/');
+        let (scheme, rest) = server.split_once("://")?;
+        let scheme = match scheme {
+            "ws" | "http" => "ws",
+            "wss" | "https" => "wss",
+            _ => return None,
+        };
+        (!rest.is_empty() && !rest.contains(char::is_whitespace) && !rest.contains('/')).then(|| format!("{scheme}://{rest}"))
     }
 
     pub fn save(&self) -> Result<()> {
@@ -1066,6 +1089,20 @@ mod book_tests {
         assert!(c.settings_pin.is_none());
         let d = tether_proto::crypto::random_digits(10);
         assert!(d.len() == 10 && d.bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn server_config_lines() {
+        let mut c: Config = serde_json::from_value(serde_json::json!({"server":"wss://r.example.com/","uuid":"u","secret":"s","keypair":crypto::KeyPair::generate(),"salt":[]})).unwrap();
+        let line = c.server_config_string();
+        assert_eq!(Config::parse_server_config(&line).as_deref(), Some("wss://r.example.com"));
+        assert_eq!(Config::parse_server_config(" ws://10.0.0.2:21800 ").as_deref(), Some("ws://10.0.0.2:21800"));
+        assert_eq!(Config::parse_server_config("https://r.example.com/").as_deref(), Some("wss://r.example.com"));
+        for bad in ["", "ftp://x", "wss://", "wss://h/path", "not a code", "wss://a b"] {
+            assert_eq!(Config::parse_server_config(bad), None, "{bad}");
+        }
+        c.server = "ws://h:1".into();
+        assert!(Config::parse_server_config(&c.server_config_string()).is_some());
     }
 
     #[test]

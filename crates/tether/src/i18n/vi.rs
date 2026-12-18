@@ -480,4 +480,8 @@ pub const T: &[(&str, &str)] = &[
     ("Reach the server and relays through a SOCKS5 or HTTP proxy.", "Kết nối tới máy chủ và relay qua proxy SOCKS5 hoặc HTTP."),
     ("Use socks5://host:port or http://host:port", "Dùng socks5://host:port hoặc http://host:port"),
     ("User name", "Tên người dùng"),
+    ("Export", "Xuất"),
+    ("Import", "Nhập"),
+    ("Server config copied", "Đã sao chép cấu hình máy chủ"),
+    ("The clipboard has no server config", "Bộ nhớ tạm không có cấu hình máy chủ"),
 ];

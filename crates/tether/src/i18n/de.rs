@@ -480,4 +480,8 @@ pub const T: &[(&str, &str)] = &[
     ("Reach the server and relays through a SOCKS5 or HTTP proxy.", "Server und Relays über einen SOCKS5- oder HTTP-Proxy erreichen."),
     ("Use socks5://host:port or http://host:port", "Nutze socks5://host:port oder http://host:port"),
     ("User name", "Benutzername"),
+    ("Export", "Exportieren"),
+    ("Import", "Importieren"),
+    ("Server config copied", "Serverkonfiguration kopiert"),
+    ("The clipboard has no server config", "Die Zwischenablage enthält keine Serverkonfiguration"),
 ];

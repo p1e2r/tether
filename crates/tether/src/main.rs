@@ -7,8 +7,15 @@
 //! tether service install [--system [--user <name>]] [--print] | uninstall | start | stop | status
 //!                                start the host with the system (systemd, launchd,
 //!                                Windows service)
+//! tether --install-service      the same as `service install --system` (also --silent-install;
+//!                                the Windows installer takes /S for a silent install);
+//!                                --uninstall-service removes it
 //! tether set-server <url>        e.g. wss://remote.example.com or ws://192.168.1.10:21800
-//! tether set-password <pw>       permanent password for unattended access ("" clears it)
+//! tether --export-config         print the server config as one line (Settings > Network > Export)
+//! tether --config <line>         take the server from such a line or a ws:// / wss:// address;
+//!                                --import-config <file> reads it from a file
+//! tether --get-id                print this computer's ID
+//! tether set-password <pw>       permanent password for unattended access ("" clears it; also --password)
 //! tether direct-access on|off    let the local network connect by IP address (port 21801)
 //! tether discover                list tether computers on the local network
 //! tether wake <id or MAC>        send a Wake-on-LAN signal
@@ -18,7 +25,7 @@
 //!                                (no provider: list them; --no-browser: just print the URL)
 //! tether logout                  log out of the account
 //! tether whoami                  show the server, this computer's ID and the account
-//! tether change-id <new id>      pick a new ID (6 to 16 letters, digits, - or _)
+//! tether change-id <new id>      pick a new ID (6 to 16 letters, digits, - or _; also --set-id)
 //! tether book [add <id or IP> [--name n] [--tag t]... | remove <id> | tag <id> <t,t>]
 //!                                list or change the address book
 //! tether books [<book> [add <id> [--name n] [--tag t]... | remove <id>]]
@@ -105,6 +112,31 @@ fn main() -> Result<()> {
             r
         }
         Some("service") => service::cli(&args[1..]),
+        Some("--install-service" | "--silent-install") => service::cli(&["install".into(), "--system".into()]),
+        Some("--uninstall-service") => service::cli(&["uninstall".into()]),
+        Some("get-id" | "--get-id") => {
+            let core = core::Core::start(config::Config::load()?, rt.handle().clone());
+            let _ = rt.block_on(wait_online(&core));
+            let id = core.state.lock().unwrap().id.clone();
+            println!("{}", id.context("no ID yet: the server can't be reached")?);
+            Ok(())
+        }
+        Some("--config" | "--import-config") => {
+            let arg = args.get(1).context("usage: tether --config <server config> | --import-config <file>")?;
+            let text = if args[0] == "--import-config" { std::fs::read_to_string(arg).with_context(|| format!("can't read {arg}"))? } else { arg.clone() };
+            let mut c = config::Config::load()?;
+            if c.locked() {
+                bail!("the server is managed by your organization");
+            }
+            c.server = config::Config::parse_server_config(&text).context("that isn't a server config: copy it from Settings > Network > Export, or give a ws:// or wss:// address")?;
+            c.save()?;
+            println!("server set to {}", c.server);
+            Ok(())
+        }
+        Some("--export-config") => {
+            println!("{}", config::Config::load()?.server_config_string());
+            Ok(())
+        }
         Some("recordings") => recordings_cli(&args[1..]),
         Some("set-server") => {
             let mut c = config::Config::load()?;
@@ -113,7 +145,7 @@ fn main() -> Result<()> {
             println!("server set to {}", c.server_base());
             Ok(())
         }
-        Some("set-password") => {
+        Some("set-password" | "--password") => {
             let mut c = config::Config::load()?;
             let pw = args.get(1).context("usage: tether set-password <password>")?;
             if c.permanent_managed {
@@ -340,7 +372,7 @@ fn main() -> Result<()> {
             println!("account: {}", account.as_deref().unwrap_or("not logged in"));
             Ok(())
         }
-        Some("change-id") => {
+        Some("change-id" | "--set-id") => {
             let new_id = args.get(1).context("usage: tether change-id <new id>")?.clone();
             let core = core::Core::start(config::Config::load()?, rt.handle().clone());
             let id = rt.block_on(async {

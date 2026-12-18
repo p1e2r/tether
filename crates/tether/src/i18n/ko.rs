@@ -480,4 +480,8 @@ pub const T: &[(&str, &str)] = &[
     ("Reach the server and relays through a SOCKS5 or HTTP proxy.", "SOCKS5 또는 HTTP 프록시를 통해 서버와 릴레이에 연결합니다."),
     ("Use socks5://host:port or http://host:port", "socks5://host:port 또는 http://host:port 형식을 쓰세요"),
     ("User name", "사용자 이름"),
+    ("Export", "내보내기"),
+    ("Import", "가져오기"),
+    ("Server config copied", "서버 설정을 복사했습니다"),
+    ("The clipboard has no server config", "클립보드에 서버 설정이 없습니다"),
 ];
