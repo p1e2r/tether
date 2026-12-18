@@ -17,7 +17,7 @@ use gpui_kit_material::{
     tokens::elevation,
 };
 use crate::{
-    config::{Quality, ViewOpts, ViewStyle},
+    config::{CodecPref, Quality, ViewOpts, ViewStyle},
     controller::{self, Event},
     core::{ChatLine, CoreRef},
 };
@@ -38,6 +38,9 @@ use tether_proto::msg::{DisplayInfo, HostInfo, Key, MouseButton as RButton, Msg,
 
 /// How long to keep trying after the other computer restarts.
 const RESTART_WAIT: Duration = Duration::from_secs(600);
+
+/// A click handler for a dialog button.
+type Step = Box<dyn Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static>;
 
 pub struct NeedPassword {
     waiting: bool,
@@ -90,6 +93,12 @@ pub struct Session {
     /// The OS password dialog is showing: what is typed goes to the other
     /// computer as keystrokes, then Enter.
     os_password: bool,
+    /// Custom image quality and frames per second, when picked over the presets.
+    custom_quality: Option<(u8, u8)>,
+    /// The custom quality dialog is open with these values.
+    quality_dialog: Option<(u8, u8)>,
+    /// The codec picked for this session.
+    codec: CodecPref,
     /// Sizes each display over there can switch to, and its size now.
     resolutions: std::collections::HashMap<u8, ((u32, u32), Vec<(u32, u32)>)>,
     /// Restart was asked for at this time (the session ending soon after is expected).
@@ -739,6 +748,9 @@ impl RemoteWindow {
             privacy: false,
             confirm_restart: false,
             os_password: false,
+            custom_quality: None,
+            quality_dialog: None,
+            codec: self.core.cfg().codec,
             resolutions: Default::default(),
             restart_asked: None,
             restarting: None,
@@ -1090,18 +1102,14 @@ impl RemoteWindow {
                         list.retain(|&(w, h)| (w, h) == now || ((w as f32 / h.max(1) as f32) - ratio).abs() < 0.02);
                         list.truncate(12);
                     }
-                    if let Some(last) = items.pop() {
-                        items.push(last.divider());
-                    }
-                    for (w, h) in list {
-                        items.push(
-                            MenuItem::new(format!("Resolution {w}×{h}"), move |this: &mut Self, _, _| {
-                                if let Some(t) = this.tabs.get(idx) {
-                                    t.send(Msg::SetResolution { display: cur, width: w, height: h });
-                                }
-                            })
-                            .checked((w, h) == now),
-                        );
+                    for (n, (w, h)) in list.into_iter().enumerate() {
+                        let item = MenuItem::new(format!("Resolution {w}×{h}"), move |this: &mut Self, _, _| {
+                            if let Some(t) = this.tabs.get(idx) {
+                                t.send(Msg::SetResolution { display: cur, width: w, height: h });
+                            }
+                        })
+                        .checked((w, h) == now);
+                        items.push(if n == 0 { item.divider() } else { item });
                     }
                 }
                 this.menu = Some(Menu { at: ev.position(), items });
@@ -1110,10 +1118,12 @@ impl RemoteWindow {
             display_no,
         ));
         // Display settings.
-        bar = bar.child(Self::tool("tb-quality", "tv-minimal", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        bar = bar.child(Self::tool("tb-quality", "tv-minimal", false).on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            let window_full = window.is_fullscreen();
             let Some(s) = this.tabs.get(idx) else { return };
             let cur = s.quality;
             let opts = s.opts;
+            let (custom, codec) = (s.custom_quality, s.codec);
             let mut items: Vec<MenuItem<Self>> = [
                 (ViewStyle::Original, "Original size"),
                 (ViewStyle::Shrink, "Shrink to fit"),
@@ -1134,12 +1144,33 @@ impl RemoteWindow {
                 let item = MenuItem::new(q.label(), move |this: &mut Self, _, _| {
                     if let Some(t) = this.tabs.get_mut(idx) {
                         t.quality = q;
+                        t.custom_quality = None;
                         let (quality, fps) = q.preset();
                         t.send(Msg::SetQuality { quality, fps });
                     }
                 })
-                .checked(cur == q);
+                .checked(cur == q && custom.is_none());
                 items.push(if n == 0 { item.divider() } else { item });
+            }
+            items.push(
+                MenuItem::new("Custom…", move |this: &mut Self, _, _| {
+                    if let Some(t) = this.tabs.get_mut(idx) {
+                        t.quality_dialog = Some(t.custom_quality.unwrap_or_else(|| t.quality.preset()));
+                    }
+                })
+                .checked(custom.is_some()),
+            );
+            if s.kind == SessionKind::Control {
+                for (n, c) in CodecPref::ALL.into_iter().enumerate() {
+                    let item = MenuItem::new(format!("Codec: {}", c.label()), move |this: &mut Self, _, _| {
+                        if let Some(t) = this.tabs.get_mut(idx) {
+                            t.codec = c;
+                            t.send(Msg::SetCodec(c.codec()));
+                        }
+                    })
+                    .checked(codec == c);
+                    items.push(if n == 0 { item.divider() } else { item });
+                }
             }
             let toggle = |label: &'static str, on: bool, f: fn(&mut ViewOpts)| {
                 MenuItem::new(label, move |this: &mut Self, _, _| {
@@ -1171,6 +1202,7 @@ impl RemoteWindow {
                 .checked(this.on_top)
                 .divider(),
             );
+            items.push(MenuItem::new("Full screen", move |_: &mut Self, window, _| window.toggle_fullscreen()).checked(window_full));
             if this.tabs.len() > 1 {
                 items.push(MenuItem::new("Move to a new window", move |this: &mut Self, window, cx| this.move_to_window(idx, window, cx)));
             }
@@ -1267,6 +1299,8 @@ impl RemoteWindow {
                         }
                     })
                 };
+                // Groups, with a line between them.
+                let mut groups: Vec<Vec<MenuItem<Self>>> = vec![Vec::new()];
                 let mut items = Vec::new();
                 if s.perms.file_transfer {
                     items.push(MenuItem::new("Transfer file", move |this: &mut Self, _, cx| {
@@ -1291,9 +1325,7 @@ impl RemoteWindow {
                         }
                     }));
                 }
-                if let Some(last) = items.pop() {
-                    items.push(last.divider());
-                }
+                groups.push(std::mem::take(&mut items));
                 if s.perms.input {
                     items.push(act("Insert Ctrl + Alt + Del", RemoteAction::CtrlAltDel));
                     items.push(act("Insert Lock", RemoteAction::LockScreen));
@@ -1318,10 +1350,8 @@ impl RemoteWindow {
                 if s.image.is_some() {
                     items.push(MenuItem::new("Take screenshot", move |this: &mut Self, _, cx| this.screenshot(idx, cx)));
                 }
+                groups.push(std::mem::take(&mut items));
                 if s.perms.actions {
-                    if let Some(last) = items.pop() {
-                        items.push(last.divider());
-                    }
                     items.push(
                         MenuItem::new("Restart remote device…", move |this: &mut Self, _, _| {
                             if let Some(t) = this.tabs.get_mut(idx) {
@@ -1334,7 +1364,16 @@ impl RemoteWindow {
                 // Only when this app shares this screen and knows the
                 // other computer's ID to let in.
                 if s.perms.input && this.core.host_mode && s.info.is_some() && s.switching.is_none() {
-                    items.push(MenuItem::new("Switch sides", move |this: &mut Self, window, cx| this.switch_sides(idx, window, cx)).divider());
+                    groups.push(std::mem::take(&mut items));
+                    items.push(MenuItem::new("Switch sides", move |this: &mut Self, window, cx| this.switch_sides(idx, window, cx)));
+                }
+                groups.push(items);
+                let mut items = Vec::new();
+                for g in groups.into_iter().filter(|g| !g.is_empty()) {
+                    let first = items.is_empty();
+                    for (n, item) in g.into_iter().enumerate() {
+                        items.push(if n == 0 && !first { item.divider() } else { item });
+                    }
                 }
                 this.menu = Some(Menu { at: ev.position(), items });
                 cx.notify();
@@ -1507,6 +1546,19 @@ impl RemoteWindow {
     }
 
     /// Dialog for a tab that isn't connected: connecting, password, or error.
+    /// A − or + button in the custom quality dialog.
+    fn quality_step(cx: &mut Context<Self>, sid: u64, dq: i16, df: i16) -> Step {
+        Box::new(cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+            if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                if let Some((q, f)) = t.quality_dialog.as_mut() {
+                    *q = (*q as i16 + dq).clamp(10, 95) as u8;
+                    *f = (*f as i16 + df).clamp(5, 60) as u8;
+                }
+            }
+            cx.notify();
+        }))
+    }
+
     fn tab_dialog(&mut self, idx: usize, t: Theme, cx: &mut Context<Self>) -> Option<Div> {
         let s = &self.tabs[idx];
         let sid = s.sid;
@@ -1526,6 +1578,47 @@ impl RemoteWindow {
                     .flex()
                     .child(button(t, "note-skip", "Skip", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.save_note(sid, false, window, cx))))
                     .child(button(t, "note-save", "Save", Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.save_note(sid, true, window, cx)))),
+            ));
+        }
+        if let Some((q, f)) = s.quality_dialog.filter(|_| s.connected) {
+            let row = |id: &'static str, label: &'static str, value: String, minus: Step, plus: Step| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(label))
+                    .child(icon_button(t, (id, 0usize), "minus", 18.).on_click(minus))
+                    .child(div().w(px(56.)).flex().justify_center().child(value))
+                    .child(icon_button(t, (id, 1usize), "plus", 18.).on_click(plus))
+            };
+            return Some(dialog(
+                t,
+                "Custom quality",
+                Some("tv-minimal"),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(row("cq-q", "Image quality", format!("{q}%"), Self::quality_step(cx, sid, -5, 0), Self::quality_step(cx, sid, 5, 0)))
+                    .child(row("cq-f", "Frames per second", format!("{f}"), Self::quality_step(cx, sid, 0, -5), Self::quality_step(cx, sid, 0, 5)))
+                    .child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.muted)).child("The other computer may cap these with its own limits.")),
+                div()
+                    .flex()
+                    .child(button(t, "cq-cancel", "Cancel", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                            t.quality_dialog = None;
+                        }
+                        cx.notify();
+                    })))
+                    .child(button(t, "cq-ok", "OK", Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                            if let Some((quality, fps)) = t.quality_dialog.take() {
+                                t.custom_quality = Some((quality, fps));
+                                t.send(Msg::SetQuality { quality, fps });
+                            }
+                        }
+                        cx.notify();
+                    }))),
             ));
         }
         if s.os_password && s.connected {

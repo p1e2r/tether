@@ -308,7 +308,7 @@ async fn run(
     let mut asked_full = std::time::Instant::now();
     // The screen as H.264 unless JPEG tiles were chosen; recordings hold
     // JPEG tiles, so recording switches back to them.
-    let want_codec = cfg.codec.codec();
+    let mut want_codec = cfg.codec.codec();
     if screen && want_codec != VideoCodec::Jpeg {
         tx.send(&Msg::SetCodec(want_codec)).await?;
     }
@@ -328,7 +328,18 @@ async fn run(
                     emit(report(*x, p, false, None));
                 }
             }
-            Some(m) = up_rx.recv() => tx.send(&m).await?,
+            Some(m) = up_rx.recv() => {
+                // A codec picked in the session: remembered for after a
+                // recording, which keeps JPEG tiles until it stops.
+                if let Msg::SetCodec(c) = m {
+                    want_codec = c;
+                    if rec.is_none() {
+                        tx.send(&m).await?;
+                    }
+                } else {
+                    tx.send(&m).await?;
+                }
+            }
             Some(p) = voice_rx.recv() => if voice.is_some() { tx.send(&Msg::Voice(p)).await? },
             Some(on) = rec_rx.recv() => {
                 if on && rec.is_none() {

@@ -688,9 +688,11 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
   the host puts the old size back when the session ends. Linux (X11 RandR)
   tested live; Windows (ChangeDisplaySettingsEx, temporary) compiles but
   isn't run; macOS (Core Graphics display modes) only builds in CI. Not
-  done yet: custom quality and fps, codec in the session, custom scale,
+  in the display menu: Custom quality (image quality and fps), Codec
+  (Auto, H.264, JPEG tiles) for this session, and Full screen. Not done
+  yet: custom scale,
   scroll style, follow remote cursor and window, zoom cursor, keyboard
-  mode, relative mouse, full screen, pin toolbar, displays in separate
+  mode, relative mouse, pin toolbar, displays in separate
   windows. Block user input is in round 12.
 
 ## Known gaps

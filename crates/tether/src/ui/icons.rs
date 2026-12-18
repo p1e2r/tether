@@ -55,6 +55,7 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("pin", "push_pin"),
     ("pin-off", "keep_off"),
     ("plus", "add"),
+    ("minus", "remove"),
     ("power", "power_settings_new"),
     ("refresh-cw", "refresh"),
     ("rotate-cw", "refresh"),
