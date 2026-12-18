@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     actions,
+    adminroles::{self, Grants, On, Perm},
     auth,
     db::{AuditFilter, AuditRow, Device, Role, Scope, TokenKind},
     login, Shared,
@@ -28,7 +29,7 @@ pub(super) fn page(st: &Shared, c: &Console, nav: Nav, title: &str, actions: Opt
         let _ = st.db.set_flash(&c.sess, None);
     }
     let m = view::frame(
-        Frame { user: &c.user.name, admin: c.user.is_admin(), csrf: &c.csrf, nav, title, flash, actions },
+        Frame { user: &c.user.name, menu: view::Menu::of(st, &c.user), csrf: &c.csrf, nav, title, flash, actions },
         body,
     );
     Html(m.into_string()).into_response()
@@ -38,7 +39,7 @@ pub(super) fn page(st: &Shared, c: &Console, nav: Nav, title: &str, actions: Opt
 pub(super) fn page_with(st: &Shared, c: &Console, nav: Nav, title: &str, flash: Flash, body: Markup) -> Response {
     let _ = st;
     let m = view::frame(
-        Frame { user: &c.user.name, admin: c.user.is_admin(), csrf: &c.csrf, nav, title, flash: Some(flash), actions: None },
+        Frame { user: &c.user.name, menu: view::Menu::of(st, &c.user), csrf: &c.csrf, nav, title, flash: Some(flash), actions: None },
         body,
     );
     Html(m.into_string()).into_response()
@@ -315,7 +316,10 @@ pub(super) fn device_name(d: &Device) -> String {
 }
 
 pub async fn devices(State(st): State<Shared>, c: Console, Query(q): Q) -> Response {
-    let all = st.db.devices(&Scope::of(&c.user)).unwrap_or_default();
+    let all = adminroles::visible_devices(&st, &c.user);
+    let g = Grants::of(&st, &c.user);
+    let (bulk_group, bulk_strategy) = (g.can(Perm::DevicesChangeGroup, On::Any), g.can(Perm::DevicesChangeStrategy, On::Any));
+    let pick = bulk_group || bulk_strategy;
     let accounts = st.hub.online_accounts();
     let search = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
     let status = q.get("status").cloned().unwrap_or_default();
@@ -366,12 +370,12 @@ pub async fn devices(State(st): State<Shared>, c: Console, Query(q): Q) -> Respo
             }
             button.btn.tonal type="submit" { (icon("search")) "Filter" }
         }
-        @if c.user.is_admin() && !list.is_empty() { (super::control::devices_bulk_bar(&st, &c.csrf)) }
+        @if pick && !list.is_empty() { (super::control::devices_bulk_bar(&st, &c.csrf, bulk_group, bulk_strategy)) }
         div.table-wrap {
             @if list.is_empty() {
                 div.empty {
                     @if all.is_empty() {
-                        @if c.user.is_admin() {
+                        @if c.user.is_admin() || g.global(Perm::DevicesView) {
                             "No devices yet. Point a Tether app at this server (Settings › Network) and it shows up here."
                         } @else {
                             "No devices of yours yet. Log in to your account in the Tether app (Settings › Account) and that computer shows up here."
@@ -381,14 +385,14 @@ pub async fn devices(State(st): State<Shared>, c: Console, Query(q): Q) -> Respo
             } @else {
                 table {
                     thead { tr {
-                        @if c.user.is_admin() { th.pick { span.sr { "Tick" } } }
+                        @if pick { th.pick { span.sr { "Tick" } } }
                         th { "ID" } th { "Name" } th { "OS" } th { "Owner" } th { "Group" } th { "IP address" } th { "Last online" } th { "Version" } th {}
                     } }
                     tbody {
                         @for d in &list {
                             @let on = accounts.contains_key(&d.id);
                             tr {
-                                @if c.user.is_admin() {
+                                @if pick {
                                     td.pick {
                                         input type="checkbox" name="sel" value=(d.id) form="bulk" aria-label={ "Tick " (d.id) };
                                     }
@@ -432,10 +436,16 @@ pub async fn device(State(st): State<Shared>, c: Console, Path(id): Path<String>
     let accounts = st.hub.online_accounts();
     let on = accounts.contains_key(&d.id);
     let account = accounts.get(&d.id).cloned().flatten();
-    let users = if c.user.is_admin() { st.db.users().unwrap_or_default() } else { vec![] };
+    let g = Grants::of(&st, &c.user);
+    let mine = c.user.is_admin() || d.owner == Some(c.user.id);
+    let assign = g.can(Perm::DevicesAssignToUser, On::Device(&d));
+    let edit_info = mine || g.can(Perm::DevicesEditInfo, On::Device(&d));
+    let enable = mine || g.can(Perm::DevicesEnableDisable, On::Device(&d));
+    let delete = g.can(Perm::DevicesDelete, On::Device(&d));
+    let users = if assign { st.db.users().unwrap_or_default() } else { vec![] };
     let recent = st
         .db
-        .audit_rows(&Scope::of(&c.user), &AuditFilter { device: Some(d.id.clone()), limit: 15, ..Default::default() })
+        .audit_rows(&adminroles::audit_scope(&st, &c.user), &AuditFilter { device: Some(d.id.clone()), limit: 15, ..Default::default() })
         .unwrap_or_default();
     let base = format!("/devices/{}", d.id);
     let body = html! {
@@ -460,7 +470,7 @@ pub async fn device(State(st): State<Shared>, c: Console, Path(id): Path<String>
                     @if !d.note.is_empty() { dt { "Note" } dd { (d.note) } }
                 }
             }
-            div.card {
+            @if edit_info { div.card {
                 h3 { "Name and note" }
                 form method="post" action={ (base) "/info" } {
                     (view::csrf(&c.csrf))
@@ -468,9 +478,9 @@ pub async fn device(State(st): State<Shared>, c: Console, Path(id): Path<String>
                     div.field { label for="note" { "Note" } textarea #note name="note" maxlength="500" { (d.note) } }
                     div.row.end { button.btn type="submit" { "Save" } }
                 }
-            }
+            } }
             (super::control::device_cards(&st, &c, &d))
-            div.card {
+            @if mine { div.card {
                 h3 { "Change ID" }
                 p.muted { "6 to 16 letters, digits, - or _. The device gets its new ID at once if it's online; people need the new ID to connect." }
                 form method="post" action={ (base) "/change-id" } data-confirm="Change this device's ID?" {
@@ -478,8 +488,8 @@ pub async fn device(State(st): State<Shared>, c: Console, Path(id): Path<String>
                     div.field { label for="nid" { "New ID" } input #nid type="text" name="new_id" required minlength="6" maxlength="16" autocapitalize="none" spellcheck="false" placeholder=(d.id); }
                     div.row.end { button.btn.tonal type="submit" { (icon("id")) "Change ID" } }
                 }
-            }
-            @if c.user.is_admin() {
+            } }
+            @if assign {
                 div.card {
                     h3 { "Owner" }
                     p.muted { "The user who manages this device and sees it in their console. Logging in in the app sets this too." }
@@ -496,20 +506,20 @@ pub async fn device(State(st): State<Shared>, c: Console, Path(id): Path<String>
                     }
                 }
             }
-            div.card {
+            @if enable || delete { div.card {
                 h3 { "Access" }
-                @if d.disabled {
+                @if !enable {} @else if d.disabled {
                     p.muted { "This device is disabled: it can't connect to the server, and nobody can reach it through the server." }
                     form method="post" action={ (base) "/enable" } { (view::csrf(&c.csrf)) button.btn.tonal type="submit" { (icon("check")) "Enable" } }
                 } @else {
                     p.muted { "Disabling disconnects the device and keeps it off this server until it's enabled again." }
                     form method="post" action={ (base) "/disable" } data-confirm="Disable this device? It's disconnected now." { (view::csrf(&c.csrf)) button.btn.outlined type="submit" { (icon("block")) "Disable" } }
                 }
-                @if c.user.is_admin() {
+                @if delete {
                     p.muted { "Deleting forgets the device. If it's still running Tether it comes back with a new ID." }
                     form method="post" action={ (base) "/delete" } data-confirm="Delete this device from the server?" { (view::csrf(&c.csrf)) button.btn.danger type="submit" { (icon("delete")) "Delete" } }
                 }
-            }
+            } }
         }
         h3.section { "Recent activity" }
         (audit_table("all", &recent))
@@ -540,36 +550,63 @@ pub async fn device_action(State(st): State<Shared>, c: Console, Path((id, actio
 
 // --- users ----------------------------------------------------------------------------
 
-pub(super) fn admin_only(st: &Shared, c: &Console) -> Option<Response> {
-    (!c.user.is_admin()).then(|| not_found(st, c, Nav::Users, "Only admins can manage users."))
+/// Users pages: full admins, and admin roles with `users.view`.
+pub(super) fn users_view(st: &Shared, c: &Console) -> Option<Response> {
+    (!adminroles::can(st, &c.user, Perm::UsersView, On::Any)).then(|| not_found(st, c, Nav::Users, "Only admins can manage users."))
+}
+
+/// The role and group fields of the add and invite forms. A role holder adds
+/// users only, in the user groups their role covers.
+fn new_user_fields(st: &Shared, g: &Grants, p: Perm, prefix: &str) -> Markup {
+    let ugs = st.db.user_groups().unwrap_or_default();
+    let allowed = g.user_groups_for(p);
+    let groups: Vec<_> = ugs.iter().filter(|x| allowed.as_ref().is_none_or(|a| a.contains(&x.id))).collect();
+    html! {
+        div.field {
+            label for={ (prefix) "r" } { "Role" }
+            select id={ (prefix) "r" } name="role" {
+                option value="user" { "User: their own devices" }
+                @if g.admin() { option value="admin" { "Admin: everything" } }
+            }
+        }
+        div.field {
+            label for={ (prefix) "g" } { "User group" }
+            select id={ (prefix) "g" } name="group" {
+                @for x in &groups { option value=(x.id) selected[x.builtin] { (x.name) } }
+            }
+        }
+    }
+}
+
+fn group_field(f: &HashMap<String, String>) -> Option<i64> {
+    field(f, "group").trim().parse().ok()
 }
 
 pub async fn users(State(st): State<Shared>, c: Console) -> Response {
-    if let Some(r) = admin_only(&st, &c) {
+    if let Some(r) = users_view(&st, &c) {
         return r;
     }
-    let list = st.db.users().unwrap_or_default();
+    let g = Grants::of(&st, &c.user);
+    let list = adminroles::visible_users(&st, &c.user);
+    let (add, invite, move_group) = (g.can(Perm::UsersCreate, On::Any), g.can(Perm::UsersInvite, On::Any), g.can(Perm::UsersChangeGroup, On::Any));
     let devices = st.db.devices(&Scope::All).unwrap_or_default();
     let ugs = st.db.user_groups().unwrap_or_default();
     let default_ug = ugs.iter().find(|g| g.builtin).map(|g| g.id).unwrap_or(0);
     let ug_names: HashMap<i64, String> = ugs.into_iter().map(|g| (g.id, g.name)).collect();
     let ids = st.db.all_identities().unwrap_or_default();
     let body = html! {
-        div.card {
+        @if add { div.card {
             h3 { "Add a user" }
             p.muted { "They log in with this password once and then choose their own." }
             form.form-grid method="post" action="/users" {
                 (view::csrf(&c.csrf))
                 div.field { label for="nu" { "Username" } input #nu type="text" name="username" required maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"; }
                 div.field { label for="np" { "First password" } input #np type="password" name="password" required minlength="8" autocomplete="new-password"; }
-                div.field {
-                    label for="nr" { "Role" }
-                    select #nr name="role" { option value="user" { "User: their own devices" } option value="admin" { "Admin: everything" } }
-                }
+                (new_user_fields(&st, &g, Perm::UsersCreate, "n"))
                 div.field { label { "\u{00a0}" } button.btn type="submit" { (icon("add")) "Add user" } }
             }
-        }
-        div.card {
+        } }
+        @if invite { div.card {
             h3 { "Invite by email" }
             @if invites_possible(&st) {
                 p.muted { "They get a link to choose their own password. It works once, for 7 days." }
@@ -577,24 +614,21 @@ pub async fn users(State(st): State<Shared>, c: Console) -> Response {
                     (view::csrf(&c.csrf))
                     div.field { label for="iu" { "Username" } input #iu type="text" name="username" required maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"; }
                     div.field { label for="ie" { "Email" } input #ie type="email" name="email" required maxlength="255" autocomplete="off"; }
-                    div.field {
-                        label for="ir" { "Role" }
-                        select #ir name="role" { option value="user" { "User: their own devices" } option value="admin" { "Admin: everything" } }
-                    }
+                    (new_user_fields(&st, &g, Perm::UsersInvite, "i"))
                     div.field { label { "\u{00a0}" } button.btn type="submit" { (icon("mail")) "Send invite" } }
                 }
             } @else {
-                p.muted { "To invite people by email, set up email and the server's public address on " a href="/settings" { "Settings" } "." }
+                p.muted { "To invite people by email, an admin sets up email and the server's public address on Settings." }
             }
-        }
-        (super::control::users_bulk_bar(&st, &c.csrf))
+        } }
+        @if move_group { (super::control::users_bulk_bar(&st, &c.csrf)) }
         div.table-wrap {
             table {
-                thead { tr { th.pick { span.sr { "Tick" } } th { "User" } th { "Sign-in" } th { "Group" } th { "Role" } th { "Two-step" } th { "Devices" } th { "Last login" } th { "Status" } th {} } }
+                thead { tr { @if move_group { th.pick { span.sr { "Tick" } } } th { "User" } th { "Sign-in" } th { "Group" } th { "Role" } th { "Two-step" } th { "Devices" } th { "Last login" } th { "Status" } th {} } }
                 tbody {
                     @for u in &list {
                         tr {
-                            td.pick { input type="checkbox" name="sel" value=(u.id) form="bulk" aria-label={ "Tick " (u.name) }; }
+                            @if move_group { td.pick { input type="checkbox" name="sel" value=(u.id) form="bulk" aria-label={ "Tick " (u.name) }; } }
                             td {
                                 div.row {
                                     span.avatar { (u.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()) }
@@ -632,12 +666,13 @@ pub async fn user_create(State(st): State<Shared>, c: Console, axum::Form(f): Fo
         return r;
     }
     let role = Role::parse(field(&f, "role")).unwrap_or(Role::User);
+    let group = group_field(&f);
     let (st2, name, pw) = (st.clone(), field(&f, "username").to_string(), field(&f, "password").to_string());
     let user = c.user.clone();
     let ip = c.ip.clone();
     let r = tokio::task::spawn_blocking(move || {
         let a = actions::Actor { user: &user, ip: &ip, via: "console" };
-        actions::create_user(&st2, &a, &name, &pw, role).map(|_| name)
+        actions::create_user_in(&st2, &a, &name, &pw, role, group).map(|_| name)
     })
     .await
     .unwrap_or_else(|_| Err("server error".into()));
@@ -680,11 +715,12 @@ pub async fn user_invite(State(st): State<Shared>, c: Console, axum::Form(f): Fo
         return flash_to(&st, &c, false, "Set up email and the public address under Settings to send invites", "/users");
     }
     let role = Role::parse(field(&f, "role")).unwrap_or(Role::User);
+    let group = group_field(&f);
     let (st2, name, email) = (st.clone(), field(&f, "username").to_string(), field(&f, "email").to_string());
     let (user, ip) = (c.user.clone(), c.ip.clone());
     let r = tokio::task::spawn_blocking(move || {
         let a = actions::Actor { user: &user, ip: &ip, via: "console" };
-        actions::invite_user(&st2, &a, &name, &email, role).map(|(_, t)| (name, email, t))
+        actions::invite_user_in(&st2, &a, &name, &email, role, group).map(|(_, t)| (name, email, t))
     })
     .await
     .unwrap_or_else(|_| Err("server error".into()));
@@ -698,10 +734,14 @@ pub async fn user_invite(State(st): State<Shared>, c: Console, axum::Form(f): Fo
 }
 
 pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> Response {
-    if let Some(r) = admin_only(&st, &c) {
+    if let Some(r) = users_view(&st, &c) {
         return r;
     }
-    let Some(u) = st.db.user(id).ok().flatten() else { return not_found(&st, &c, Nav::Users, "There's no such user.") };
+    let g = Grants::of(&st, &c.user);
+    let Some(u) = st.db.user(id).ok().flatten().filter(|u| g.can(Perm::UsersView, On::User(u))) else {
+        return not_found(&st, &c, Nav::Users, "There's no such user.");
+    };
+    let may = |p: Perm| g.can(p, On::User(&u));
     let devices: Vec<Device> = st.db.devices(&Scope::User { id: u.id, name: u.name.clone() }).unwrap_or_default();
     let tokens = st.db.tokens(u.id).unwrap_or_default();
     let base = format!("/users/{}", u.id);
@@ -721,7 +761,7 @@ pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                     dt { "Tokens" } dd { (tokens.iter().filter(|t| t.kind == TokenKind::Api).count()) " API, " (tokens.iter().filter(|t| t.kind == TokenKind::Device).count()) " signed-in devices" }
                 }
             }
-            div.card {
+            @if g.admin() { div.card {
                 h3 { "Role" }
                 form method="post" action={ (base) "/role" } {
                     (view::csrf(&c.csrf))
@@ -734,10 +774,11 @@ pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                     }
                     div.row.end { button.btn.tonal type="submit" { "Save role" } }
                 }
-            }
-            (super::control::user_group_card(&st, &c.csrf, u.id, u.group))
-            (super::identity::user_card(&st, &c, &u))
-            div.card {
+            } }
+            @if !adminroles::roles_line(&st, u.id).is_empty() { div.card { h3 { "Admin roles" } p { (adminroles::roles_line(&st, u.id)) } @if g.admin() { p { a.btn.text.small href="/admin-roles" { "Manage admin roles" } } } } }
+            @if may(Perm::UsersChangeGroup) { (super::control::user_group_card(&st, &c.csrf, u.id, u.group)) }
+            @if may(Perm::UsersEditEmail) { (super::identity::user_card(&st, &c, &u)) }
+            @if may(Perm::UsersEditPassword) { div.card {
                 h3 { (if u.has_password() { "Reset password" } else { "Set a password" }) }
                 p.muted { "Signs them out everywhere; they choose a new password at the next login." }
                 form method="post" action={ (base) "/password" } {
@@ -745,14 +786,14 @@ pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                     div.field { label for="rp" { "Temporary password" } input #rp type="password" name="password" required minlength="8" autocomplete="new-password"; }
                     div.row.end { button.btn.tonal type="submit" { (icon("key")) "Reset password" } }
                 }
-            }
+            } }
             div.card {
                 h3 { "Account" }
-                @if u.last_login == 0 && !u.email.is_empty() && !u.is_ldap() && u.has_password() && !me && invites_possible(&st) {
+                @if may(Perm::UsersInvite) && u.last_login == 0 && !u.email.is_empty() && !u.is_ldap() && u.has_password() && !me && invites_possible(&st) {
                     p.muted { "Not logged in yet. A new invite emails a fresh link to " (crate::idp::mail::mask(&u.email)) "; the old link stops working." }
                     form method="post" action={ (base) "/invite" } { (view::csrf(&c.csrf)) p { button.btn.tonal type="submit" { (icon("mail")) "Send a new invite" } } }
                 }
-                form method="post" action={ (base) "/require-2fa" } {
+                @if may(Perm::UsersManage2fa) { form method="post" action={ (base) "/require-2fa" } {
                     (view::csrf(&c.csrf))
                     input type="hidden" name="on" value=(if u.require_2fa { "0" } else { "1" });
                     @if u.require_2fa {
@@ -762,28 +803,30 @@ pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
                         p.muted { "Require two-step verification: at their next console login they must set it up before anything else." }
                         p { button.btn.tonal type="submit" { (icon("shield")) "Require two-step" } }
                     }
-                }
-                @if !me {
+                } }
+                @if !me && may(Perm::UsersForceLogout) {
                     p.muted { "Log out ends their console sessions and logs out every Tether app signed in to their account. Their API tokens keep working." }
                     form method="post" action={ (base) "/logout" } data-confirm="Log this user out everywhere?" {
                         (view::csrf(&c.csrf)) p { button.btn.outlined type="submit" { (icon("logout")) "Log out everywhere" } }
                     }
                 }
-                @if u.has_2fa() {
+                @if u.has_2fa() && may(Perm::UsersManage2fa) {
                     p.muted { "If they lost their authenticator and recovery codes, turn two-step verification off; they can set it up again." }
                     form method="post" action={ (base) "/reset-2fa" } data-confirm="Turn off two-step verification for this user?" {
                         (view::csrf(&c.csrf)) button.btn.outlined type="submit" { (icon("shield")) "Reset two-step" }
                     }
                 }
                 @if !me {
-                    @if u.disabled {
+                    @if !may(Perm::UsersEnableDisable) {} @else if u.disabled {
                         form method="post" action={ (base) "/enable" } { (view::csrf(&c.csrf)) p { button.btn.tonal type="submit" { (icon("check")) "Enable" } } }
                     } @else {
                         p.muted { "Disabling signs them out and stops their tokens and logged-in apps." }
                         form method="post" action={ (base) "/disable" } data-confirm="Disable this user?" { (view::csrf(&c.csrf)) p { button.btn.outlined type="submit" { (icon("block")) "Disable" } } }
                     }
-                    form method="post" action={ (base) "/delete" } data-confirm="Delete this user? Their devices stay, without an owner." {
-                        (view::csrf(&c.csrf)) button.btn.danger type="submit" { (icon("delete")) "Delete user" }
+                    @if may(Perm::UsersDelete) {
+                        form method="post" action={ (base) "/delete" } data-confirm="Delete this user? Their devices stay, without an owner." {
+                            (view::csrf(&c.csrf)) button.btn.danger type="submit" { (icon("delete")) "Delete user" }
+                        }
                     }
                 } @else {
                     p.muted { "This is you. Another admin can disable or delete your account." }
@@ -1023,7 +1066,9 @@ fn audit_link(q: &HashMap<String, String>, set: &[(&str, String)]) -> String {
 
 pub async fn audit(State(st): State<Shared>, c: Console, Query(q): Q) -> Response {
     let (tab, f, page_no) = audit_filter(&q, PAGE + 1);
-    let mut rows = st.db.audit_rows(&Scope::of(&c.user), &f).unwrap_or_default();
+    let scope = adminroles::audit_scope(&st, &c.user);
+    let all = matches!(scope, Scope::All);
+    let mut rows = st.db.audit_rows(&scope, &f).unwrap_or_default();
     let more = rows.len() > PAGE;
     rows.truncate(PAGE);
     let get = |k: &str| q.get(k).cloned().unwrap_or_default();
@@ -1048,7 +1093,7 @@ pub async fn audit(State(st): State<Shared>, c: Console, Query(q): Q) -> Respons
             @if page_no > 0 { a.btn.text href={ "/audit?" (audit_link(&q, &[("page", (page_no - 1).to_string())])) } { "Newer" } }
             @if more { a.btn.text href={ "/audit?" (audit_link(&q, &[("page", (page_no + 1).to_string())])) } { "Older" } }
         }
-        p.small.muted { "Times are in UTC. " @if !c.user.is_admin() { "You see records about your own devices and your own account." } }
+        p.small.muted { "Times are in UTC. " @if !all { "You see records about your own devices and your own account." } }
     };
     page(&st, &c, Nav::Audit, "Audit log", Some(actions), body)
 }
@@ -1063,7 +1108,7 @@ fn csv_field(s: &str) -> String {
 pub async fn audit_csv(State(st): State<Shared>, c: Console, Query(q): Q) -> Response {
     let (tab, mut f, _) = audit_filter(&q, 10_000);
     f.offset = 0;
-    let rows = st.db.audit_rows(&Scope::of(&c.user), &f).unwrap_or_default();
+    let rows = st.db.audit_rows(&adminroles::audit_scope(&st, &c.user), &f).unwrap_or_default();
     let mut out = String::from("time_utc,category,event,device,from,user,ip,session,details,seconds,bytes\r\n");
     for r in &rows {
         let cols = [
@@ -1298,6 +1343,8 @@ fn account_body(st: &Shared, c: &Console, extra: Option<Markup>) -> Markup {
                 div.row { span.avatar { (c.user.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()) } h2 { (c.user.name) } }
                 dl.kv {
                     dt { "Role" } dd { (if c.user.is_admin() { "Admin" } else { "User" }) }
+                    @let roles = adminroles::roles_line(st, c.user.id);
+                    @if !c.user.is_admin() && !roles.is_empty() { dt { "Admin roles" } dd { (roles) } }
                     dt { "Last login" } dd { (datetime(c.user.last_login)) }
                     dt { "Member since" } dd { (datetime(c.user.created)) }
                 }

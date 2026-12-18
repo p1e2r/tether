@@ -458,11 +458,6 @@ impl Grants {
         self.admin
     }
 
-    /// Holds at least one admin role (or is a full admin).
-    pub fn any_role(&self) -> bool {
-        self.admin || !self.roles.is_empty()
-    }
-
     /// Has `p` through a global role (or is a full admin).
     pub fn global(&self, p: Perm) -> bool {
         self.admin || self.roles.iter().any(|r| r.kind == Kind::Global && r.has(p))
@@ -543,6 +538,11 @@ pub fn visible_devices(st: &AppState, u: &User) -> Vec<Device> {
         return st.db.devices(&crate::db::Scope::of(u)).unwrap_or_default();
     }
     st.db.devices(&crate::db::Scope::All).unwrap_or_default().into_iter().filter(|d| d.owner == Some(u.id) || g.can(Perm::DevicesView, On::Device(d))).collect()
+}
+
+/// The names of the admin roles a user holds, for their pages ("" for none).
+pub fn roles_line(st: &AppState, user: i64) -> String {
+    st.db.admin_roles_of(user).unwrap_or_default().into_iter().map(|r| r.name).collect::<Vec<_>>().join(", ")
 }
 
 /// The users a user may see in the console (`users.view`).

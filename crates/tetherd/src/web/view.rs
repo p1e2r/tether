@@ -14,6 +14,7 @@ pub enum Nav {
     Groups,
     Access,
     Strategies,
+    AdminRoles,
     Books,
     Web,
     Settings,
@@ -119,10 +120,38 @@ pub fn head_extra(title: &str, extra: Markup) -> Markup {
     }
 }
 
+/// Which console areas the rail shows: full admins see all; an admin role
+/// adds the areas it covers.
+#[derive(Clone, Copy, Default)]
+pub struct Menu {
+    pub admin: bool,
+    pub users: bool,
+    pub groups: bool,
+    pub access: bool,
+    pub strategies: bool,
+    pub clients: bool,
+}
+
+impl Menu {
+    pub fn of(st: &crate::AppState, u: &crate::db::User) -> Menu {
+        use crate::adminroles::{Grants, On, Perm};
+        let g = Grants::of(st, u);
+        let has = |p: Perm| g.can(p, On::Any);
+        Menu {
+            admin: g.admin(),
+            users: has(Perm::UsersView),
+            groups: has(Perm::UserGroupsView) || has(Perm::DeviceGroupsView),
+            access: has(Perm::ControlRolesView) || has(Perm::UserGroupsView),
+            strategies: has(Perm::StrategiesView),
+            clients: has(Perm::CustomClientsView),
+        }
+    }
+}
+
 /// The signed-in frame: navigation rail and the page.
 pub struct Frame<'a> {
     pub user: &'a str,
-    pub admin: bool,
+    pub menu: Menu,
     pub csrf: &'a str,
     pub nav: Nav,
     pub title: &'a str,
@@ -153,15 +182,15 @@ pub fn frame(f: Frame, body: Markup) -> Markup {
                             (dest(Nav::Devices, "/devices", "devices", "Devices"))
                             (dest(Nav::Sessions, "/sessions", "sessions", "Sessions"))
                             (dest(Nav::Audit, "/audit", "audit", "Audit log"))
-                            @if f.admin {
-                                (dest(Nav::Users, "/users", "users", "Users"))
-                                (dest(Nav::Groups, "/groups", "workspaces", "Groups"))
-                                (dest(Nav::Access, "/access", "policy", "Access"))
-                                (dest(Nav::Strategies, "/strategies", "tune", "Strategies"))
-                            }
+                            @if f.menu.users { (dest(Nav::Users, "/users", "users", "Users")) }
+                            @if f.menu.groups { (dest(Nav::Groups, "/groups", "workspaces", "Groups")) }
+                            @if f.menu.access { (dest(Nav::Access, "/access", "policy", "Access")) }
+                            @if f.menu.strategies { (dest(Nav::Strategies, "/strategies", "tune", "Strategies")) }
+                            @if f.menu.admin { (dest(Nav::AdminRoles, "/admin-roles", "shield", "Admin roles")) }
                             (dest(Nav::Books, "/books", "contacts", "Address books"))
                             (dest(Nav::Web, "/web/", "desktop", "Web client"))
-                            @if f.admin { (dest(Nav::Settings, "/settings", "settings", "Settings")) }
+                            @if f.menu.admin { (dest(Nav::Settings, "/settings", "settings", "Settings")) }
+                            @else if f.menu.clients { (dest(Nav::Settings, "/settings/clients", "download", "Custom clients")) }
                             (dest(Nav::Account, "/account", "account", "Account"))
                         }
                         div.spacer {}

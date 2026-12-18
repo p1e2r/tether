@@ -153,7 +153,7 @@ fn list_body(st: &Shared, c: &Console, headers: &HeaderMap) -> Markup {
     let dir = custom::client_dir(st);
     let have: Vec<Target> = Target::ALL.into_iter().filter(|t| custom::release_file(&dir, *t).is_some()).collect();
     html! {
-        (tabs("/settings/clients"))
+        @if c.user.is_admin() { (tabs("/settings/clients")) }
         div.card {
             h3 { (icon("download")) "Custom clients" }
             p.muted {
@@ -227,8 +227,15 @@ fn list_body(st: &Shared, c: &Console, headers: &HeaderMap) -> Markup {
     }
 }
 
+/// Custom client pages: full admins and `custom_clients.view` (changes need
+/// `custom_clients.edit`, checked by the actions).
+fn clients_view(st: &Shared, c: &Console) -> Option<Response> {
+    let ok = crate::adminroles::can(st, &c.user, crate::adminroles::Perm::CustomClientsView, crate::adminroles::On::Any);
+    (!ok).then(|| admins(st, c)).flatten()
+}
+
 pub async fn list(State(st): State<Shared>, c: Console, headers: HeaderMap) -> Response {
-    if let Some(r) = admins(&st, &c) {
+    if let Some(r) = clients_view(&st, &c) {
         return r;
     }
     let body = list_body(&st, &c, &headers);
@@ -236,13 +243,13 @@ pub async fn list(State(st): State<Shared>, c: Console, headers: HeaderMap) -> R
 }
 
 pub async fn edit(State(st): State<Shared>, c: Console, headers: HeaderMap, Path(id): Path<i64>) -> Response {
-    if let Some(r) = admins(&st, &c) {
+    if let Some(r) = clients_view(&st, &c) {
         return r;
     }
     let Some(cc) = st.db.custom_client(id).ok().flatten() else { return not_found(&st, &c, Nav::Settings, "No such custom client.") };
     let devices = st.db.custom_client_devices().unwrap_or_default().get(&id).copied().unwrap_or(0);
     let body = html! {
-        (tabs("/settings/clients"))
+        @if c.user.is_admin() { (tabs("/settings/clients")) }
         div.cards.wide-first {
             div.card {
                 h3 { "Change " (cc.name) }
@@ -319,7 +326,7 @@ fn input(f: &HashMap<String, String>, logo: Option<Vec<u8>>, editing: bool) -> C
 }
 
 async fn save_form(st: Shared, c: Console, id: Option<i64>, m: Multipart) -> Response {
-    if let Some(r) = admins(&st, &c) {
+    if let Some(r) = clients_view(&st, &c) {
         return r;
     }
     let (f, logo) = match read_form(m).await {
@@ -348,7 +355,7 @@ pub async fn save(State(st): State<Shared>, c: Console, Path(id): Path<i64>, m: 
 }
 
 pub async fn delete(State(st): State<Shared>, c: Console, Path(id): Path<i64>, axum::Form(f): Form) -> Response {
-    if let Some(r) = admins(&st, &c) {
+    if let Some(r) = clients_view(&st, &c) {
         return r;
     }
     if let Err(r) = check_csrf(&c, &f) {
@@ -375,7 +382,7 @@ pub fn attachment(name: &str, bytes: Vec<u8>) -> Response {
 }
 
 pub async fn download(State(st): State<Shared>, c: Console, Path((id, os)): Path<(i64, String)>) -> Response {
-    if let Some(r) = admins(&st, &c) {
+    if let Some(r) = clients_view(&st, &c) {
         return r;
     }
     let Some(t) = Target::parse(&os) else { return (StatusCode::NOT_FOUND, "No such system").into_response() };

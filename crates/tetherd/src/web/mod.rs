@@ -1,5 +1,5 @@
 //! The web console at `/`: log in (with two-step verification), devices,
-//! users, groups, access rules and control roles, strategies, address books,
+//! users, groups, access rules and control roles, admin roles, strategies, address books,
 //! live sessions, the audit log and your own account.
 //!
 //! Server-rendered HTML, a session cookie (HttpOnly, SameSite=Strict, Secure
@@ -7,6 +7,7 @@
 //! every form. The only script is `/static/console.js`, which asks before
 //! destructive actions; everything works without it.
 
+mod adminroles;
 mod control;
 mod custom;
 mod identity;
@@ -103,6 +104,9 @@ pub fn routes() -> Router<Shared> {
         .route("/strategies/default", post(control::strategy_default))
         .route("/strategies/{id}", get(control::strategy))
         .route("/strategies/{id}/{action}", post(control::strategy_action))
+        .route("/admin-roles", get(adminroles::list).post(adminroles::create))
+        .route("/admin-roles/{id}", get(adminroles::edit))
+        .route("/admin-roles/{id}/{action}", post(adminroles::action))
         .route("/books", get(control::books).post(control::book_create))
         .route("/books/{id}", get(control::book))
         .route("/books/{id}/{action}", post(control::book_action))

@@ -181,10 +181,6 @@ fn may_add(st: &AppState, a: &Actor, p: Perm, role: Role, group: Option<i64>) ->
     Ok(Some(group))
 }
 
-pub fn create_user(st: &AppState, a: &Actor, name: &str, password: &str, role: Role) -> Res<i64> {
-    create_user_in(st, a, name, password, role, None)
-}
-
 /// Add a user, in a user group (`None`: the default group).
 pub fn create_user_in(st: &AppState, a: &Actor, name: &str, password: &str, role: Role, group: Option<i64>) -> Res<i64> {
     let group = may_add(st, a, Perm::UsersCreate, role, group)?;
@@ -209,6 +205,7 @@ pub const INVITE_SECS: i64 = 7 * 24 * 3600;
 
 /// Add a user who chooses their own password from an emailed link. Returns
 /// the new user's id and the link's token; the caller sends the email.
+#[cfg(test)]
 pub fn invite_user(st: &AppState, a: &Actor, name: &str, email: &str, role: Role) -> Res<(i64, String)> {
     invite_user_in(st, a, name, email, role, None)
 }

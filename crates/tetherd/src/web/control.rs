@@ -11,6 +11,7 @@ use super::{
 use crate::{
     access::{BookRight, ShareTo, Target},
     actions::{Actor, Res},
+    adminroles::{self, Grants, On, Perm},
     db::Scope,
     policy,
     store::{Role, StrategyRow},
@@ -31,8 +32,14 @@ use tether_proto::{
 /// A form with repeated fields (the ticked rows of a list).
 pub type MultiForm = axum::Form<Vec<(String, String)>>;
 
-fn admins(st: &Shared, c: &Console, nav: Nav) -> Option<Response> {
-    (!c.user.is_admin()).then(|| not_found(st, c, nav, "Only admins can see this page."))
+/// A page for full admins and for admin roles with one of `perms`.
+fn allowed(st: &Shared, c: &Console, nav: Nav, perms: &[Perm]) -> Option<Response> {
+    let g = Grants::of(st, &c.user);
+    (!perms.iter().any(|p| g.can(*p, On::Any))).then(|| not_found(st, c, nav, "Only admins can see this page."))
+}
+
+fn read_only(what: &str) -> Markup {
+    html! { p.muted.narrow { (icon_small("info")) " Your admin role lets you see " (what) " but not change it." } }
 }
 
 /// Run an action off the async workers (actions hit SQLite and may push to
@@ -84,9 +91,12 @@ fn strategy_select(name: &str, list: &[StrategyRow], current: Option<i64>, none:
 // --- groups ----------------------------------------------------------------------
 
 pub async fn groups(State(st): State<Shared>, c: Console) -> Response {
-    if let Some(r) = admins(&st, &c, Nav::Groups) {
+    if let Some(r) = allowed(&st, &c, Nav::Groups, &[Perm::UserGroupsView, Perm::DeviceGroupsView]) {
         return r;
     }
+    let gr = Grants::of(&st, &c.user);
+    let (see_u, see_d) = (gr.can(Perm::UserGroupsView, On::Any), gr.can(Perm::DeviceGroupsView, On::Any));
+    let (edit_u, edit_d) = (gr.can(Perm::UserGroupsEdit, On::Any), gr.can(Perm::DeviceGroupsEdit, On::Any));
     let ugs = st.db.user_groups().unwrap_or_default();
     let dgs = st.db.device_groups().unwrap_or_default();
     let roles = st.db.roles().unwrap_or_default();
@@ -98,7 +108,7 @@ pub async fn groups(State(st): State<Shared>, c: Console) -> Response {
             "sets the Tether settings of its devices."
         }
         div.cards {
-            div.card {
+            @if edit_u { div.card {
                 h3 { "New user group" }
                 form method="post" action="/groups" {
                     (view::csrf(&c.csrf))
@@ -107,8 +117,8 @@ pub async fn groups(State(st): State<Shared>, c: Console) -> Response {
                     div.field { label for="ugo" { "Note" } input #ugo type="text" name="note" maxlength="500"; }
                     div.row.end { button.btn type="submit" { (icon("add")) "Add user group" } }
                 }
-            }
-            div.card {
+            } }
+            @if edit_d { div.card {
                 h3 { "New device group" }
                 form method="post" action="/groups" {
                     (view::csrf(&c.csrf))
@@ -117,8 +127,9 @@ pub async fn groups(State(st): State<Shared>, c: Console) -> Response {
                     div.field { label for="dgo" { "Note" } input #dgo type="text" name="note" maxlength="500"; }
                     div.row.end { button.btn type="submit" { (icon("add")) "Add device group" } }
                 }
-            }
+            } }
         }
+        @if see_u {
         h3.section { "User groups" }
         div.table-wrap {
             table {
@@ -140,6 +151,8 @@ pub async fn groups(State(st): State<Shared>, c: Console) -> Response {
                 }
             }
         }
+        }
+        @if see_d {
         h3.section { "Device groups" }
         div.table-wrap {
             table {
@@ -160,6 +173,7 @@ pub async fn groups(State(st): State<Shared>, c: Console) -> Response {
                 }
             }
         }
+        }
     };
     page(&st, &c, Nav::Groups, "Groups", None, body)
 }
@@ -178,10 +192,13 @@ pub async fn group_create(State(st): State<Shared>, c: Console, axum::Form(f): F
 }
 
 pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<(String, i64)>) -> Response {
-    if let Some(r) = admins(&st, &c, Nav::Groups) {
+    let device = kind == "device";
+    if let Some(r) = allowed(&st, &c, Nav::Groups, &[if device { Perm::DeviceGroupsView } else { Perm::UserGroupsView }]) {
         return r;
     }
-    let device = kind == "device";
+    let gr = Grants::of(&st, &c.user);
+    let edit = gr.can(if device { Perm::DeviceGroupsEdit } else { Perm::UserGroupsEdit }, On::Any);
+    let set_strategy = gr.can(if device { Perm::DeviceGroupsChangeStrategy } else { Perm::UserGroupsEdit }, On::Any);
     let strategies = st.db.strategies().unwrap_or_default();
     let roles = st.db.roles().unwrap_or_default();
     let base = format!("/groups/{kind}/{id}");
@@ -223,7 +240,7 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
                     @if !note.is_empty() { dt { "Note" } dd { (note) } }
                 }
             }
-            div.card {
+            @if edit { div.card {
                 h3 { "Name and note" }
                 form method="post" action={ (base) "/info" } {
                     (view::csrf(&c.csrf))
@@ -231,8 +248,8 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
                     div.field { label for="go" { "Note" } input #go type="text" name="note" value=(note) maxlength="500"; }
                     div.row.end { button.btn type="submit" { "Save" } }
                 }
-            }
-            @if let Some(g) = &ug {
+            } }
+            @if let (true, Some(g)) = (edit, &ug) {
                 div.card {
                     h3 { "Members reach each other's devices" }
                     p.muted { "When on, every member may connect to the devices the other members own, with the role below." }
@@ -250,7 +267,7 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
                     }
                 }
             }
-            div.card {
+            @if set_strategy { div.card {
                 h3 { "Strategy" }
                 p.muted {
                     @if device { "Settings for the devices in this group. A device's own strategy wins over this, and this wins over the owner's user group and the server default." }
@@ -261,7 +278,7 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
                     div.field { label for="gs" { "Strategy" } (strategy_select("strategy", &strategies, strategy, "None")) }
                     div.row.end { button.btn.tonal type="submit" { "Assign" } }
                 }
-            }
+            } }
             div.card {
                 h3 { "Access rules" }
                 @if related.is_empty() { p.muted { "No access rule mentions this group." } }
@@ -281,7 +298,7 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
                 }
                 a.btn.text.small href="/access" { "Edit on the Access page" }
             }
-            @if !builtin {
+            @if !builtin && edit {
                 div.card {
                     h3 { "Delete" }
                     p.muted { "Its members go back to the default group; access rules that mention it are removed." }
@@ -293,15 +310,16 @@ pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<
         }
         h3.section { (if device { "Devices" } else { "Members" }) }
         p.muted { "Move " (if device { "devices" } else { "users" }) " between groups by ticking them on the " a href=(if device { "/devices" } else { "/users" }) { (if device { "Devices" } else { "Users" }) } " page, or on their own page." }
-        (members(&st, device, id, builtin))
+        (members(&st, &c.user, device, id, builtin))
     };
     page(&st, &c, Nav::Groups, &format!("{} {name}", if device { "Device group" } else { "User group" }), None, body)
 }
 
-fn members(st: &Shared, device: bool, id: i64, builtin: bool) -> Markup {
+/// A group's members, as far as the viewer may see them (`devices.view`, `users.view`).
+fn members(st: &Shared, viewer: &crate::db::User, device: bool, id: i64, builtin: bool) -> Markup {
     let inside = |g: Option<i64>| g == Some(id) || (builtin && g.is_none());
     if device {
-        let list: Vec<_> = st.db.devices(&Scope::All).unwrap_or_default().into_iter().filter(|d| inside(d.group)).collect();
+        let list: Vec<_> = adminroles::visible_devices(st, viewer).into_iter().filter(|d| inside(d.group)).collect();
         html! {
             div.table-wrap {
                 @if list.is_empty() { div.empty { "No devices in this group." } }
@@ -319,7 +337,7 @@ fn members(st: &Shared, device: bool, id: i64, builtin: bool) -> Markup {
             }
         }
     } else {
-        let list: Vec<_> = st.db.users().unwrap_or_default().into_iter().filter(|u| inside(u.group)).collect();
+        let list: Vec<_> = adminroles::visible_users(st, viewer).into_iter().filter(|u| inside(u.group)).collect();
         html! {
             div.table-wrap {
                 @if list.is_empty() { div.empty { "No users in this group." } }
@@ -425,19 +443,23 @@ pub fn users_bulk_bar(st: &Shared, csrf: &str) -> Markup {
 
 /// The bulk bar above the Devices list (admins). One form, two buttons, so
 /// the ticked rows go with either.
-pub fn devices_bulk_bar(st: &Shared, csrf: &str) -> Markup {
+pub fn devices_bulk_bar(st: &Shared, csrf: &str, group: bool, strategy: bool) -> Markup {
     let dgs = st.db.device_groups().unwrap_or_default();
     let strategies = st.db.strategies().unwrap_or_default();
     html! {
         form #bulk .bulk method="post" action="/devices/bulk" {
             (view::csrf(csrf))
             span.lbl { "Ticked devices:" }
-            label.sr for="bdg" { "Device group" }
-            select #bdg name="group" { @for g in &dgs { option value=(g.id) { (g.name) } } }
-            button.btn.tonal.small type="submit" name="do" value="group" { (icon("workspaces")) "Move to group" }
-            label.sr for="strategy" { "Strategy" }
-            (strategy_select("strategy", &strategies, None, "No strategy of its own"))
-            button.btn.tonal.small type="submit" name="do" value="strategy" { (icon("tune")) "Set strategy" }
+            @if group {
+                label.sr for="bdg" { "Device group" }
+                select #bdg name="group" { @for g in &dgs { option value=(g.id) { (g.name) } } }
+                button.btn.tonal.small type="submit" name="do" value="group" { (icon("workspaces")) "Move to group" }
+            }
+            @if strategy {
+                label.sr for="strategy" { "Strategy" }
+                (strategy_select("strategy", &strategies, None, "No strategy of its own"))
+                button.btn.tonal.small type="submit" name="do" value="strategy" { (icon("tune")) "Set strategy" }
+            }
         }
     }
 }
@@ -472,6 +494,8 @@ pub fn device_cards(st: &Shared, c: &Console, d: &crate::db::Device) -> Markup {
     let strategies = st.db.strategies().unwrap_or_default();
     let current = d.group.or_else(|| dgs.iter().find(|g| g.builtin).map(|g| g.id));
     let gname = dgs.iter().find(|g| Some(g.id) == current).map(|g| g.name.clone()).unwrap_or_default();
+    let gr = Grants::of(st, &c.user);
+    let (move_it, set_strategy) = (gr.can(Perm::DevicesChangeGroup, On::Device(d)), gr.can(Perm::DevicesChangeStrategy, On::Device(d)));
     html! {
         div.card {
             h3 { "Managed settings" }
@@ -480,12 +504,12 @@ pub fn device_cards(st: &Shared, c: &Console, d: &crate::db::Device) -> Markup {
             }
             @if effective.is_empty() { p { "Nothing: the device uses its own settings." } }
             @else { p { (policy::strategy_text(&effective)) } }
-            @if !c.user.is_admin() { p.muted { "Group: " (gname) } }
+            @if !move_it { p.muted { "Group: " (gname) } }
         }
-        @if c.user.is_admin() {
+        @if move_it || set_strategy {
             div.card {
                 h3 { "Group and strategy" }
-                form method="post" action="/devices/bulk" {
+                @if move_it { form method="post" action="/devices/bulk" {
                     (view::csrf(&c.csrf))
                     input type="hidden" name="do" value="group";
                     input type="hidden" name="sel" value=(d.id);
@@ -495,15 +519,15 @@ pub fn device_cards(st: &Shared, c: &Console, d: &crate::db::Device) -> Markup {
                         select #dg name="group" { @for g in &dgs { option value=(g.id) selected[current == Some(g.id)] { (g.name) } } }
                     }
                     div.row.end { button.btn.tonal type="submit" { "Move" } }
-                }
-                form method="post" action="/devices/bulk" {
+                } }
+                @if set_strategy { form method="post" action="/devices/bulk" {
                     (view::csrf(&c.csrf))
                     input type="hidden" name="do" value="strategy";
                     input type="hidden" name="sel" value=(d.id);
                     input type="hidden" name="back" value={ "/devices/" (d.id) };
                     div.field { label for="ds" { "Its own strategy (wins over the groups')" } (strategy_select("strategy", &strategies, d.strategy, "None")) }
                     div.row.end { button.btn.tonal type="submit" { "Assign" } }
-                }
+                } }
             }
         }
     }
@@ -521,6 +545,12 @@ fn perm_checks(prefix: &str, p: &Permissions) -> Markup {
     }
 }
 
+/// A control role's permissions as one line (read-only view).
+fn perms_line(p: &Permissions) -> String {
+    let on: Vec<&str> = p.fields().into_iter().filter(|f| f.2).map(|f| f.1).collect();
+    if on.is_empty() { "Nothing".into() } else { on.join(", ") }
+}
+
 fn perms_from_form(prefix: &str, f: &HashMap<String, String>) -> Permissions {
     let mut p = Permissions::NONE;
     for (name, _, _) in Permissions::NONE.fields() {
@@ -530,9 +560,12 @@ fn perms_from_form(prefix: &str, f: &HashMap<String, String>) -> Permissions {
 }
 
 pub async fn access(State(st): State<Shared>, c: Console) -> Response {
-    if let Some(r) = admins(&st, &c, Nav::Access) {
+    if let Some(r) = allowed(&st, &c, Nav::Access, &[Perm::UserGroupsView, Perm::ControlRolesView]) {
         return r;
     }
+    let gr = Grants::of(&st, &c.user);
+    let (see_rules, edit_rules) = (gr.can(Perm::UserGroupsView, On::Any), gr.can(Perm::UserGroupsEdit, On::Any));
+    let (see_roles, edit_roles) = (gr.can(Perm::ControlRolesView, On::Any), gr.can(Perm::ControlRolesEdit, On::Any));
     let ugs = st.db.user_groups().unwrap_or_default();
     let dgs = st.db.device_groups().unwrap_or_default();
     let roles = st.db.roles().unwrap_or_default();
@@ -552,8 +585,10 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
             }
             p.muted { "The device then allows only what both the role and its own settings allow." }
         }
+        @if see_rules {
         h3.section { "Access rules" }
-        div.card {
+        @if !edit_rules { (read_only("the access rules")) }
+        @if edit_rules { div.card {
             form.form-grid method="post" action="/access/rules" {
                 (view::csrf(&c.csrf))
                 div.field {
@@ -573,7 +608,7 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
                 }
                 div.field { label { "\u{00a0}" } button.btn type="submit" { (icon("add")) "Add rule" } }
             }
-        }
+        } }
         div.table-wrap {
             @if rules.is_empty() { div.empty { "No access rules yet: only admins, owners and same-group members reach managed devices." } }
             @else {
@@ -592,8 +627,10 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
                                 td { (role_name(&roles, Some(r.role))) }
                                 td { (when(r.created)) }
                                 td.actions {
-                                    form.inline method="post" action={ "/access/rules/" (r.id) "/delete" } data-confirm="Remove this access rule?" {
-                                        (view::csrf(&c.csrf)) button.btn.danger-text.small type="submit" { "Remove" }
+                                    @if edit_rules {
+                                        form.inline method="post" action={ "/access/rules/" (r.id) "/delete" } data-confirm="Remove this access rule?" {
+                                            (view::csrf(&c.csrf)) button.btn.danger-text.small type="submit" { "Remove" }
+                                        }
                                     }
                                 }
                             }
@@ -602,11 +639,19 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
                 }
             }
         }
+        }
+        @if see_roles {
         h3.section { "Control roles" }
         p.muted { "What a controller may do once connected. Roles are used by access rules and by user groups whose members reach each other's devices." }
+        @if !edit_roles { (read_only("the control roles")) }
         div.cards {
             @for r in &roles {
-                div.card {
+                @if !edit_roles {
+                    div.card {
+                        h3 { (r.name) }
+                        p { (perms_line(&r.perms)) }
+                    }
+                } @else { div.card {
                     form method="post" action={ "/access/roles/" (r.id) "/save" } {
                         (view::csrf(&c.csrf))
                         div.field { label for={ "rn" (r.id) } { "Name" } input id={ "rn" (r.id) } type="text" name="name" value=(r.name) required maxlength="64"; }
@@ -618,9 +663,9 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
                             (view::csrf(&c.csrf)) button.btn.danger-text.small type="submit" { (icon("delete")) "Delete role" }
                         }
                     }
-                }
+                } }
             }
-            div.card {
+            @if edit_roles { div.card {
                 h3 { "New role" }
                 form method="post" action="/access/roles" {
                     (view::csrf(&c.csrf))
@@ -628,7 +673,8 @@ pub async fn access(State(st): State<Shared>, c: Console) -> Response {
                     (perm_checks("p_", &Permissions { view: true, ..Permissions::NONE }))
                     div.row.end { button.btn type="submit" { (icon("add")) "Add role" } }
                 }
-            }
+            } }
+        }
         }
     };
     page(&st, &c, Nav::Access, "Access", None, body)
@@ -690,9 +736,10 @@ pub async fn role_action(State(st): State<Shared>, c: Console, Path((id, action)
 // --- strategies ------------------------------------------------------------------
 
 pub async fn strategies(State(st): State<Shared>, c: Console) -> Response {
-    if let Some(r) = admins(&st, &c, Nav::Strategies) {
+    if let Some(r) = allowed(&st, &c, Nav::Strategies, &[Perm::StrategiesView]) {
         return r;
     }
+    let edit = adminroles::can(&st, &c.user, Perm::StrategiesEdit, On::Any);
     let list = st.db.strategies().unwrap_or_default();
     let default = st.db.default_strategy().ok().flatten();
     let ugs = st.db.user_groups().unwrap_or_default();
@@ -704,7 +751,8 @@ pub async fn strategies(State(st): State<Shared>, c: Console) -> Response {
             "Settings left unset stay as each device has them. A device gets, in order of precedence: its own strategy, "
             "its device group's, its owner's user group's, then the server default. Changes reach online devices at once."
         }
-        div.cards {
+        @if !edit { (read_only("the strategies")) }
+        @if edit { div.cards {
             div.card {
                 h3 { "New strategy" }
                 form method="post" action="/strategies" {
@@ -722,7 +770,7 @@ pub async fn strategies(State(st): State<Shared>, c: Console) -> Response {
                     div.row.end { button.btn.tonal type="submit" { "Save" } }
                 }
             }
-        }
+        } }
         h3.section { "Strategies" }
         div.table-wrap {
             @if list.is_empty() { div.empty { "No strategies yet." } }
@@ -802,9 +850,10 @@ fn num(name: &str, label: &str, help: &str, v: Option<u8>, min: u8, max: u8) -> 
 }
 
 pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> Response {
-    if let Some(r) = admins(&st, &c, Nav::Strategies) {
+    if let Some(r) = allowed(&st, &c, Nav::Strategies, &[Perm::StrategiesView]) {
         return r;
     }
+    let edit = adminroles::can(&st, &c.user, Perm::StrategiesEdit, On::Any);
     let Ok(s) = policy::strategy(&st, id) else { return not_found(&st, &c, Nav::Strategies, "There's no such strategy.") };
     let b = &s.body;
     let base = format!("/strategies/{id}");
@@ -815,6 +864,7 @@ pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>)
     let perms = b.perms.unwrap_or(Permissions::ALL);
     let body = html! {
         p.crumb { a href="/strategies" { (icon_small("arrow_back")) " All strategies" } }
+        @if !edit { (read_only("this strategy")) }
         form method="post" action={ (base) "/save" } {
             (view::csrf(&c.csrf))
             div.cards {
