@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Build steps for releases: the web files, the Linux .deb and the Windows installer (cargo xtask <step>)"
+description = "Build steps for releases: the web files, Linux packages (.deb, .rpm, AppImage) and Windows installers (setup.exe, .msi) (cargo xtask <step>)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

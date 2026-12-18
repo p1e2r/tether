@@ -100,13 +100,21 @@ Releases are on the [Releases page](https://github.com/p1e2r/tether/releases):
   Install just for you, or for everyone with the service for unattended
   access. `/S` installs without a window; add `/ALLUSERS`, `/DESKTOP` or
   `/SERVICE` (as administrator) and `/D=folder` as needed.
+  For deploying to many computers there is also
+  `tether-<version>-windows-x86_64.msi`, which installs for everyone with the
+  service (`msiexec /i tether-<version>-windows-x86_64.msi /qn`; add
+  `SERVICE=0` to leave the service out, `DESKTOPSHORTCUT=1` for a desktop
+  shortcut).
 - macOS: `tether-<version>-macos-aarch64.dmg` (Apple silicon) or
   `-x86_64.dmg` (Intel); open it and drag Tether to Applications. The same
   app also comes as a `.zip`. Builds are not notarized yet, so the first
   time, right-click Tether.app and choose Open.
 - Linux: `tether_<version>_amd64.deb` for Debian and Ubuntu
   (`sudo apt install ./tether_<version>_amd64.deb`, which also installs what
-  it needs), or `tether-<version>-linux-x86_64.tar.gz`.
+  it needs), `tether-<version>-1.x86_64.rpm` for Fedora, RHEL and openSUSE
+  (`sudo dnf install ./tether-<version>-1.x86_64.rpm`),
+  `tether-<version>-linux-x86_64.AppImage` for any distribution (make it
+  executable and run it), or `tether-<version>-linux-x86_64.tar.gz`.
 - Server: `docker pull ghcr.io/p1e2r/tetherd:latest`, or the
   `tetherd-<version>-linux-x86_64.tar.gz` binary.
 

@@ -7,3 +7,4 @@ Exec=tether
 Terminal=false
 Categories=Network;RemoteAccess;
 Keywords=remote;desktop;vnc;support;
+Icon=tether
