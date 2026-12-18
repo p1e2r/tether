@@ -886,6 +886,19 @@ impl Db {
         Ok(())
     }
 
+    /// The host of a session that `controller` started (from the audit log's
+    /// start entry, at most `days` old).
+    pub fn session_host(&self, session: &str, controller: &str, days: i64) -> Result<Option<String>> {
+        let c = self.0.lock().unwrap();
+        let since = crate::now() as i64 - days * 86400;
+        Ok(c.query_row(
+            "SELECT device_id FROM audit WHERE category = 'conn' AND action = 'start' AND session = ?1 AND peer_id = ?2 AND ts >= ?3 ORDER BY id DESC LIMIT 1",
+            params![session, controller, since],
+            |r| r.get(0),
+        )
+        .optional()?)
+    }
+
     pub fn audit_rows(&self, scope: &Scope, f: &AuditFilter) -> Result<Vec<AuditRow>> {
         let c = self.0.lock().unwrap();
         let mut sql = format!("SELECT {AUDIT_COLS} FROM audit WHERE 1=1");
@@ -930,6 +943,15 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_host_for_its_controller_only() {
+        let db = Db::memory();
+        db.audit(NewAudit { category: "conn", action: "start".into(), device_id: "111".into(), peer_id: "222".into(), session: "s1".into(), ..Default::default() }).unwrap();
+        assert_eq!(db.session_host("s1", "222", 7).unwrap().as_deref(), Some("111"));
+        assert_eq!(db.session_host("s1", "333", 7).unwrap(), None, "another device didn't run it");
+        assert_eq!(db.session_host("s2", "222", 7).unwrap(), None);
+    }
 
     #[test]
     fn users_tokens_audit() {

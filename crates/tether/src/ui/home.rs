@@ -1880,6 +1880,21 @@ impl MainWindow {
                     })
                     .when(cfg.permanent.is_none(), |d| d.child(muted("Set a permanent password (Security) to connect when nobody is here.".into())));
                 body = body.child(svc);
+                let note_managed = cfg.managed.ask_for_note.is_some();
+                body = body.child(
+                    Self::card(t, "Session notes")
+                        .child(
+                            checkbox(t, "ask-note", "Ask for a note when a session I started ends", cfg.ask_for_note())
+                                .disabled(locked || note_managed)
+                                .on_change(cx.listener(|this, on: &CheckboxState, _, cx| {
+                                    let on = *on == CheckboxState::Checked;
+                                    this.core.update_cfg(|c| c.ask_for_note = on);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(muted("Notes go to the server's audit log with the session. The pencil in a session's toolbar adds one at any time. Sessions through the server only.".into()))
+                        .when(note_managed, |d| d.child(muted("Set by your organization.".into()))),
+                );
                 let rec_dir = crate::recording::dir();
                 let recs = Self::card(t, "Recordings")
                     .child(muted("Sessions you record (the Record button in a session's toolbar) are saved here. Recordings play in Tether and export to an AVI video.".into()))

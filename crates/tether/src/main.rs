@@ -28,7 +28,7 @@
 //!                                file this computer on the server (mass deployment;
 //!                                RustDesk's --assign spellings work too)
 //! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
-//!                [--clip text] [--chat text] [--ls dir] [--get path --into dir] [--put path --into dir]
+//!                [--clip text] [--chat text] [--note text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                [--forward local_port:host:port]... [--record] [--privacy] [--wait seconds]
 //!                [--action lock|restart|ctrl-alt-del]
 //!                                connect without a window (scripting, tunnels and tests)
@@ -592,6 +592,7 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
     let text = flag(args, "--type").map(str::to_string);
     let clip = flag(args, "--clip").map(str::to_string);
     let chat = flag(args, "--chat").map(str::to_string);
+    let note = flag(args, "--note").map(str::to_string);
     let ls = flag(args, "--ls").map(str::to_string);
     let get = flag(args, "--get").map(str::to_string);
     let put = flag(args, "--put").map(std::path::PathBuf::from);
@@ -644,7 +645,16 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 }
             }
             controller::Event::Perms(p) => println!("permissions changed: {p:?}"),
-            controller::Event::Connected { displays, fingerprint, info, perms, .. } => {
+            controller::Event::Connected { displays, fingerprint, info, perms, session, .. } => {
+                if let Some(n) = &note {
+                    match session {
+                        Some(session) => {
+                            core.send(tether_proto::rendezvous::ToServer::Audit(tether_proto::rendezvous::AuditEvent::Note { session, note: n.clone() }));
+                            println!("note sent to the audit log");
+                        }
+                        None => println!("note: a direct (LAN) session has no server record, so the note isn't saved"),
+                    }
+                }
                 println!("connected; host key {fingerprint}; {} display(s); {:?}", displays.len(), info.map(|i| i.hostname));
                 let allowed: Vec<&str> = perms.fields().iter().filter(|f| f.2).map(|f| f.0).collect();
                 println!("allowed in this session: {}", if allowed.is_empty() { "nothing".to_string() } else { allowed.join(", ") });

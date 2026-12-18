@@ -92,6 +92,15 @@ pub struct Session {
     restarting: Option<Instant>,
     /// When to try connecting again while it restarts.
     retry_at: Option<Instant>,
+    /// The server's name for this session (relay sessions only): notes go
+    /// to the audit log under it.
+    server_session: Option<String>,
+    /// The note dialog is showing; `true`: close the tab after it.
+    note: Option<bool>,
+    /// The end-of-session note was asked for already.
+    note_asked: bool,
+    note_field: Entity<TextField>,
+    ask_for_note: bool,
 }
 
 impl Drop for Session {
@@ -115,6 +124,17 @@ impl Session {
         Some((x.floor() as i32, y.floor() as i32))
     }
 
+    /// Show the end-of-session note dialog, once, when this app asks for
+    /// notes and the server knows the session.
+    fn ask_note(&mut self, then_close: bool) -> bool {
+        if self.note_asked || self.server_session.is_none() || !self.ask_for_note {
+            return false;
+        }
+        self.note_asked = true;
+        self.note = Some(then_close);
+        true
+    }
+
     fn label(&self, core: &CoreRef) -> String {
         let alias = core.cfg().peers.get(&self.target).map(|p| p.alias.clone()).unwrap_or_default();
         if alias.is_empty() { tether_proto::id::pretty(&self.target) } else { alias }
@@ -130,8 +150,10 @@ impl Session {
             }
             Event::NeedPassword { waiting, error } => self.need_pw = Some(NeedPassword { waiting, error }),
             Event::Perms(p) => self.perms = p,
-            Event::Connected { displays, perms, info, key_changed, .. } => {
+            Event::Connected { displays, perms, info, key_changed, session, .. } => {
                 let back = self.restarting.take().is_some();
+                self.server_session = session;
+                self.note_asked = false;
                 self.retry_at = None;
                 self.connected = true;
                 self.closed = None;
@@ -280,6 +302,9 @@ impl Session {
                     return None;
                 }
                 self.closed = Some(r);
+                if was {
+                    self.ask_note(false);
+                }
             }
         }
         None
@@ -559,6 +584,8 @@ impl RemoteWindow {
             }
         })
         .detach();
+        let note_field = cx.new(|cx| TextField::new("What was done in this session", false, cx));
+        cx.subscribe_in(&note_field, window, move |this, _, _: &Submit, window, cx| this.save_note(sid, true, window, cx)).detach();
         let pw_field = cx.new(|cx| TextField::new("Password", true, cx));
         cx.subscribe_in(&pw_field, window, move |this, _, _: &Submit, _, cx| this.submit_password(sid, cx)).detach();
         let files = (kind == SessionKind::FileTransfer).then(|| {
@@ -618,6 +645,11 @@ impl RemoteWindow {
             restart_asked: None,
             restarting: None,
             retry_at: None,
+            server_session: None,
+            note: None,
+            note_asked: false,
+            note_field,
+            ask_for_note: self.core.cfg().ask_for_note(),
         };
         let focus = s.focus.clone();
         let idx = match at {
@@ -633,6 +665,31 @@ impl RemoteWindow {
         self.active = idx;
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    /// Send the note (when `save` and there is one) and close the dialog,
+    /// and the tab if it was closing.
+    fn save_note(&mut self, sid: u64, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.tabs.iter().position(|t| t.sid == sid) else { return };
+        let t = &mut self.tabs[i];
+        let Some(then_close) = t.note.take() else { return };
+        let text = t.note_field.update(cx, |f, cx| f.take(cx)).trim().to_string();
+        let mut saved = false;
+        if save && !text.is_empty() {
+            if let Some(session) = t.server_session.clone() {
+                self.core.send(tether_proto::rendezvous::ToServer::Audit(tether_proto::rendezvous::AuditEvent::Note { session, note: text }));
+                saved = true;
+            }
+        }
+        if then_close {
+            self.close_tab(i, window, cx);
+        } else {
+            window.focus(&self.tabs[i].focus, cx);
+            if saved {
+                self.toast("Note saved", cx);
+            }
+            cx.notify();
+        }
     }
 
     fn submit_password(&mut self, sid: u64, cx: &mut Context<Self>) {
@@ -656,6 +713,12 @@ impl RemoteWindow {
 
     fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if i >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[i].connected && self.tabs[i].ask_note(true) {
+            let f = self.tabs[i].note_field.read(cx).focus.clone();
+            window.focus(&f, cx);
+            cx.notify();
             return;
         }
         let t = self.tabs.remove(i);
@@ -914,6 +977,16 @@ impl RemoteWindow {
                 }
             })));
         }
+        if s.server_session.is_some() && s.connected {
+            bar = bar.child(Self::tool("tb-note", "pencil", false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if let Some(t) = this.tabs.get_mut(idx) {
+                    t.note = Some(false);
+                    let f = t.note_field.read(cx).focus.clone();
+                    window.focus(&f, cx);
+                }
+                cx.notify();
+            })));
+        }
         bar = bar.child(Self::tool("tb-close", "x", true).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.close_tab(idx, window, cx))));
 
         div().absolute().top_0().left_0().right_0().flex().flex_col().items_center().child(
@@ -1038,6 +1111,24 @@ impl RemoteWindow {
     fn tab_dialog(&mut self, idx: usize, t: Theme, cx: &mut Context<Self>) -> Option<Div> {
         let s = &self.tabs[idx];
         let sid = s.sid;
+        if s.note.is_some() {
+            let name = s.info.as_ref().map(|i| i.hostname.clone()).filter(|h| !h.is_empty()).unwrap_or_else(|| s.label(&self.core));
+            return Some(dialog(
+                t,
+                "Note for this session",
+                Some("pencil"),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(format!("Your session with {name}. The note goes in the server's audit log."))
+                    .child(s.note_field.clone()),
+                div()
+                    .flex()
+                    .child(button(t, "note-skip", "Skip", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.save_note(sid, false, window, cx))))
+                    .child(button(t, "note-save", "Save", Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.save_note(sid, true, window, cx)))),
+            ));
+        }
         if s.confirm_restart && s.connected {
             let name = s.info.as_ref().map(|i| i.hostname.clone()).filter(|h| !h.is_empty()).unwrap_or_else(|| s.label(&self.core));
             return Some(dialog(

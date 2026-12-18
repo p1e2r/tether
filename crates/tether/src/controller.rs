@@ -33,7 +33,7 @@ pub struct Patch {
 
 pub enum Event {
     Status(String),
-    Connected { displays: Vec<DisplayInfo>, perms: Permissions, info: Option<HostInfo>, fingerprint: String, key_changed: bool },
+    Connected { displays: Vec<DisplayInfo>, perms: Permissions, info: Option<HostInfo>, fingerprint: String, key_changed: bool, session: Option<String> },
     /// A new frame; `size` is the full remote display size.
     Frame { size: (usize, usize), full: bool, patches: Vec<Patch> },
     Cursor { x: i32, y: i32 },
@@ -142,6 +142,7 @@ async fn run(
     if !cfg.outgoing_allowed() {
         anyhow::bail!("This app only takes incoming sessions");
     }
+    let mut server_session = None;
     let (mut e, target, fp, key_changed) = if let Some(addr) = parse_direct(target) {
         // An IP address: go straight to the computer on the local network.
         emit(Event::Status("Connecting directly…".into()));
@@ -158,7 +159,10 @@ async fn run(
         let target = tether_proto::id::normalize(target).ok_or_else(|| anyhow!("that doesn't look like an ID or an IP address"))?;
         emit(Event::Status("Asking the server…".into()));
         let (relay, pubkey) = match core.request(&target, kind).await? {
-            ConnectResult::Ok { relay, pubkey, .. } => (relay, pubkey),
+            ConnectResult::Ok { session, relay, pubkey, .. } => {
+                server_session = Some(session);
+                (relay, pubkey)
+            }
             ConnectResult::Offline => bail!("that computer is offline"),
             ConnectResult::NotFound => bail!("no computer has that ID"),
             ConnectResult::Denied(r) => bail!("{r}"),
@@ -226,7 +230,7 @@ async fn run(
     };
     info!("connected to {target}");
     core.update_cfg(|c| c.remember_peer(&target, host_info.as_ref()));
-    emit(Event::Connected { displays, perms, info: host_info, fingerprint: fp, key_changed });
+    emit(Event::Connected { displays, perms, info: host_info, fingerprint: fp, key_changed, session: server_session });
 
     let mut tx = e.tx;
     let mut rx = e.rx;

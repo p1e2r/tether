@@ -305,6 +305,9 @@ pub fn strategy_text(s: &Strategy) -> String {
     if let Some(x) = s.record_incoming {
         v.push(format!("record {}", b(x)));
     }
+    if let Some(x) = s.ask_for_note {
+        v.push(format!("ask for a note {}", b(x)));
+    }
     if let Some(x) = s.max_quality {
         v.push(format!("quality ≤ {x}"));
     }

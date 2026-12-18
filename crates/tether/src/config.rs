@@ -63,6 +63,9 @@ pub struct Config {
     /// Only these IP addresses and ranges may connect in (empty: anyone).
     #[serde(default)]
     pub ip_whitelist: Vec<String>,
+    /// Ask for a note on each session this app ran, when it ends.
+    #[serde(default)]
+    pub ask_for_note: bool,
     /// Answer "who's there?" from other tether apps on the local network.
     #[serde(default = "yes")]
     pub lan_discovery: bool,
@@ -311,6 +314,7 @@ impl Config {
                 direct_access: false,
                 direct_port: tether_proto::DEFAULT_DIRECT_PORT,
                 ip_whitelist: Vec::new(),
+                ask_for_note: false,
                 lan_discovery: true,
                 account_token: None,
                 account: None,
@@ -485,6 +489,11 @@ impl Config {
     /// The whitelist in force: the strategy's when it sets one.
     pub fn ip_whitelist(&self) -> &[String] {
         self.managed.ip_whitelist.as_deref().unwrap_or(&self.ip_whitelist)
+    }
+
+    /// Ask for a note when a session ends (the strategy wins).
+    pub fn ask_for_note(&self) -> bool {
+        self.managed.ask_for_note.unwrap_or(self.ask_for_note)
     }
 
     /// `ip` may connect in (always, while the whitelist is empty).

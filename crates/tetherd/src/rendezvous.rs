@@ -502,7 +502,10 @@ fn on_message(
                 debug!("audit from {id}: over the limit, dropped");
                 return Ok(Flow::Continue);
             }
-            host_audit(st, &id, &me.name, ev);
+            match ev {
+                AuditEvent::Note { session, note } => controller_note(st, &id, me, ip, &session, &note),
+                ev => host_audit(st, &id, &me.name, ev),
+            }
         }
         ToServer::ChangeId { new_id } => change_id(st, tx, me, ip, &new_id),
         ToServer::SetAccount { account_token } => {
@@ -867,6 +870,30 @@ fn conn_audit(st: &Shared, action: &str, host: &str, a: &Asker, session: &str, d
 }
 
 /// An event the host reported about one of its sessions.
+/// A controller's note on a session it ran: written to the audit log on the
+/// host's side of that session.
+fn controller_note(st: &Shared, my_id: &str, me: &Me, ip: &str, session: &str, note: &str) {
+    let note = note.trim();
+    if note.is_empty() || session.is_empty() {
+        return;
+    }
+    let Ok(Some(host)) = st.db.session_host(session, my_id, 7) else {
+        debug!("note from {my_id} for a session it didn't run: dropped");
+        return;
+    };
+    st.audit(NewAudit {
+        category: "conn",
+        action: "note".into(),
+        device_id: host,
+        peer_id: my_id.into(),
+        user: me.account.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+        ip: ip.into(),
+        session: session.into(),
+        detail: cut(note, 500),
+        ..Default::default()
+    });
+}
+
 fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
     let live = |session: &str| st.hub.live.lock().unwrap().get(session).filter(|l| l.host_id == host_id).cloned();
     match ev {
@@ -979,6 +1006,8 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
                 ..Default::default()
             });
         }
+        // Notes come from the controller (`controller_note`).
+        AuditEvent::Note { .. } => {}
         AuditEvent::Tunnel { session, host, port } => {
             let l = live(&session);
             st.audit(NewAudit {

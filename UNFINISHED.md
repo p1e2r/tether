@@ -575,6 +575,16 @@ Added from RustDesk Pro in round 7:
   the apps need upgrading together (an older app can't read a newer
   server's strategy, and the other way round).
 
+## Round 8, more RustDesk
+
+- [x] Connection notes (RustDesk Pro's "note on connection"): the app asks
+      for a note when a session you started ends (Settings › General, or a
+      strategy's "Ask for a note"), and the pencil in the toolbar adds one
+      during the session. The server stores it in the audit log next to the
+      session, only from the controller of that session. Tested live in the
+      app and with `tether connect --note`. Not possible for direct LAN
+      sessions, which the server never sees.
+
 Kept though RustDesk lacks them: the login lockout after wrong passwords
 (protects accounts), GitHub sign-in (asked for), and the CLI (tests use it).
 

@@ -878,6 +878,7 @@ pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>)
                     h3 { "The app" }
                     (tri("lock_settings", "Lock settings", "The app's settings become read-only, marked as managed by your organization.", b.lock_settings, "Locked", "Not locked"))
                     (tri("record_incoming", "Record incoming sessions", "The device records every session it shares into its Recordings folder (the person there sees it), and the audit log notes each recording.", b.record_incoming, "Record", "Don't record"))
+                    (tri("ask_for_note", "Ask for a note", "When a session the device started ends, the app asks for a note on it. Notes show in the audit log.", b.ask_for_note, "Ask", "Don't ask"))
                     (tri("allow_privacy", "Privacy mode", "Lets controllers blank the device's own screen while they work. Off takes the permission away whatever the role says.", b.allow_privacy, "Allowed", "Not allowed"))
                 }
                 div.card.span {
@@ -945,6 +946,7 @@ fn strategy_from_form(f: &HashMap<String, String>) -> Res<(Strategy, bool)> {
         max_quality: num("max_quality")?,
         max_fps: num("max_fps")?,
         allow_privacy: tri("allow_privacy"),
+        ask_for_note: tri("ask_for_note"),
         ip_whitelist: match field(f, "ip_whitelist_on") {
             "1" => {
                 let w = tether_proto::ipmatch::parse_list(field(f, "ip_whitelist").split(|c: char| c == '\n' || c == ',' || c == ' '))?;

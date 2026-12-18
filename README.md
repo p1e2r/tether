@@ -151,7 +151,12 @@ Nobody can become admin just by opening the console first.
 - **Audit log**: connections, file transfers, tunnels, alarms (wrong
   passwords, login lockouts, disconnected sessions) and console actions, with
   search, dates and CSV export. Settings › General sets how many days it is
-  kept (log retention; by default everything is kept).
+  kept (log retention; by default everything is kept). Session notes show
+  here too: with Settings › General › "Ask for a note when a session I
+  started ends" (or a strategy), the app asks what was done when you close a
+  session, and the pencil in the session toolbar adds one any time.
+  `tether connect ... --note text` does the same from scripts. Direct LAN
+  sessions have no server record, so they take no notes.
 - **Users** (admins): add users (they choose their own password at the first
   login) or invite them by email (a link to choose a password, valid 7 days;
   needs email set up), change the role (admin or user), reset a password, require or turn
@@ -182,8 +187,8 @@ Nobody can become admin just by opening the console first.
   sessions on or off, how sessions are accepted, a permanent password, the
   one-time password's length, logged-in controllers only, direct LAN, ask
   every time, lock the app's settings, highest quality and frame rate,
-  what controllers may do, an IP whitelist, and letting access rules skip
-  the password. A strategy can be turned off (its devices fall back to the
+  what controllers may do, an IP whitelist, asking for a note after each
+  session, and letting access rules skip the password. A strategy can be turned off (its devices fall back to the
   next one) or duplicated as a starting point. Give
   one to a device, a device group, a user group (for its members' devices)
   or make it the server's default; the most specific wins, field by field.
