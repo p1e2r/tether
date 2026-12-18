@@ -964,7 +964,8 @@ struct RelayPatch {
     name: Option<String>,
     url: Option<String>,
     region: Option<String>,
-    networks: Option<String>,
+    /// Geo override, `lat, lon` (empty: look the address up).
+    geo: Option<String>,
     enabled: Option<bool>,
 }
 
@@ -978,7 +979,7 @@ async fn relay_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>,
         name: b.name.unwrap_or(old.name),
         url: b.url.unwrap_or(old.url),
         region: b.region.unwrap_or(old.region),
-        networks: b.networks.unwrap_or(old.networks),
+        geo: b.geo.unwrap_or(old.geo),
         enabled: b.enabled,
     };
     match crate::relays::edit(&st, &u.actor(), id, &i) {

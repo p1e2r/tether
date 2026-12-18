@@ -9,14 +9,20 @@
 //! (`r<id>`; the main server's own relay is `main`) and expire as before.
 //!
 //! Nodes send a signed heartbeat to the main server every 10 seconds with
-//! their load. For each session the main server picks a node: one whose
-//! networks (IP prefixes) hold the host's address, else the controller's,
-//! else the least busy one, taking turns on ties. A node that misses its
+//! their load. For each session the main server picks a node, as RustDesk
+//! Server Pro does: with a location database (see [`crate::geo`]) the one
+//! nearest the two computers, else the least busy one, taking turns on ties.
+//! A node's place is its Geo override if the admin typed one, else where the
+//! database puts its address. A node that misses its
 //! heartbeats for 30 seconds, says it is stopping, or is turned off is
 //! skipped. With no node online the main server's own relay carries the
 //! session, as before.
 
-use crate::{db::Db, Shared};
+use crate::{
+    db::Db,
+    geo::{distance_km, Point},
+    Shared,
+};
 use anyhow::{bail, Result};
 use axum::{
     body::Bytes,
@@ -45,8 +51,11 @@ use tracing::{info, warn};
 pub const HEARTBEAT_SECS: u64 = 10;
 /// A node that hasn't reported for this long is offline.
 pub const STALE_SECS: u64 = 30;
-/// Most networks per relay, and longest list text.
-const MAX_NETWORKS: usize = 64;
+/// Relays this much farther than the nearest still count as near, so load
+/// can choose between them.
+pub const NEAR_KM: f64 = 200.0;
+/// The Geo override of the main server's own relay.
+pub const SETTING_MAIN_GEO: &str = "relay_main_geo";
 
 pub fn migrate(c: &Connection) -> Result<()> {
     c.execute_batch(
@@ -61,6 +70,11 @@ pub fn migrate(c: &Connection) -> Result<()> {
            created INTEGER NOT NULL
          );",
     )?;
+    // Round 8: networks gave way to a Geo override (`lat, lon`).
+    let has_geo: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('relays') WHERE name='geo')", [], |r| r.get(0))?;
+    if !has_geo {
+        c.execute_batch("ALTER TABLE relays ADD COLUMN geo TEXT NOT NULL DEFAULT '';")?;
+    }
     Ok(())
 }
 
@@ -72,8 +86,8 @@ pub struct RelayNode {
     /// Its public address, `wss://relay1.example.com` (or `ws://` on a LAN).
     pub url: String,
     pub region: String,
-    /// IP prefixes it serves first, as typed (`10.1.0.0/16, 2001:db8::/32`).
-    pub networks: String,
+    /// Its Geo override, `lat, lon`, or empty to look its address up.
+    pub geo: String,
     #[serde(skip)]
     pub secret: String,
     pub enabled: bool,
@@ -97,14 +111,14 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<RelayNode> {
         name: r.get(1)?,
         url: r.get(2)?,
         region: r.get(3)?,
-        networks: r.get(4)?,
+        geo: r.get(4)?,
         secret: r.get(5)?,
         enabled: r.get::<_, i64>(6)? != 0,
         created: r.get(7)?,
     })
 }
 
-const COLS: &str = "id, name, url, region, networks, secret, enabled, created";
+const COLS: &str = "id, name, url, region, geo, secret, enabled, created";
 
 /// What an admin fills in.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -113,8 +127,9 @@ pub struct RelayInput {
     pub url: String,
     #[serde(default)]
     pub region: String,
+    /// Geo override: `lat, lon`.
     #[serde(default)]
-    pub networks: String,
+    pub geo: String,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -131,12 +146,12 @@ impl RelayInput {
         if region.chars().count() > 64 {
             return Err("The region is up to 64 characters".into());
         }
-        let nets = parse_networks(&self.networks)?;
+        let geo = crate::geo::parse_point(&self.geo)?;
         Ok(RelayInput {
             name: name.into(),
             url,
             region: region.into(),
-            networks: nets.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "),
+            geo: geo.map(crate::geo::format_point).unwrap_or_default(),
             enabled: self.enabled,
         })
     }
@@ -183,8 +198,8 @@ impl Db {
                 bail!("There is a relay called {} already", i.name);
             }
             c.execute(
-                "INSERT INTO relays (name, url, region, networks, secret, enabled, created) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![i.name, i.url, i.region, i.networks, tether_proto::crypto::random_token(), i.enabled.unwrap_or(true), crate::now() as i64],
+                "INSERT INTO relays (name, url, region, geo, secret, enabled, created) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![i.name, i.url, i.region, i.geo, tether_proto::crypto::random_token(), i.enabled.unwrap_or(true), crate::now() as i64],
             )?;
             c.last_insert_rowid()
         };
@@ -198,8 +213,8 @@ impl Db {
             bail!("There is a relay called {} already", i.name);
         }
         let n = c.execute(
-            "UPDATE relays SET name=?2, url=?3, region=?4, networks=?5, enabled=COALESCE(?6, enabled) WHERE id=?1",
-            params![id, i.name, i.url, i.region, i.networks, i.enabled],
+            "UPDATE relays SET name=?2, url=?3, region=?4, geo=?5, enabled=COALESCE(?6, enabled) WHERE id=?1",
+            params![id, i.name, i.url, i.region, i.geo, i.enabled],
         )?;
         if n == 0 {
             bail!("No such relay");
@@ -229,116 +244,65 @@ impl Db {
     }
 }
 
-// --- networks ------------------------------------------------------------------------
-
-/// An IP prefix like `10.1.0.0/16`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Net {
-    addr: IpAddr,
-    bits: u8,
-}
-
-impl Net {
-    pub fn parse(s: &str) -> Option<Net> {
-        let (a, b) = match s.split_once('/') {
-            Some((a, b)) => (a, Some(b)),
-            None => (s, None),
-        };
-        let addr: IpAddr = a.trim().parse().ok()?;
-        let max = if addr.is_ipv4() { 32 } else { 128 };
-        let bits = match b {
-            Some(b) => b.trim().parse::<u8>().ok().filter(|b| *b <= max)?,
-            None => max,
-        };
-        Some(Net { addr: mask(addr, bits), bits })
-    }
-
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        let ip = match (self.addr, ip) {
-            // An IPv4 address seen as ::ffff:a.b.c.d.
-            (IpAddr::V4(_), IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
-                Some(v4) => IpAddr::V4(v4),
-                None => return false,
-            },
-            (_, ip) => ip,
-        };
-        self.addr.is_ipv4() == ip.is_ipv4() && mask(ip, self.bits) == self.addr
-    }
-}
-
-impl std::fmt::Display for Net {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.addr, self.bits)
-    }
-}
-
-fn mask(ip: IpAddr, bits: u8) -> IpAddr {
-    match ip {
-        IpAddr::V4(v) => {
-            let m = if bits == 0 { 0 } else { u32::MAX << (32 - bits as u32) };
-            IpAddr::V4((u32::from(v) & m).into())
-        }
-        IpAddr::V6(v) => {
-            let m = if bits == 0 { 0 } else { u128::MAX << (128 - bits as u32) };
-            IpAddr::V6((u128::from(v) & m).into())
-        }
-    }
-}
-
-/// Prefixes separated by commas, spaces or new lines.
-pub fn parse_networks(s: &str) -> Result<Vec<Net>, String> {
-    let mut out = Vec::new();
-    for part in s.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty()) {
-        let n = Net::parse(part).ok_or_else(|| format!("{part} isn't an IP prefix like 10.1.0.0/16"))?;
-        if !out.contains(&n) {
-            out.push(n);
-        }
-    }
-    if out.len() > MAX_NETWORKS {
-        return Err(format!("Up to {MAX_NETWORKS} networks per relay"));
-    }
-    Ok(out)
-}
-
 // --- choosing a relay ---------------------------------------------------------------
 
 /// A relay that can take a session (`key` 0 is the main server's own).
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub key: i64,
-    pub networks: Vec<Net>,
+    /// Where it is, if known.
+    pub loc: Option<Point>,
     /// Sessions on it now (and handed to it since its last report).
     pub load: u64,
 }
 
-/// Pick a relay for a session between `host` and `ctl` (their addresses as
-/// the server sees them). `preferred` is a relay the host's custom client
-/// asks for. `turn` breaks ties so equal relays take turns.
+/// Pick a relay for a session between computers at `host` and `ctl` (where
+/// the location database puts them). `preferred` is a relay the host's
+/// custom client asks for. `turn` breaks ties so equal relays take turns.
 ///
-/// Order: the preferred one, then relays whose networks hold the host, then
-/// those that hold the controller, then all of them; least busy first.
-pub fn choose(cands: &[Candidate], host: Option<IpAddr>, ctl: Option<IpAddr>, preferred: Option<i64>, turn: usize) -> Option<i64> {
+/// Order: the preferred one; else, when a computer's place and some relays'
+/// places are known, the relays nearest the two computers together (within
+/// [`NEAR_KM`] of the nearest); else all. Least busy first among those.
+pub fn choose(cands: &[Candidate], host: Option<Point>, ctl: Option<Point>, preferred: Option<i64>, turn: usize) -> Option<i64> {
     if let Some(p) = preferred {
         if cands.iter().any(|c| c.key == p) {
             return Some(p);
         }
     }
-    let near = |ip: Option<IpAddr>| -> Vec<&Candidate> {
-        match ip {
-            Some(ip) => cands.iter().filter(|c| c.networks.iter().any(|n| n.contains(ip))).collect(),
-            None => Vec::new(),
+    let ends: Vec<Point> = [host, ctl].into_iter().flatten().collect();
+    let mut pool: Vec<&Candidate> = cands.iter().collect();
+    if !ends.is_empty() {
+        let far = |c: &Candidate| c.loc.map(|l| ends.iter().map(|e| distance_km(l, *e)).sum::<f64>());
+        let best = cands.iter().filter_map(far).fold(f64::INFINITY, f64::min);
+        if best.is_finite() {
+            let limit = best + NEAR_KM * ends.len() as f64;
+            pool = cands.iter().filter(|c| far(c).is_some_and(|d| d <= limit)).collect();
         }
-    };
-    let mut pool = near(host);
-    if pool.is_empty() {
-        pool = near(ctl);
-    }
-    if pool.is_empty() {
-        pool = cands.iter().collect();
     }
     let least = pool.iter().map(|c| c.load).min()?;
     let tied: Vec<&&Candidate> = pool.iter().filter(|c| c.load == least).collect();
     Some(tied[turn % tied.len()].key)
+}
+
+/// Where a relay is: its Geo override, else where the database puts its
+/// address (the host in its URL if that's an IP, else where its heartbeats
+/// come from). Says which it was.
+pub fn locate_node(st: &Shared, r: &RelayNode, heartbeat_ip: &str) -> Option<(Point, &'static str)> {
+    if let Ok(Some(p)) = crate::geo::parse_point(&r.geo) {
+        return Some((p, "set"));
+    }
+    let url_ip = reqwest::Url::parse(&r.url).ok().and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_string())).and_then(|h| h.parse::<IpAddr>().ok());
+    for ip in [url_ip, heartbeat_ip.parse().ok()].into_iter().flatten() {
+        if let Some(p) = st.geo.locate(ip) {
+            return Some((p, "looked up"));
+        }
+    }
+    None
+}
+
+/// The main server's own relay's place (its Geo override only).
+pub fn main_geo(st: &Shared) -> Option<Point> {
+    st.db.setting(SETTING_MAIN_GEO).ok().flatten().and_then(|s| crate::geo::parse_point(&s).ok().flatten())
 }
 
 /// What a relay node last reported.
@@ -413,17 +377,18 @@ pub fn pick(st: &Shared, base: &str, host_ip: &str, ctl_ip: &str, preferred: Opt
         .iter()
         .filter_map(|r| {
             let h = health.get(&r.id).filter(|h| h.online(now))?;
-            Some(Candidate { key: r.id, networks: parse_networks(&r.networks).unwrap_or_default(), load: h.active + h.handed })
+            Some(Candidate { key: r.id, loc: locate_node(st, r, &h.ip).map(|l| l.0), load: h.active + h.handed })
         })
         .collect();
     if cands.is_empty() {
         return builtin();
     }
     if builtin_in_pool(st) {
-        cands.push(Candidate { key: 0, networks: Vec::new(), load: st.relay.active.load(Ordering::Relaxed) });
+        cands.push(Candidate { key: 0, loc: main_geo(st), load: st.relay.active.load(Ordering::Relaxed) });
     }
     let turn = st.relays.turn.fetch_add(1, Ordering::Relaxed);
-    let chosen = choose(&cands, host_ip.parse().ok(), ctl_ip.parse().ok(), preferred, turn);
+    let place = |ip: &str| ip.parse().ok().and_then(|ip| st.geo.locate(ip));
+    let chosen = choose(&cands, place(host_ip), place(ctl_ip), preferred, turn);
     match chosen.and_then(|k| nodes.iter().find(|r| r.id == k)) {
         Some(r) => {
             if let Some(h) = health.get_mut(&r.id) {
@@ -712,6 +677,29 @@ pub fn set_pool(st: &Shared, a: &crate::actions::Actor, on: bool) -> Result<(), 
 }
 
 /// The environment a node needs, for the console and the API.
+/// Set where this server's own relay is (`lat, lon`; empty: unknown).
+pub fn set_main_geo(st: &Shared, a: &crate::actions::Actor, geo: &str) -> Result<(), String> {
+    admin(a)?;
+    let p = crate::geo::parse_point(geo)?;
+    if p == main_geo(st) {
+        return Ok(());
+    }
+    st.db.set_setting(SETTING_MAIN_GEO, p.map(crate::geo::format_point).as_deref()).map_err(|e| e.to_string())?;
+    a.audit(st, "settings_changed", "", match p {
+        Some(p) => format!("this server's relay is at {}", crate::geo::format_point(p)),
+        None => "this server's relay location cleared".into(),
+    });
+    Ok(())
+}
+
+/// Read the location database again (Settings › Relays › Reload).
+pub fn reload_geo(st: &Shared, a: &crate::actions::Actor) -> Result<crate::geo::Status, String> {
+    admin(a)?;
+    let s = st.geo.reload();
+    a.audit(st, "settings_changed", "", format!("location database reloaded ({})", if s.loaded { "loaded" } else { "none" }));
+    Ok(s)
+}
+
 pub fn node_env(r: &RelayNode, main: &str) -> String {
     format!("TETHER_RELAY_KEY={}\nTETHER_SERVER={main}", r.key())
 }
@@ -724,6 +712,7 @@ pub fn builtin_status(st: &Shared) -> serde_json::Value {
         "bytes": st.relay.bytes.load(Ordering::Relaxed),
         "started": st.relay.started,
         "in_pool": builtin_in_pool(st),
+        "geo": main_geo(st).map(crate::geo::format_point).unwrap_or_default(),
     })
 }
 
@@ -731,12 +720,15 @@ pub fn builtin_status(st: &Shared) -> serde_json::Value {
 pub fn node_json(st: &Shared, r: &RelayNode) -> serde_json::Value {
     let h = st.relays.health(r.id).unwrap_or_default();
     let now = crate::now();
+    let loc = locate_node(st, r, &h.ip);
     serde_json::json!({
         "id": r.id,
         "name": r.name,
         "url": r.url,
         "region": r.region,
-        "networks": r.networks,
+        "geo": r.geo,
+        "location": loc.map(|l| crate::geo::format_point(l.0)),
+        "location_from": loc.map(|l| l.1),
         "enabled": r.enabled,
         "created": r.created,
         "online": r.enabled && h.online(now),
@@ -755,49 +747,72 @@ pub fn node_json(st: &Shared, r: &RelayNode) -> serde_json::Value {
 mod tests {
     use super::*;
 
-    fn c(key: i64, nets: &str, load: u64) -> Candidate {
-        Candidate { key, networks: parse_networks(nets).unwrap(), load }
+    fn c(key: i64, loc: Option<Point>, load: u64) -> Candidate {
+        Candidate { key, loc, load }
     }
-    fn ip(s: &str) -> Option<IpAddr> {
-        Some(s.parse().unwrap())
-    }
+    const PARIS: Point = (48.8566, 2.3522);
+    const LONDON: Point = (51.5074, -0.1278);
+    const JAKARTA: Point = (-6.2088, 106.8456);
+    const SINGAPORE: Point = (1.3521, 103.8198);
+    const TOKYO: Point = (35.6762, 139.6503);
 
     #[test]
-    fn networks() {
-        let n = Net::parse("10.1.2.3/16").unwrap();
-        assert_eq!(n.to_string(), "10.1.0.0/16");
-        assert!(n.contains("10.1.200.9".parse().unwrap()));
-        assert!(!n.contains("10.2.0.1".parse().unwrap()));
-        assert!(n.contains("::ffff:10.1.0.5".parse().unwrap()));
-        let v6 = Net::parse("2001:db8::/32").unwrap();
-        assert!(v6.contains("2001:db8:1::5".parse().unwrap()));
-        assert!(!v6.contains("10.1.0.5".parse().unwrap()));
-        assert_eq!(Net::parse("192.168.1.7").unwrap().to_string(), "192.168.1.7/32");
-        assert!(Net::parse("10.0.0.0/33").is_none() && Net::parse("nope").is_none());
-        assert!(Net::parse("0.0.0.0/0").unwrap().contains("8.8.8.8".parse().unwrap()));
-        assert_eq!(parse_networks("10.0.0.0/8,\n 192.168.0.0/16 10.0.0.0/8").unwrap().len(), 2);
-        assert!(parse_networks("10.0.0.0/8, bad").is_err());
-    }
-
-    #[test]
-    fn choose_near_then_least_busy() {
-        let cands = [c(1, "10.1.0.0/16", 5), c(2, "10.2.0.0/16", 0), c(3, "", 1)];
-        // The host's network wins even when busier.
-        assert_eq!(choose(&cands, ip("10.1.4.4"), ip("10.2.0.1"), None, 0), Some(1));
-        // Then the controller's.
-        assert_eq!(choose(&cands, ip("8.8.8.8"), ip("10.2.0.1"), None, 0), Some(2));
-        // Then the least busy of all.
-        assert_eq!(choose(&cands, ip("8.8.8.8"), ip("9.9.9.9"), None, 0), Some(2));
-        assert_eq!(choose(&cands, None, None, None, 7), Some(2));
+    fn nearest_then_least_busy() {
+        let cands = [c(1, Some(PARIS), 5), c(2, Some(SINGAPORE), 3), c(3, None, 0), c(4, Some(LONDON), 1)];
+        // Both computers in Asia: the Singapore relay, though busier than
+        // the one with no known place.
+        assert_eq!(choose(&cands, Some(JAKARTA), Some(TOKYO), None, 0), Some(2));
+        // Both in Europe: Paris and London are both near, London is less busy.
+        assert_eq!(choose(&cands, Some(PARIS), Some(LONDON), None, 0), Some(4));
+        // Only one computer's place is known: nearest to it.
+        assert_eq!(choose(&cands, None, Some(JAKARTA), None, 0), Some(2));
+        // Jakarta to Paris: Paris and Singapore are about as far in total, so
+        // both count as near and the less busy one wins; London is farther.
+        assert_eq!(choose(&cands, Some(JAKARTA), Some(PARIS), None, 0), Some(2));
+        // No places known: least busy of all.
+        assert_eq!(choose(&cands, None, None, None, 7), Some(3));
+        // No relay's place known: least busy.
+        let blind = [c(1, None, 4), c(2, None, 2)];
+        assert_eq!(choose(&blind, Some(JAKARTA), Some(TOKYO), None, 0), Some(2));
         // A preferred relay that is there wins; one that isn't is ignored.
-        assert_eq!(choose(&cands, ip("10.1.4.4"), None, Some(3), 0), Some(3));
-        assert_eq!(choose(&cands, ip("10.1.4.4"), None, Some(9), 0), Some(1));
+        assert_eq!(choose(&cands, Some(JAKARTA), None, Some(1), 0), Some(1));
+        assert_eq!(choose(&cands, Some(JAKARTA), None, Some(9), 0), Some(2));
         assert_eq!(choose(&[], None, None, None, 0), None);
+    }
+
+    /// With a real City database (`TETHER_TEST_GEOIP=<path>`, for instance
+    /// MaxMind's GeoIP2-City-Test.mmdb), a session goes through the relay
+    /// nearest the computers' addresses. Skipped without one.
+    #[test]
+    fn pick_by_database() {
+        let Ok(path) = std::env::var("TETHER_TEST_GEOIP") else { return };
+        let mut st = crate::test_state();
+        Arc::get_mut(&mut st).unwrap().geo = crate::geo::Geo::open(path.into());
+        assert!(st.geo.available());
+        // In the test database 214.0.0.0/24 is Singapore, 214.0.1.0/24 Melbourne.
+        let sg = st.db.create_relay(&RelayInput { name: "sg".into(), url: "ws://214.0.0.1:21800".into(), ..Default::default() }.clean().unwrap()).unwrap();
+        let au = st.db.create_relay(&RelayInput { name: "au".into(), url: "wss://relay-au.example.com".into(), ..Default::default() }.clean().unwrap()).unwrap();
+        let far = st.db.create_relay(&RelayInput { name: "paris".into(), url: "wss://relay-fr.example.com".into(), geo: "48.8566, 2.3522".into(), ..Default::default() }.clean().unwrap()).unwrap();
+        {
+            let mut h = st.relays.health.lock().unwrap();
+            let now = crate::now();
+            h.insert(sg.id, Health { last: now, ..Default::default() });
+            // Its heartbeats come from Melbourne.
+            h.insert(au.id, Health { last: now, ip: "214.0.1.9".into(), ..Default::default() });
+            h.insert(far.id, Health { last: now, ..Default::default() });
+        }
+        assert_eq!(locate_node(&st, &sg, "").map(|l| l.1), Some("looked up"));
+        assert_eq!(locate_node(&st, &far, "").map(|l| l.1), Some("set"));
+        assert_eq!(pick(&st, "ws://main", "214.0.0.7", "214.0.0.8", None).name, "sg");
+        assert_eq!(pick(&st, "ws://main", "214.0.1.7", "214.0.1.8", None).name, "au");
+        // Unknown addresses: least busy (all idle: they take turns).
+        let names: std::collections::HashSet<String> = (0..6).map(|_| pick(&st, "ws://main", "10.0.0.1", "10.0.0.2", None).name).collect();
+        assert!(names.len() >= 2, "{names:?}");
     }
 
     #[test]
     fn ties_take_turns() {
-        let cands = [c(1, "", 2), c(2, "", 2), c(3, "", 4)];
+        let cands = [c(1, None, 2), c(2, None, 2), c(3, None, 4)];
         let picks: Vec<_> = (0..4).map(|t| choose(&cands, None, None, None, t).unwrap()).collect();
         assert_eq!(picks, vec![1, 2, 1, 2]);
     }
@@ -831,9 +846,11 @@ mod tests {
     #[test]
     fn store() {
         let db = Db::memory();
-        let i = RelayInput { name: "eu-1".into(), url: "wss://eu1.example.com".into(), region: "Europe".into(), networks: "10.0.0.0/8".into(), enabled: None };
+        let i = RelayInput { name: "eu-1".into(), url: "wss://eu1.example.com".into(), region: "Europe".into(), geo: " 48.85661 2.35222".into(), enabled: None };
         let r = db.create_relay(&i.clean().unwrap()).unwrap();
         assert!(r.enabled && r.secret.len() >= 32);
+        assert_eq!(r.geo, "48.8566, 2.3522");
+        assert!(RelayInput { geo: "somewhere".into(), ..i.clone() }.clean().is_err());
         assert!(db.create_relay(&i).is_err());
         let key = r.key();
         let r2 = db.rotate_relay_secret(r.id).unwrap().unwrap();

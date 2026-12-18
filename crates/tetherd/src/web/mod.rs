@@ -71,6 +71,7 @@ pub fn routes() -> Router<Shared> {
         .route("/settings/email/test", post(settings::email_test))
         .route("/settings/relays", get(relays::list).post(relays::create))
         .route("/settings/relays/builtin", post(relays::builtin))
+        .route("/settings/relays/geo", post(relays::reload_geo))
         .route("/settings/relays/{id}", get(relays::edit).post(relays::save))
         .route("/settings/relays/{id}/{action}", post(relays::action))
         .route("/settings/clients", get(custom::list).post(custom::create))

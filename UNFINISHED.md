@@ -441,8 +441,9 @@ Built (second half of round 6):
       runs only the relay and reports to the main server every 10 s with a
       heartbeat signed by its key (HMAC-SHA256). Settings › Relays and
       `/api/relays` add, edit, disable and delete nodes, show health and load,
-      and make new keys. The main server picks a relay per session (networks
-      first, then a custom client's preferred relay, then the least loaded),
+      and make new keys. The main server picks a relay per session (a custom
+      client's preferred relay, then by location since round 8, then the
+      least loaded),
       falls back to itself when no node is online, and signs relay tokens per
       node, so a node only admits sessions the main server sent it. The
       sessions page and the audit log show the relay.
@@ -515,8 +516,7 @@ Not done or not tested:
   job and the release's web step haven't run yet.
 - Relays: a node killed without warning can still be picked for up to 30 s,
   and its sessions drop (the apps reconnect, through another relay). No
-  relay-to-relay traffic or geo lookup: networks are IP prefixes you type.
-  Bandwidth limits per node aren't there.
+  relay-to-relay traffic. Bandwidth limits per node aren't there.
 - Custom clients: the macOS app isn't re-signed after the rename, so
   Gatekeeper asks once; the Windows package carries an Inno Setup script the
   admin compiles (the server doesn't build an installer); packages need the
@@ -631,6 +631,17 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
       users.change_control_role, users.edit_display_name and audits.edit.
       Changing a device's ID stays with its owner and admins (RustDesk has no
       permission for it). Sessions and address books don't follow roles.
+- [x] Relay choice by location (RustDesk Pro's GeoIP): with MaxMind's
+      GeoLite2 City database in the data folder (or `TETHER_GEOIP_FILE`), each
+      session goes through the online relay nearest the two computers, then
+      the least busy. Geo override per relay and for this server's own relay,
+      a Reload button, and a new file is picked up within a minute. This
+      replaces the "networks" (IP prefixes) of round 6, which RustDesk
+      doesn't have; old values are ignored. Tested with MaxMind's
+      GeoIP2-City-Test database (set `TETHER_TEST_GEOIP` to run that test)
+      and in the console; not with the real GeoLite2 file, which needs a
+      MaxMind account. Computers on a private network have no location, so
+      their sessions go by load.
 
 ## Known gaps
 

@@ -365,8 +365,8 @@ minutes), so a relay is never open to anyone else.
 
 1. Settings › Relays › Add relay: a name, its public address
    (`wss://relay-eu.example.com`, or `ws://10.0.0.5:21800` on a LAN), an
-   optional region and the networks it serves first (IP prefixes like
-   `10.1.0.0/16`). The console shows the relay's key once.
+   optional region and, if you like, its location (`48.8566, 2.3522`, the
+   Geo override). The console shows the relay's key once.
 2. Run the same image or binary there as a relay node:
 
    ```yaml
@@ -391,13 +391,24 @@ minutes), so a relay is never open to anyone else.
    key). Settings › Relays shows each one online or offline, its sessions now
    and in total, the bytes passed and its version.
 
-How a relay is chosen for a session: a relay whose networks contain the
-computer's address (or else the controller's) comes first; then a custom
-client's preferred relay; then the one with the fewest sessions. Offline,
+How a relay is chosen for a session, as in RustDesk Server Pro: a custom
+client's preferred relay first; else, with a location database, the relays
+nearest the two computers (within 200 km of the nearest); else all of them;
+the one with the fewest sessions among those. Offline,
 disabled or stopping relays get nothing new, and with none online the main
 server relays itself. "Also take sessions while relay nodes are online" puts
 the main server's own relay in the pool next to the nodes. A relay that stops cleanly tells the main
 server first; one that dies is dropped after 30 seconds without a report.
+
+The location database is MaxMind's free GeoLite2 City (sign up at
+maxmind.com, download `GeoLite2-City.mmdb`; tether doesn't ship it). Put it
+in the main server's data folder (the `/data` volume in Docker), or point
+`TETHER_GEOIP_FILE` at it. Settings › Relays shows whether it's loaded and has
+a Reload button; a new file is also picked up within a minute, so a cron job
+can keep it current. A relay's place is its Geo override if you typed one,
+else where the database puts its address (or where its reports come from).
+This server's own relay can have a Geo override too. Without the database,
+relays are chosen by load alone.
 Sessions already on it end, and the apps reconnect through another. The
 Sessions page and the audit log show which relay carried each session. New
 key makes a new key and stops the old one at once.
@@ -509,7 +520,7 @@ says "admins", an admin role with the matching permission works too.
 | `GET/POST /api/books/{id}/entries`, `DELETE /api/books/{id}/entries/{peer}` | entries: `id`, `alias`, `tags`, `note` (needs write access) |
 | `GET/POST /api/books/{id}/shares`, `DELETE /api/books/{id}/shares/{share}` | `{"user": name}` or `{"group": id}`, and `"write": true/false` (owner or admin) |
 | `POST /api/login` | `{"username", "password", "code"}` gives a device-login token (`tthd_`), the kind the app keeps after `tether login`; answers 401 with `"need_code": true` and `"method": "totp"` or `"email"` (with `"to"`, the masked address the code went to) when a code is missing, 503 if the email couldn't be sent. LDAP users log in here too |
-| `GET/POST /api/relays`, `GET/POST/DELETE /api/relays/{id}` | relay nodes (admins); `name`, `url`, `region`, `networks`, `enabled`. Adding one answers with its `key` (once) and the environment to run it with; each node has its health (`online`, `stopping`, `last_heartbeat`, sessions and bytes) |
+| `GET/POST /api/relays`, `GET/POST/DELETE /api/relays/{id}` | relay nodes (admins); `name`, `url`, `region`, `geo` (`lat, lon`), `enabled`; each node also has its resolved `location`. Adding one answers with its `key` (once) and the environment to run it with; each node has its health (`online`, `stopping`, `last_heartbeat`, sessions and bytes) |
 | `POST /api/relays/{id}/key` | a new key for the node; the old one stops working |
 | `GET/POST /api/admin-roles`, `GET/POST/DELETE /api/admin-roles/{id}` | admin roles (admins); `name`, `type` (`global`, `individual` or `group`, fixed once made), `note`, `permissions` (names like `"users.view"` or RustDesk's numbers like `257`), `user_groups`, `device_groups`, `unassigned` (group roles: devices in no group) |
 | `POST /api/admin-roles/{id}/members` | `{"add": [id or name, ...], "remove": [...]}` |
