@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 /// The API's areas: key and label.
-pub const AREAS: [(&str, &str); 9] = [
+pub const AREAS: [(&str, &str); 10] = [
     ("devices", "Devices"),
     ("users", "Users"),
     ("groups", "Groups"),
@@ -15,6 +15,7 @@ pub const AREAS: [(&str, &str); 9] = [
     ("sessions", "Sessions"),
     ("audit", "Audit log"),
     ("settings", "Relays and custom clients"),
+    ("admin_roles", "Admin roles"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,6 +56,7 @@ pub fn area_of(path: &str) -> Option<&'static str> {
         "sessions" => "sessions",
         "audit" => "audit",
         "relays" | "custom-clients" => "settings",
+        "admin-roles" => "admin_roles",
         _ => return None,
     })
 }
@@ -124,5 +126,7 @@ mod tests {
         let all: BTreeMap<_, _> = AREAS.iter().map(|(a, _)| (*a, Level::Write)).collect();
         assert_eq!(format(&all), None);
         assert_eq!(describe(Some("audit:r")), "Audit log: read");
+        assert!(allows(Some("admin_roles:r"), "/api/admin-roles/3", false) && !allows(Some("admin_roles:r"), "/api/admin-roles/3", true));
+        assert!(!allows(Some(s), "/api/admin-roles", false));
     }
 }
