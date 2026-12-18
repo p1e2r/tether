@@ -114,6 +114,9 @@ pub struct MainWindow {
     pin_unlock: Entity<TextField>,
     /// The security settings were unlocked with the PIN in this window.
     unlocked: bool,
+    /// The secret being set up for the two-step check, until a code confirms it.
+    tfa_secret: Option<String>,
+    tfa_code: Entity<TextField>,
     whitelist: Entity<TextField>,
     rename: Entity<TextField>,
     search: Entity<TextField>,
@@ -177,6 +180,7 @@ impl MainWindow {
         let pin = cx.new(|cx| TextField::new(n_("PIN"), true, cx));
         let pin2 = cx.new(|cx| TextField::new(n_("Confirm PIN"), true, cx));
         let default_pw = cx.new(|cx| TextField::new(n_("Password"), true, cx));
+        let tfa_code = cx.new(|cx| TextField::new(n_("6-digit code"), false, cx));
         let pin_unlock = cx.new(|cx| TextField::new(n_("PIN"), true, cx));
         cx.subscribe_in(&pin_unlock, window, |this, _, _: &Submit, _, cx| this.unlock(cx)).detach();
         let whitelist = cx.new(|cx| TextField::new("192.168.1.0/24, 10.0.0.5", false, cx).mono());
@@ -215,6 +219,8 @@ impl MainWindow {
             pin,
             pin2,
             default_pw,
+            tfa_secret: None,
+            tfa_code,
             pin_unlock,
             unlocked: false,
             whitelist,
@@ -2334,7 +2340,108 @@ impl MainWindow {
                                 this.toast(tr("Default connection password set"), cx);
                             }))),
                     );
-                body = body.child(approve).child(verify).child(pw).child(otp).child(sessions).child(wl).child(defpw).child(pin);
+                let now = crate::recording::now_unix();
+                let tfa = Self::card(t, tr("Two-step verification")).child(muted(
+                    if cfg.two_factor.is_some() {
+                        tr("On. People who connect with a password also give a code from your authenticator app. Devices they choose to trust skip it for 90 days.")
+                    } else {
+                        tr("Ask people who connect with a password for a code from an authenticator app as well.")
+                    }
+                    .into(),
+                ));
+                let tfa = if locked {
+                    tfa
+                } else if let Some(secret) = self.tfa_secret.clone() {
+                    let label = self.core.state.lock().unwrap().id.clone().map(|i| tether_proto::id::pretty(&i)).unwrap_or_else(|| "Tether".into());
+                    let uri = tether_proto::totp::otpauth_uri("Tether", &label, &secret);
+                    let spaced = secret.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ");
+                    tfa.child(muted(tr("Scan this with an authenticator app, or type the key into it, then enter the code it shows.").into()))
+                        .child(div().flex().justify_center().child(qr_code(&uri)))
+                        .child(div().text_size(px(13.)).text_color(c(t.text)).child(spaced))
+                        .child(self.tfa_code.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .justify_end()
+                                .child(button(t, "tfa-cancel", tr("Cancel"), Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.tfa_secret = None;
+                                    this.tfa_code.update(cx, |f, cx| f.set("", cx));
+                                    cx.notify();
+                                })))
+                                .child(button(t, "tfa-on", tr("Turn on"), Btn::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    let Some(secret) = this.tfa_secret.clone() else { return };
+                                    let code = this.tfa_code.read(cx).text.clone();
+                                    let Some(step) = tether_proto::totp::totp_verify(&secret, &code, crate::recording::now_unix(), 0) else {
+                                        this.toast(tr("Wrong code"), cx);
+                                        return;
+                                    };
+                                    this.core.update_cfg(|c| {
+                                        c.two_factor = Some(secret);
+                                        c.two_factor_step = step;
+                                        c.trusted.clear();
+                                    });
+                                    this.tfa_secret = None;
+                                    this.tfa_code.update(cx, |f, cx| f.set("", cx));
+                                    this.toast(tr("Two-step verification is on"), cx);
+                                }))),
+                        )
+                } else if cfg.two_factor.is_none() {
+                    tfa.child(div().flex().justify_end().child(button(t, "tfa-setup", tr("Set up"), Btn::Primary).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.tfa_secret = Some(tether_proto::totp::new_totp_secret());
+                        cx.notify();
+                    }))))
+                } else {
+                    let trusted: Vec<_> = cfg.trusted.iter().filter(|d| d.until > now).cloned().collect();
+                    let mut list = div().flex().flex_col().gap_1();
+                    if trusted.is_empty() {
+                        list = list.child(muted(tr("No trusted devices.").into()));
+                    }
+                    for d in trusted.iter() {
+                        let key = d.key.clone();
+                        let days = (d.until - now).div_ceil(86_400);
+                        let name = match &d.id {
+                            Some(id) => format!("{} ({})", d.name, tether_proto::id::pretty(id)),
+                            None => d.name.clone(),
+                        };
+                        list = list.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(c(t.text)).child(name))
+                                .child(div().text_size(px(12.)).text_color(c(t.muted)).child(trf("{0} days left", &[&days])))
+                                .child(button(t, SharedString::from(format!("untrust-{key}")), tr("Remove"), Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let key = key.clone();
+                                    this.core.update_cfg(|c| c.trusted.retain(|d| d.key != key));
+                                    cx.notify();
+                                }))),
+                        );
+                    }
+                    tfa.child(div().text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).text_color(c(t.text)).child(tr("Trusted devices")))
+                        .child(list)
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .justify_end()
+                                .when(!trusted.is_empty(), |d| {
+                                    d.child(button(t, "untrust-all", tr("Remove all"), Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.core.update_cfg(|c| c.trusted.clear());
+                                        this.toast(tr("Trusted devices removed"), cx);
+                                    })))
+                                })
+                                .child(button(t, "tfa-off", tr("Turn off"), Btn::Outline).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.core.update_cfg(|c| {
+                                        c.two_factor = None;
+                                        c.two_factor_step = 0;
+                                        c.trusted.clear();
+                                    });
+                                    this.toast(tr("Two-step verification is off"), cx);
+                                }))),
+                        )
+                };
+                body = body.child(approve).child(verify).child(pw).child(otp).child(tfa).child(sessions).child(wl).child(defpw).child(pin);
             }
             Section::Network => {
                 let card = Self::card(t, tr("ID / Relay server"))
@@ -2801,4 +2908,22 @@ impl Render for MainWindow {
             .when_some(menu_layer(self, window, cx), |d, m| d.child(m))
             .when_some(toast_text, |d, s| d.child(toast(t, s)))
     }
+}
+
+/// A QR code drawn with plain boxes, dark on white.
+fn qr_code(data: &str) -> Div {
+    use qrcode::{Color, EcLevel, QrCode};
+    let Ok(code) = QrCode::with_error_correction_level(data.as_bytes(), EcLevel::M) else { return div() };
+    let w = code.width();
+    let colors = code.to_colors();
+    let module = px(4.);
+    let mut grid = div().flex().flex_col().p(px(16.)).bg(c(0xffffff)).rounded(px(shape::SMALL));
+    for y in 0..w {
+        let mut row = div().flex();
+        for x in 0..w {
+            row = row.child(div().size(module).when(colors[y * w + x] == Color::Dark, |d| d.bg(c(0x000000))));
+        }
+        grid = grid.child(row);
+    }
+    grid
 }

@@ -975,7 +975,7 @@ fn audit_filter(q: &HashMap<String, String>, limit: usize) -> (String, AuditFilt
 fn action_chip(r: &AuditRow) -> Markup {
     let class = match r.action.as_str() {
         "accepted" | "start" | "login" | "device_login" | "upload" | "download" | "open" => "chip ok",
-        "rejected" | "denied" | "login_failed" | "login_locked" | "wrong_password" | "session_kill" | "device_delete" | "user_delete" | "no_answer" => "chip err",
+        "rejected" | "denied" | "login_failed" | "login_locked" | "wrong_password" | "wrong_2fa_code" | "session_kill" | "device_delete" | "user_delete" | "no_answer" => "chip err",
         "end" | "offline" | "logout" => "chip",
         _ => "chip primary",
     };

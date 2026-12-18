@@ -227,6 +227,9 @@ mod tests {
         for v in crate::config::Verify::ALL {
             keys.insert(v.label().to_string());
         }
+        // The controller's errors in the password box.
+        keys.insert("Wrong password".into());
+        keys.insert("Wrong code".into());
         for f in tether_proto::msg::Permissions::default().fields() {
             keys.insert(f.1.to_string());
         }

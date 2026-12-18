@@ -595,6 +595,18 @@ pub enum Msg {
         code: Option<i32>,
         error: Option<String>,
     },
+    /// Host -> controller, after the right password: the host also wants a
+    /// code from an authenticator app (two-step check). `wrong` after a
+    /// code that didn't match.
+    TwoFactor {
+        wrong: bool,
+    },
+    /// Controller -> host: the code, and whether the host should trust this
+    /// device so it isn't asked again for a while.
+    TwoFactorCode {
+        code: String,
+        trust: bool,
+    },
 }
 
 /// Sound in sessions: Opus at this rate, in frames of this many samples per channel.

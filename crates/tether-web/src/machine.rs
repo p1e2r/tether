@@ -38,6 +38,11 @@ pub enum Action {
     NeedPassword {
         error: Option<String>,
     },
+    /// The password was right and the host also wants a code from its
+    /// authenticator app (two-step check).
+    NeedCode {
+        error: Option<String>,
+    },
     /// Remember this host key for this ID.
     Pin {
         id: String,
@@ -107,6 +112,8 @@ pub struct Session {
     hash: Vec<u8>,
     salt: Vec<u8>,
     pw_ok: bool,
+    /// The host asked for a two-step code: what's typed next is the code.
+    want_code: bool,
     perms: Permissions,
     host_os: String,
     displays: Vec<DisplayInfo>,
@@ -134,6 +141,7 @@ impl Session {
             hash: Vec::new(),
             salt: Vec::new(),
             pw_ok: false,
+            want_code: false,
             perms: Permissions::NONE,
             host_os: String::new(),
             displays: Vec::new(),
@@ -455,6 +463,12 @@ impl Session {
                     displays: self.displays.clone(),
                 });
             }
+            (Msg::TwoFactor { wrong }, Stage::Authenticating) => {
+                self.want_code = true;
+                out.push(Action::NeedCode {
+                    error: wrong.then(|| "Wrong code".into()),
+                });
+            }
             (
                 Msg::AuthResult {
                     ok: false, reason, ..
@@ -533,6 +547,15 @@ impl Session {
     pub fn password(&mut self, pw: &str) -> Vec<Action> {
         if !matches!(self.stage, Stage::Authenticating) || !self.pw_ok || pw.trim().is_empty() {
             return vec![];
+        }
+        if self.want_code {
+            // This browser isn't asked to be trusted: it keeps no device key.
+            return self
+                .seal(&Msg::TwoFactorCode {
+                    code: pw.trim().to_string(),
+                    trust: false,
+                })
+                .unwrap_or_default();
         }
         self.seal(&self.proof(pw)).unwrap_or_default()
     }
@@ -1049,6 +1072,39 @@ mod tests {
         assert_eq!(
             relay_frames(&s.password(&crypto::random_password(8))).len(),
             1
+        );
+    }
+
+    #[test]
+    fn two_step_code_after_the_password() {
+        let mut host = Host::new();
+        let key = host.keys.public.clone();
+        let mut s = session("right", None);
+        to_challenge(&mut s, &mut host, key);
+        for f in host.send(&Msg::Challenge {
+            salt: b"s".to_vec(),
+            password: true,
+            approval: false,
+        }) {
+            // The proof of the given password.
+            for f in relay_frames(&s.relay_message(&f)) {
+                assert!(matches!(host.feed(&f).1, Some(Msg::Auth { proof: Some(_), .. })));
+            }
+        }
+        let mut got = vec![];
+        for f in host.send(&Msg::TwoFactor { wrong: false }) {
+            got.extend(s.relay_message(&f));
+        }
+        assert_eq!(got, vec![Action::NeedCode { error: None }]);
+        // What's typed now goes as the code, not as a password.
+        let frames = relay_frames(&s.password(" 123456 "));
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            host.feed(&frames[0]).1,
+            Some(Msg::TwoFactorCode {
+                code: "123456".into(),
+                trust: false
+            })
         );
     }
 

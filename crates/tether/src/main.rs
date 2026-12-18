@@ -27,7 +27,7 @@
 //!                [--address-book b [--address-book-tag t]... [--address-book-alias a]] [--note n]
 //!                                file this computer on the server (mass deployment;
 //!                                RustDesk's --assign spellings work too)
-//! tether connect <id or IP> --password <pw> [--snapshot out.png] [--move x,y] [--type text]
+//! tether connect <id or IP> --password <pw> [--code n] [--snapshot out.png] [--move x,y] [--type text]
 //!                [--clip text] [--chat text] [--note text] [--ls dir] [--get path --into dir] [--put path --into dir]
 //!                [--forward local_port:host:port]... [--record] [--privacy] [--wait seconds]
 //!                [--action lock|restart|ctrl-alt-del] [--resolution WxH] [--terminal command] [--camera]
@@ -572,6 +572,8 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
     let target = args.first().context("usage: tether connect <id> --password <pw>")?.clone();
     let password = flag(args, "--password").unwrap_or_default().to_string();
+    // A code from the other computer's authenticator app, when it asks for one.
+    let mut code = flag(args, "--code").map(str::to_string);
     // Wait until we're registered so the host sees who we are.
     for _ in 0..100 {
         if core.state.lock().unwrap().link == core::Link::Online {
@@ -665,6 +667,13 @@ async fn headless_connect(core: core::CoreRef, args: &[String]) -> Result<()> {
                 if !waiting {
                     bail!("enter the other computer's password with --password");
                 }
+            }
+            controller::Event::NeedCode { error } => {
+                if let Some(e) = error {
+                    bail!("{e}");
+                }
+                let c = code.take().context("the other computer asks for a code from its authenticator app (--code)")?;
+                h.password.send((c, false))?;
             }
             controller::Event::Perms(p) => println!("permissions changed: {p:?}"),
             controller::Event::Connected { displays, fingerprint, info, perms, session, .. } => {

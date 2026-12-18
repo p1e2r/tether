@@ -240,6 +240,10 @@ async fn serve(
                 }
                 if let Some(p) = proof.filter(|_| pw_allowed) {
                     if check(&p) {
+                        // The two-step check, unless this device is trusted.
+                        if cfg.two_factor.is_some() && !cfg.is_trusted(&e.remote_key, recording::now_unix()) && !two_factor(core, &mut e.tx, &mut e.rx, &e.remote_key, &name, from_id.as_deref(), &who, &to_server, &controller.ip).await? {
+                            break false;
+                        }
                         if !notify {
                             break true;
                         }
@@ -1060,6 +1064,53 @@ async fn bind_dual(port: u16) -> std::io::Result<tokio::net::TcpListener> {
     };
     s.set_nonblocking(true)?;
     tokio::net::TcpListener::from_std(s.into())
+}
+
+/// Ask for a code from the authenticator app after the right password.
+/// True once a code matches; false after too many wrong ones or a hang-up.
+async fn two_factor(
+    core: &CoreRef,
+    tx: &mut transport::SecureSink,
+    rx: &mut transport::SecureStream,
+    key: &[u8],
+    name: &str,
+    from_id: Option<&str>,
+    who: &str,
+    to_server: &mpsc::UnboundedSender<ToServer>,
+    ip: &str,
+) -> Result<bool> {
+    let mut wrong = false;
+    for _ in 0..MAX_TRIES {
+        tx.send(&Msg::TwoFactor { wrong }).await?;
+        let Some(Msg::TwoFactorCode { code, trust }) = recv_timeout(rx, 150).await? else {
+            return Ok(false);
+        };
+        let cfg = core.cfg();
+        let Some(secret) = cfg.two_factor.as_deref() else { return Ok(true) };
+        let now = recording::now_unix();
+        if let Some(step) = tether_proto::totp::totp_verify(secret, &code, now, cfg.two_factor_step) {
+            core.update_cfg(|c| {
+                c.two_factor_step = step;
+                if trust {
+                    c.trust(key, name, from_id, now);
+                }
+            });
+            info!("{who} passed the two-step check{}", if trust { " and is trusted now" } else { "" });
+            return Ok(true);
+        }
+        wrong = true;
+        core.state.lock().unwrap().failures.push(Instant::now());
+        let _ = to_server.send(ToServer::Audit(AuditEvent::Alarm {
+            kind: "wrong_2fa_code".into(),
+            detail: format!("from {} ({ip})", from_id.unwrap_or("?")),
+        }));
+        if locked_out(core) {
+            break;
+        }
+    }
+    let refuse = Msg::AuthResult { ok: false, reason: Some("too many wrong codes".into()), perms: Permissions::NONE, displays: vec![], info: None };
+    tx.send(&refuse).await?;
+    Ok(false)
 }
 
 async fn recv_timeout(rx: &mut transport::SecureStream, secs: u64) -> Result<Option<Msg>> {

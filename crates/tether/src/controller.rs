@@ -49,6 +49,9 @@ pub enum Event {
     /// The other computer wants a password. `waiting` means the person there
     /// was also asked to click Accept. `error` is set after a wrong try.
     NeedPassword { waiting: bool, error: Option<String> },
+    /// The right password went in, and the other computer also wants a code
+    /// from an authenticator app. `error` is set after a wrong code.
+    NeedCode { error: Option<String> },
     /// The person at the other computer changed what this session may do.
     Perms(Permissions),
     /// A port forward started listening (`bound` is the local port) or failed.
@@ -271,10 +274,17 @@ async fn run(
         }
     }
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(130);
+    let mut want_code = false;
     let (perms, displays, host_info) = loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => bail!("the other computer did not answer"),
             Some((p, remember)) = pw_rx.recv(), if pw_ok => {
+                if want_code {
+                    // Here the box held a code and the tick means "trust this device".
+                    e.tx.send(&Msg::TwoFactorCode { code: p.trim().to_string(), trust: remember }).await?;
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+                    continue;
+                }
                 let v = verifier(&p);
                 e.tx.send(&proof(&v)).await?;
                 trying = Some((v, Tried::Typed { remember }));
@@ -282,6 +292,11 @@ async fn run(
             }
             m = e.rx.recv() => match m? {
                 Some(Msg::AuthResult { ok: true, perms, displays, info, .. }) => break (perms, displays, info),
+                Some(Msg::TwoFactor { wrong }) => {
+                    want_code = true;
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+                    emit(Event::NeedCode { error: wrong.then(|| "Wrong code".into()) });
+                }
                 Some(Msg::AuthResult { ok: false, reason, .. }) => {
                     let reason = reason.unwrap_or_else(|| "access denied".into());
                     // The host keeps the door open for another try.

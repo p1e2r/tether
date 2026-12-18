@@ -47,6 +47,8 @@ type Step = Box<dyn Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static>;
 pub struct NeedPassword {
     waiting: bool,
     error: Option<String>,
+    /// The two-step check: the box takes a code from an authenticator app.
+    code: bool,
 }
 
 pub struct Session {
@@ -106,6 +108,8 @@ pub struct Session {
     os_password: bool,
     /// "Remember password" is ticked in the password box.
     remember_pw: bool,
+    /// "Trust this device" is ticked in the two-step check.
+    trust_device: bool,
     /// Custom image quality and frames per second, when picked over the presets.
     custom_quality: Option<(u8, u16)>,
     /// The custom quality dialog is open with these values.
@@ -250,7 +254,8 @@ impl Session {
                     });
                 }
             }
-            Event::NeedPassword { waiting, error } => self.need_pw = Some(NeedPassword { waiting, error }),
+            Event::NeedPassword { waiting, error } => self.need_pw = Some(NeedPassword { waiting, error, code: false }),
+            Event::NeedCode { error } => self.need_pw = Some(NeedPassword { waiting: false, error, code: true }),
             Event::Perms(p) => self.perms = p,
             Event::Connected { displays, perms, info, key_changed, session, .. } => {
                 let back = self.restarting.take().is_some();
@@ -884,6 +889,7 @@ impl RemoteWindow {
             confirm_restart: false,
             os_password: false,
             remember_pw: false,
+            trust_device: false,
             custom_quality: None,
             quality_dialog: None,
             codec: self.core.cfg().codec,
@@ -1030,6 +1036,13 @@ impl RemoteWindow {
             return;
         }
         if pw.is_empty() {
+            return;
+        }
+        if t.need_pw.as_ref().is_some_and(|n| n.code) {
+            let _ = t.handle.password.send((pw, t.trust_device));
+            t.need_pw = None;
+            t.status = tr("Checking the code…").into();
+            cx.notify();
             return;
         }
         t.password = pw.clone();
@@ -1974,18 +1987,40 @@ impl RemoteWindow {
                         }
                     })),
                 ))
-                .when_some(n.error.clone(), |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(e)))
-                .child(checkbox(t, "pw-remember", tr("Remember password"), s.remember_pw).on_change(cx.listener(
-                    move |this, on: &CheckboxState, _, cx| {
-                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
-                            t.remember_pw = *on == CheckboxState::Checked;
-                        }
-                        cx.notify();
-                    },
-                )));
+                .when_some(n.error.clone(), |d, e| d.child(div().text_size(px(font::BODY_SMALL)).text_color(c(t.err)).child(tr(&e).to_string())))
+                .when(!n.code, |d| {
+                    d.child(checkbox(t, "pw-remember", tr("Remember password"), s.remember_pw).on_change(cx.listener(
+                        move |this, on: &CheckboxState, _, cx| {
+                            if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                                t.remember_pw = *on == CheckboxState::Checked;
+                            }
+                            cx.notify();
+                        },
+                    )))
+                })
+                .when(n.code, |d| {
+                    d.child(checkbox(t, "pw-trust", tr("Trust this device"), s.trust_device).on_change(cx.listener(
+                        move |this, on: &CheckboxState, _, cx| {
+                            if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                                t.trust_device = *on == CheckboxState::Checked;
+                            }
+                            cx.notify();
+                        },
+                    )))
+                });
+            let body = if n.code {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_size(px(13.)).text_color(c(t.muted)).child(tr("Enter the 6-digit code from the authenticator app set up on that computer.")))
+                    .child(body)
+            } else {
+                body
+            };
             return Some(dialog(
                 t,
-                tr("Password Required"),
+                if n.code { tr("Two-step verification") } else { tr("Password Required") },
                 Some("lock"),
                 body,
                 div()

@@ -31,6 +31,8 @@ jpeg-encoder = "0.7"
 openh264 = "0.9"
 dirs = "6"
 whoami = "1"
+# The QR code for setting up the two-step check in an authenticator app.
+qrcode = { version = "0.14", default-features = false }
 arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
 socket2 = "0.6"
 # Terminal sessions: a shell on a pseudo terminal (MIT), and the screen it

@@ -674,6 +674,18 @@ fn run(st: &Shared, acts: Vec<Action>) {
                     let _ = i.focus();
                 }
             }
+            Action::NeedCode { error } => {
+                show("w-pwform", true);
+                status(
+                    &error
+                        .map(|e| format!("{e}. Type the code again."))
+                        .unwrap_or_else(|| "This computer also wants a code from its authenticator app".into()),
+                );
+                if let Some(i) = input("w-pw2") {
+                    i.set_value("");
+                    let _ = i.focus();
+                }
+            }
             Action::Pin { id, key } => {
                 if let Some(s) = storage() {
                     let k = format!("tether.hostkey.{id}");

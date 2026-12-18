@@ -135,6 +135,16 @@ pub struct Config {
     /// password (RustDesk's "Default connection password").
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub default_password: String,
+    /// Two-step check for incoming sessions: the authenticator secret
+    /// (base32), set while it's on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_factor: Option<String>,
+    /// Time step of the last code accepted, so a code works only once.
+    #[serde(default)]
+    pub two_factor_step: u64,
+    /// Devices that don't need a code for a while.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted: Vec<TrustedDevice>,
 }
 
 fn six() -> u8 {
@@ -282,6 +292,21 @@ pub struct Peer {
 pub struct SavedPassword {
     pub salt: Vec<u8>,
     pub verifier: Vec<u8>,
+}
+
+/// How long a trusted device skips the two-step check, as in RustDesk.
+pub const TRUST_DAYS: u64 = 90;
+
+/// A device that passed the two-step check and asked to be trusted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedDevice {
+    /// Its Noise public key, hex: what proves it's the same device.
+    pub key: String,
+    pub name: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Unix seconds when the trust ends.
+    pub until: u64,
 }
 
 /// How the remote screen is fitted into the window.
@@ -540,6 +565,9 @@ impl Config {
                 idle_minutes: 0,
                 only_window_open: false,
                 default_password: String::new(),
+            two_factor: None,
+            two_factor_step: 0,
+            trusted: Vec::new(),
             },
         };
         if let Err(e) = apply_provision(&mut cfg, prov) {
@@ -767,6 +795,20 @@ impl Config {
         }
     }
 
+    /// The device with this key needn't give a code.
+    pub fn is_trusted(&self, key: &[u8], now: u64) -> bool {
+        let key = hex::encode(key);
+        self.trusted.iter().any(|t| t.key == key && t.until > now)
+    }
+
+    /// Trust a device for [`TRUST_DAYS`], replacing an earlier entry and
+    /// dropping the ones that ran out.
+    pub fn trust(&mut self, key: &[u8], name: &str, id: Option<&str>, now: u64) {
+        let key = hex::encode(key);
+        self.trusted.retain(|t| t.key != key && t.until > now);
+        self.trusted.push(TrustedDevice { key, name: name.into(), id: id.map(Into::into), until: now + TRUST_DAYS * 86_400 });
+    }
+
     /// The one-time password's length: the strategy's when it sets one
     /// (0 turns one-time passwords off), else this computer's choice.
     /// "Use permanent password" turns it off too.
@@ -965,6 +1007,21 @@ mod book_tests {
         assert!(c.settings_pin.is_none());
         let d = tether_proto::crypto::random_digits(10);
         assert!(d.len() == 10 && d.bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn trusted_devices_expire() {
+        let mut c = cfg();
+        let now = 1_800_000_000;
+        assert!(!c.is_trusted(&[1; 32], now));
+        c.trust(&[1; 32], "laptop", Some("123456789"), now);
+        c.trust(&[1; 32], "laptop again", None, now + 10);
+        assert_eq!(c.trusted.len(), 1, "the same device once");
+        assert!(c.is_trusted(&[1; 32], now + 89 * 86_400));
+        assert!(!c.is_trusted(&[1; 32], now + 91 * 86_400), "90 days");
+        assert!(!c.is_trusted(&[2; 32], now));
+        c.trust(&[2; 32], "phone", None, now + 91 * 86_400);
+        assert_eq!(c.trusted.len(), 1, "the expired one is dropped");
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod punch;
 pub mod relay_token;
 pub mod rendezvous;
 pub mod secure;
+pub mod totp;
 #[cfg(feature = "net")]
 pub mod transport;
 
