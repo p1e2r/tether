@@ -1,18 +1,80 @@
-# Tether
+<h1 align="center">tether</h1>
 
-A self-hosted remote desktop, written from scratch in Rust. MIT licensed, no
-license keys, no user or device limits. It aims to match RustDesk feature for
-feature, including the features RustDesk sells in its Pro plans. No RustDesk
-code is used. See [PLAN.md](PLAN.md) for the feature list and the rounds, and
-[UNFINISHED.md](UNFINISHED.md) for what is not done or tested yet.
+<p align="center">
+  <b>A free, self-hosted remote desktop written in Rust: a RustDesk alternative
+  with the Server Pro features built in and no license keys.</b><br>
+  For people and teams who want to reach their own computers through their own
+  server, with a web console, accounts and single sign-on, under the MIT license.
+</p>
 
-Status: rounds 1 to 6 work. Connect by ID, one-time and permanent passwords,
-end-to-end encryption, screen sharing, mouse and keyboard, file transfer,
-clipboard, chat, TCP tunnels, LAN direct connections, and a server that runs in
-Docker with a web console: users with two-step verification, managed devices,
-an audit log, change ID and a REST API; groups, access control and strategies;
-single sign-on, LDAP and email; recording, sound and privacy mode; relay
-servers, custom clients and a web client.
+<p align="center">
+  <a href="https://github.com/p1e2r/tether/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/p1e2r/tether/ci.yml?branch=main&label=CI"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/p1e2r/tether"></a>
+  <a href="https://github.com/p1e2r/tether/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/p1e2r/tether?include_prereleases"></a>
+  <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-dea584?logo=rust">
+  <img alt="Linux, macOS, Windows" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-6750a4">
+  <a href="https://github.com/p1e2r/tether/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/p1e2r/tether?style=social"></a>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/tour.gif" width="800"
+       alt="Tether: connect by ID, control the screen, send files, the web console's devices and audit log, and the web client">
+</p>
+
+## Quickstart
+
+Start the server with Docker:
+
+```sh
+git clone https://github.com/p1e2r/tether && cd tether
+docker compose up -d --build
+docker compose logs tetherd | grep password   # the web console's first admin password
+```
+
+Then open <http://localhost:21800> for the web console, and install the app on
+each computer from the [Releases page](https://github.com/p1e2r/tether/releases)
+(or [build it](#build-the-app) until the first release is out). In the app,
+set the server under Settings › Network, then connect to another computer by
+its ID and password.
+
+## Why tether
+
+- **Everything in one free server.** The features RustDesk sells in Server Pro
+  (web console, users and groups, access control, audit log, single sign-on,
+  LDAP, shared address books, custom clients, a web client, relay servers) are
+  part of the one MIT-licensed server, with no user or device limits.
+- **End-to-end encrypted.** Noise_XX with X25519 and ChaCha20-Poly1305; the
+  server and relays only pass ciphertext.
+- **Native app.** The desktop app is Rust with a [GPUI](https://www.gpui.rs)
+  window: RustDesk's layout with a Material 3 look.
+- **Written from scratch.** No RustDesk code, so nothing from its AGPL license
+  carries over.
+
+| | tether | RustDesk (open source) | RustDesk Server Pro |
+|---|---|---|---|
+| License | MIT | AGPL-3.0 | Paid license |
+| Price | Free | Free | Paid plans |
+| Self-hosted server | Yes | Yes | Yes |
+| Web console, users, 2FA, audit log | Yes | No | Yes |
+| Groups, access control, shared address books | Yes | No | Yes |
+| OIDC, GitHub sign-in, LDAP | Yes | No | Yes |
+| Custom client generator, web client | Yes | No | Yes |
+| Maturity | Early, not released yet | Mature | Mature |
+
+Tether is young. The Linux build is tested end to end; the macOS and Windows
+builds pass CI but haven't been tried on real machines yet. See
+[UNFINISHED.md](UNFINISHED.md) for what isn't done or tested, and
+[PLAN.md](PLAN.md) for the full feature list.
+
+## Features
+
+Connect by ID, one-time and permanent passwords, end-to-end encryption, screen
+sharing, mouse and keyboard, file transfer, clipboard, chat, TCP tunnels, LAN
+direct connections, and a server that runs in Docker with a web console: users
+with two-step verification, managed devices, an audit log, change ID and a REST
+API; groups, access control and strategies; single sign-on, LDAP and email;
+recording, sound and privacy mode; relay servers, custom clients and a web
+client.
 
 ## Parts
 
@@ -589,6 +651,15 @@ to the computers you connect to.
 3. The Release workflow builds every file, publishes the GitHub Release and
    pushes `ghcr.io/p1e2r/tetherd:<version>` and `:latest`.
 
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. See
+[CONTRIBUTING.md](CONTRIBUTING.md) to get started; issues labelled
+[good first issue](https://github.com/p1e2r/tether/labels/good%20first%20issue)
+are a good place to begin.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+If tether is useful to you, a star on GitHub helps other people find it.
