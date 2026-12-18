@@ -183,7 +183,8 @@ pub fn peer_color(id: &str, os: &str) -> Hsla {
     h ^= h >> 16;
     h = h.wrapping_mul(0x7feb_352d);
     h ^= h >> 15;
-    gpui::hsla((h % 360) as f32 / 360.0, 0.5, 0.55, 1.0)
+    // Dark enough for white text and icons on it (about 4.5:1).
+    gpui::hsla((h % 360) as f32 / 360.0, 0.45, 0.42, 1.0)
 }
 
 /// A color for an address book tag, from its place in the tag list, so the

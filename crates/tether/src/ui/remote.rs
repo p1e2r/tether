@@ -62,6 +62,8 @@ pub struct Session {
     pub(super) connected: bool,
     closed: Option<String>,
     need_pw: Option<NeedPassword>,
+    /// Put the cursor in the password dialog's first field on the next frame.
+    focus_pw: bool,
     pw_field: Entity<TextField>,
     /// Linux headless: the account's user name.
     user_field: Entity<TextField>,
@@ -260,9 +262,18 @@ impl Session {
                     });
                 }
             }
-            Event::NeedPassword { waiting, error } => self.need_pw = Some(NeedPassword { waiting, error, code: false, linux: false }),
-            Event::NeedCode { error } => self.need_pw = Some(NeedPassword { waiting: false, error, code: true, linux: false }),
-            Event::NeedLinuxLogin { error } => self.need_pw = Some(NeedPassword { waiting: false, error, code: false, linux: true }),
+            Event::NeedPassword { waiting, error } => {
+                self.need_pw = Some(NeedPassword { waiting, error, code: false, linux: false });
+                self.focus_pw = true;
+            }
+            Event::NeedCode { error } => {
+                self.need_pw = Some(NeedPassword { waiting: false, error, code: true, linux: false });
+                self.focus_pw = true;
+            }
+            Event::NeedLinuxLogin { error } => {
+                self.need_pw = Some(NeedPassword { waiting: false, error, code: false, linux: true });
+                self.focus_pw = true;
+            }
             Event::Perms(p) => self.perms = p,
             Event::Connected { displays, perms, info, key_changed, session, .. } => {
                 let back = self.restarting.take().is_some();
@@ -470,7 +481,7 @@ impl Session {
                 (RemoteAction::Elevate, None) => {
                     // Like a restart: the session ends, then comes back.
                     self.restart_asked = Some(Instant::now());
-                    return Some(tr("The other computer is starting Tether again with administrator rights").into());
+                    return Some(trf("The other computer is starting {0} again with administrator rights", &[&super::brand::name()]).into());
                 }
                 (RemoteAction::SwitchSides, _) => {}
                 _ => {}
@@ -901,6 +912,7 @@ impl RemoteWindow {
             connected: false,
             closed: None,
             need_pw: None,
+            focus_pw: false,
             pw_field,
             user_field,
             pixels: vec![],
@@ -2002,7 +2014,7 @@ impl RemoteWindow {
                     div()
                         .text_size(px(font::BODY_SMALL))
                         .text_color(c(t.muted))
-                        .child(tr("This session waits and connects again when the computer is back. That works when Tether runs there as a service.")),
+                        .child(trf("This session waits and connects again when the computer is back. That works when {0} runs there as a service.", &[&super::brand::name()])),
                 ),
                 div()
                     .flex()
@@ -2443,6 +2455,12 @@ impl Render for RemoteWindow {
             self.active = self.tabs.len().saturating_sub(1);
         }
         let mut body = div().flex_1().min_h_0().relative().flex().flex_col();
+        if let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.focus_pw) {
+            tab.focus_pw = false;
+            let linux = tab.need_pw.as_ref().is_some_and(|n| n.linux);
+            let f = if linux { tab.user_field.read(cx).focus.clone() } else { tab.pw_field.read(cx).focus.clone() };
+            window.focus(&f, cx);
+        }
         if !self.tabs.is_empty() {
             let idx = self.active;
             let files = self.tabs[idx].kind == SessionKind::FileTransfer;

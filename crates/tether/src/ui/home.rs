@@ -436,7 +436,7 @@ impl MainWindow {
             let _ = this.update(cx, |this, cx| {
                 this.service_busy = false;
                 match r {
-                    Ok(Ok(_)) => this.toast(if on { tr("Tether now starts with the system") } else { tr("The service was removed") }, cx),
+                    Ok(Ok(_)) => this.toast(&if on { trf("{0} now starts with the system", &[&brand::name()]) } else { tr("The service was removed").to_string() }, cx),
                     Ok(Err(e)) => this.toast(format!("{e:#}"), cx),
                     Err(_) => {}
                 }
@@ -1203,9 +1203,9 @@ impl MainWindow {
                     .gap(px(10.))
                     .child(div().text_size(px(font::TITLE_LARGE)).text_color(c(t.text)).child(tr("Your Desktop")))
                     .child(div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child(if self.core.host_mode {
-                        tr("Your desktop can be accessed with this ID and password.")
+                        tr("Your desktop can be accessed with this ID and password.").to_string()
                     } else {
-                        tr("Another Tether process (the service or tether host) shares this desktop. Connect with its permanent password.")
+                        trf("Another {0} process (the service or tether host) shares this desktop. Connect with its permanent password.", &[&brand::name()])
                     })),
             )
             .child(id_board)
@@ -1651,13 +1651,13 @@ impl MainWindow {
         let mut body = div().id("peer-list").flex_1().min_h_0().overflow_y_scroll().pt_2().pr(px(12.));
         if peers.is_empty() {
             let msg = match self.peer_tab {
-                PeerTab::Recent => tr("Computers you connect to will show up here."),
-                PeerTab::Favorites => tr("Add computers to your favorites from their menu."),
-                PeerTab::Discovered if self.scanning => tr("Looking for computers on this network…"),
-                PeerTab::Discovered => tr("No tether computers answered on this network."),
-                PeerTab::AddressBook if !self.tag_filter.is_empty() || self.untagged => tr("No computers have these tags."),
-                PeerTab::AddressBook if read_only => tr("Nothing in this shared address book yet."),
-                PeerTab::AddressBook => tr("This address book is empty. Add a computer with the + button."),
+                PeerTab::Recent => tr("Computers you connect to will show up here.").to_string(),
+                PeerTab::Favorites => tr("Add computers to your favorites from their menu.").to_string(),
+                PeerTab::Discovered if self.scanning => tr("Looking for computers on this network…").to_string(),
+                PeerTab::Discovered => trf("No {0} computers answered on this network.", &[&brand::name()]),
+                PeerTab::AddressBook if !self.tag_filter.is_empty() || self.untagged => tr("No computers have these tags.").to_string(),
+                PeerTab::AddressBook if read_only => tr("Nothing in this shared address book yet.").to_string(),
+                PeerTab::AddressBook => tr("This address book is empty. Add a computer with the + button.").to_string(),
             };
             body = body.child(
                 div()
@@ -1816,7 +1816,7 @@ impl MainWindow {
             (true, false) => p.hostname.clone(),
             _ => String::new(),
         };
-        let top = peer_color(&id, &p.os).opacity(0.5);
+        let top = peer_color(&id, &p.os);
         let (all_tags, picked) = self.tag_order();
         let (cid, mid) = (id.clone(), id.clone());
         div()
@@ -1856,7 +1856,7 @@ impl MainWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { t.ok } else { t.hint })))
+                    .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered || self.core.state.lock().unwrap().online.contains(&id) { t.ok } else { t.hint })))
                     .child(div().flex_1().overflow_hidden().text_size(px(font::TITLE_SMALL)).font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child(Self::peer_label(&id, &p)))
                     .children(p.tags.iter().take(4).map(|tag| div().size(px(8.)).rounded_full().bg(tag_color(tag, &all_tags, &picked))))
                     .when(p.favorite, |d| d.child(icon_filled("star", 16., t.warn)))
@@ -1893,8 +1893,8 @@ impl MainWindow {
                     super::open_session(cx, cid.clone(), this.book_password(&cid), SessionKind::Control);
                 }
             }))
-            .child(div().w(px(48.)).h_full().bg(peer_color(&id, &p.os).opacity(0.5)).flex().items_center().justify_center().child(icon(Self::os_icon(&p.os), 22., 0xffffff)))
-            .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered { t.ok } else { t.hint })))
+            .child(div().w(px(48.)).h_full().bg(peer_color(&id, &p.os)).flex().items_center().justify_center().child(icon(Self::os_icon(&p.os), 22., 0xffffff)))
+            .child(div().size(px(8.)).rounded_full().bg(c(if self.peer_tab == PeerTab::Discovered || self.core.state.lock().unwrap().online.contains(&id) { t.ok } else { t.hint })))
             .child(div().w(px(160.)).text_size(px(14.)).text_color(c(t.text)).child(Self::peer_label(&id, &p)))
             .child(div().flex_1().text_size(px(12.)).text_color(c(t.muted)).child(who))
             .children(p.tags.iter().take(3).map(|tag| {
@@ -1925,7 +1925,7 @@ impl MainWindow {
         let (dot, label) = match &link {
             Link::Online => (t.ok, tr("Ready").to_string()),
             Link::Connecting => (t.warn, tr("Connecting to the server…").to_string()),
-            Link::Offline(e) => (t.err, trf("Not ready. Please check your connection ({0})", &[e])),
+            Link::Offline(e) => (t.err, trf("Not ready. Please check your connection ({0})", &[&offline_reason(e)])),
         };
         div()
             .h(px(40.))
@@ -2039,7 +2039,9 @@ impl MainWindow {
             );
         }
         let cfg = self.core.cfg();
-        let mut body = div().id("settings-body").flex_1().min_w_0().h_full().overflow_y_scroll().bg(c(t.bg)).p(px(20.)).flex().flex_col().gap_4();
+        // One scroll position per section, so a new section opens at its top.
+        let sec_n = SECTIONS.iter().position(|x| x.0 == self.section).unwrap_or(0);
+        let mut body = div().id(("settings-body", sec_n)).flex_1().min_w_0().h_full().overflow_y_scroll().bg(c(t.bg)).p(px(20.)).flex().flex_col().gap_4();
         let muted = |s: String| div().text_size(px(font::BODY_SMALL)).line_height(px(16.)).text_color(c(t.muted)).child(s);
         // Settings the server's strategy sets can't be changed here; with
         // "lock settings" none of the ones below can.
@@ -2196,7 +2198,7 @@ impl MainWindow {
                 }
                 let st = self.service.clone().unwrap_or_default();
                 let how = if cfg!(target_os = "linux") {
-                    tr("A systemd user service shares this screen whenever you're logged in, without this window. It shares the X11 session you log in to; Wayland and the login screen aren't supported.")
+                    tr("A systemd user service shares this screen whenever you're logged in, without this window. For the login screen as well, an administrator installs the system service: tether service install --system.")
                 } else if cfg!(target_os = "macos") {
                     tr("A LaunchAgent shares this screen whenever you're logged in, without this window. macOS asks once for Screen Recording and Accessibility.")
                 } else {
@@ -2220,7 +2222,7 @@ impl MainWindow {
                     .child(muted(how.into()))
                     .child(muted(state))
                     .when(!self.core.host_mode, |d| {
-                        d.child(muted(tr("Another Tether process (the service or `tether host`) is sharing this computer right now, so this window only connects to others.").into()))
+                        d.child(muted(trf("Another {0} process (the service or `tether host`) is sharing this computer right now, so this window only connects to others.", &[&brand::name()]).into()))
                     })
                     .when(cfg.permanent.is_none(), |d| d.child(muted(tr("Set a permanent password (Security) to connect when nobody is here.").into())));
                 if !cfg.flag("disable-installation") {
@@ -2263,7 +2265,7 @@ impl MainWindow {
                 );
                 let rec_dir = crate::recording::dir();
                 let recs = Self::card(t, tr("Recordings"))
-                    .child(muted(tr("Sessions you record (the Record button in a session's toolbar) are saved here. Recordings play in Tether and export to an AVI video.").into()))
+                    .child(muted(trf("Sessions you record (the Record button in a session's toolbar) are saved here. Recordings play in {0} and export to an AVI video.", &[&brand::name()]).into()))
                     .when(cfg.record_incoming(), |d| d.child(muted(tr("Your organization asks this computer to record incoming sessions; they are saved here too.").into())))
                     .child(
                         div()
@@ -2488,7 +2490,7 @@ impl MainWindow {
                 }
                 let sessions = Self::card(t, tr("Incoming sessions"))
                     .child(
-                        checkbox(t, "only-window", tr("Only allow connections while the Tether window is open"), cfg.only_window_open)
+                        checkbox(t, "only-window", &trf("Only allow connections while the {0} window is open", &[&brand::name()]), cfg.only_window_open)
                             .disabled(locked)
                             .on_change(cx.listener(|this, on: &CheckboxState, _, cx| {
                                 let on = *on == CheckboxState::Checked;
@@ -2889,7 +2891,7 @@ impl MainWindow {
                         )))),
                     None => Self::card(t, tr("Account"))
                         .child(muted(
-                            tr("Log in with your account on the tether server. The computer then shows up under your devices in the web console, and your name is shown to the people you connect to.").into(),
+                            trf("Log in with your account on the {0} server. The computer then shows up under your devices in the web console, and your name is shown to the people you connect to.", &[&brand::name()]).into(),
                         ))
                         .child(div().flex().justify_end().child(button(t, "login", tr("Log in"), Btn::Primary).disabled(!online).on_click(cx.listener(
                             |this, _: &ClickEvent, window, cx| this.open_login(window, cx),
@@ -2915,30 +2917,30 @@ impl MainWindow {
             }
             Section::About => {
                 let fp = tether_proto::crypto::fingerprint(&cfg.keypair.public);
-                let row = |k: &str, v: String| {
+                let row = |k: &str, v: String, mono: bool| {
                     div()
                         .flex()
                         .gap_3()
                         .text_size(px(font::BODY_MEDIUM))
-                        .child(div().w(px(120.)).text_color(c(t.muted)).child(k.to_string()))
-                        .child(div().flex_1().text_color(c(t.text)).child(v))
+                        .child(div().w(px(140.)).flex_none().whitespace_nowrap().text_color(c(t.muted)).child(k.to_string()))
+                        .child(div().flex_1().min_w_0().text_color(c(t.text)).when(mono, |d| d.font_family(MONO)).child(v))
                 };
                 let provisioned = cfg.provision_key.as_deref().and_then(|k| hex::decode(k).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok());
                 if let Some(k) = provisioned {
                     body = body.child(
                         Self::card(t, &trf("{0} settings", &[&brand::name()]))
-                            .child(row(tr("Server"), cfg.server.clone()).font_family(MONO))
-                            .child(row(tr("Signed by"), tether_proto::config::key_fingerprint(&k)).font_family(MONO))
-                            .child(row(tr("Configuration"), cfg.provision.client.clone().unwrap_or_default())),
+                            .child(row(tr("Server"), cfg.server.clone(), true))
+                            .child(row(tr("Signed by"), tether_proto::config::key_fingerprint(&k), true))
+                            .child(row(tr("Configuration"), cfg.provision.client.clone().unwrap_or_default(), false)),
                     );
                 }
                 body = body.child(
-                    Self::card(t, tr("About tether"))
-                        .child(row(tr("Version"), env!("CARGO_PKG_VERSION").into()))
-                        .child(row(tr("License"), tr("MIT, free for any use").into()))
-                        .child(row(tr("Key fingerprint"), fp).font_family(MONO))
-                        .child(row(tr("Look"), "Material 3 (gpui-kit-material, MIT)".into()))
-                        .child(row(tr("Icons"), "Material Symbols (Apache-2.0)".into())),
+                    Self::card(t, &trf("About {0}", &[&brand::name()]))
+                        .child(row(tr("Version"), env!("CARGO_PKG_VERSION").into(), false))
+                        .child(row(tr("License"), tr("MIT, free for any use").into(), false))
+                        .child(row(tr("Key fingerprint"), fp, true))
+                        .child(row(tr("Look"), "Material 3 (gpui-kit-material, MIT)".into(), false))
+                        .child(row(tr("Icons"), "Material Symbols (Apache-2.0)".into(), false)),
                 );
             }
         }
@@ -3386,4 +3388,24 @@ fn tag_match(tags: &[String], picked: &[String], untagged: bool, and: bool) -> b
     } else {
         (untagged && tags.is_empty()) || tags.iter().any(|t| picked.contains(t))
     }
+}
+
+/// The reason the server can't be reached, in a few plain words instead of
+/// the raw network error (which goes to the log).
+fn offline_reason(e: &str) -> String {
+    let l = e.to_ascii_lowercase();
+    let r = if l.contains("refused") || l.contains("reset") {
+        tr("the server isn't answering")
+    } else if l.contains("timed out") || l.contains("timeout") {
+        tr("the server took too long to answer")
+    } else if l.contains("lookup") || l.contains("resolve") || l.contains("dns") || l.contains("name or service") {
+        tr("the server's name wasn't found")
+    } else if l.contains("certificate") || l.contains("tls") || l.contains("handshake") {
+        tr("the server's certificate isn't trusted")
+    } else if l.contains("unreachable") {
+        tr("no network")
+    } else {
+        return e.split(": ").last().unwrap_or(e).to_string();
+    };
+    r.to_string()
 }

@@ -550,6 +550,12 @@ fn on_message(
             let _ = tx.send(FromServer::PunchInfo { req, stun });
         }
         ToServer::Punch { session, addrs } => pass_punch(st, tx, session, addrs),
+        ToServer::QueryOnline { ids } => {
+            // Registered devices only, so the list can't be read anonymously.
+            let online = st.hub.online.lock().unwrap();
+            let ids = if me.id.is_none() { Vec::new() } else { ids.into_iter().take(200).filter(|id| online.contains_key(id)).collect() };
+            let _ = tx.send(FromServer::Online { ids });
+        }
         ToServer::Rejected { session, reason } => {
             if let Some(p) = take_pending(st, &session, me) {
                 conn_audit(st, "rejected", &p.host_id, &p.asker, &session, &reason);
@@ -1177,6 +1183,25 @@ mod tests {
             c.push(m);
         }
         (h, c)
+    }
+
+    #[test]
+    fn online_dots() {
+        let st = crate::test_state_with(|_| {});
+        let (htx, mut hrx) = mpsc::unbounded_channel();
+        let (hctl, _hctl_rx) = mpsc::unbounded_channel();
+        st.hub.online.lock().unwrap().insert(
+            "111".into(),
+            Online { conn: 1, tx: htx.clone(), ctl: hctl.clone(), pubkey: vec![1; 32], direct_addrs: vec![], ip: "203.0.113.5".into(), account: None, strategy: Strategy::default() },
+        );
+        let ask = || ToServer::QueryOnline { ids: vec!["111".into(), "333".into()] };
+        // Not registered yet: nothing.
+        let mut me = Me { id: None, pubkey: None, name: "x".into(), account: None, web: false, punch: false };
+        on_message(&st, 2, &htx, &hctl, &mut me, "198.51.100.2", "ws://x", ask()).unwrap();
+        assert!(matches!(hrx.try_recv(), Ok(FromServer::Online { ids }) if ids.is_empty()));
+        me.id = Some("222".into());
+        on_message(&st, 2, &htx, &hctl, &mut me, "198.51.100.2", "ws://x", ask()).unwrap();
+        assert!(matches!(hrx.try_recv(), Ok(FromServer::Online { ids }) if ids == vec!["111".to_string()]));
     }
 
     #[test]

@@ -179,6 +179,9 @@ pub enum ToServer {
     /// STUN gave and the local ones, of the UDP socket it will punch from.
     /// Empty: no direct path from this side (turned off, or no answer from STUN).
     Punch { session: String, addrs: Vec<String> },
+    /// Which of these computers are online now (as RustDesk's online dots
+    /// on recent, favorite and address book computers). At most 200 IDs.
+    QueryOnline { ids: Vec<String> },
 }
 
 /// What `tether assign` asks for (names, as in the console).
@@ -316,4 +319,6 @@ pub enum FromServer {
     PunchInfo { req: u32, stun: Option<String> },
     /// The other side's addresses for a direct path in `session` (see `ToServer::Punch`).
     Punch { session: String, addrs: Vec<String> },
+    /// The IDs from a `QueryOnline` that are online.
+    Online { ids: Vec<String> },
 }

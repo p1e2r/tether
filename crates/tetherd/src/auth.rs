@@ -62,7 +62,9 @@ pub fn valid_username(s: &str) -> bool {
 
 // --- TOTP (RFC 6238) -------------------------------------------------------------
 
-pub use tether_proto::totp::{base32_decode, base32_encode, new_totp_secret, otpauth_uri, totp_code, totp_verify};
+pub use tether_proto::totp::{new_totp_secret, otpauth_uri, totp_verify};
+#[cfg(test)]
+use tether_proto::totp::{base32_decode, base32_encode, totp_code};
 
 /// The QR code of `data` as an SVG document.
 pub fn qr_svg(data: &str) -> String {

@@ -162,6 +162,8 @@ pub struct State {
     /// Sessions to open because a controller asked to switch sides:
     /// (its ID, the token to use as the password).
     pub switch_out: Vec<(String, String)>,
+    /// Computers the server last said are online (the dots on peer cards).
+    pub online: std::collections::HashSet<String>,
 }
 
 pub struct SwitchToken {
@@ -235,6 +237,7 @@ impl Core {
                 books: Default::default(),
                 switch_tokens: Vec::new(),
                 switch_out: Vec::new(),
+                online: Default::default(),
             }),
             to_server: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
@@ -339,6 +342,27 @@ impl Core {
         }
         drop(st);
         self.changed();
+    }
+
+    /// Recent, favorite and address book computers, for the online dots.
+    fn known_ids(&self) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        let mut ids: Vec<String> = st.cfg.recent.iter().cloned().collect();
+        ids.extend(st.cfg.peers.keys().cloned());
+        ids.extend(st.books.content.values().flat_map(|b| b.entries.iter().map(|e| e.id.clone())));
+        ids.retain(|i| !i.contains('.') && !i.contains(':'));
+        ids.sort();
+        ids.dedup();
+        ids.truncate(200);
+        ids
+    }
+
+    /// Ask now (after a new connection), not at the next ping.
+    pub fn query_online(&self) {
+        let ids = self.known_ids();
+        if !ids.is_empty() {
+            self.send(ToServer::QueryOnline { ids });
+        }
     }
 
     pub fn send(&self, m: ToServer) {
@@ -638,6 +662,7 @@ impl Core {
         let (tx, mut rx) = mpsc::unbounded_channel::<ToServer>();
         *self.to_server.lock().unwrap() = Some(tx.clone());
         *self.stun.lock().unwrap() = None;
+        let me = self.clone();
         let writer = tokio::spawn(async move {
             let mut sink: FrameSink = sink;
             let mut ping = tokio::time::interval(Duration::from_secs(30));
@@ -647,7 +672,15 @@ impl Core {
                         Some(m) => if transport::send_plain(&mut sink, &m).await.is_err() { break },
                         None => break,
                     },
-                    _ = ping.tick() => if transport::send_plain(&mut sink, &ToServer::Ping(0)).await.is_err() { break },
+                    _ = ping.tick() => {
+                        if transport::send_plain(&mut sink, &ToServer::Ping(0)).await.is_err() {
+                            break;
+                        }
+                        let ids = me.known_ids();
+                        if !ids.is_empty() && transport::send_plain(&mut sink, &ToServer::QueryOnline { ids }).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -671,6 +704,7 @@ impl Core {
                         info!("logged in as {a}");
                     }
                     self.set_account(account);
+                    self.query_online();
                     let _ = tx.send(ToServer::PunchInfo { req: 0 });
                     // A custom client: tell the server which one, so it files this computer
                     // in its device group and strategy.
@@ -703,6 +737,10 @@ impl Core {
                 FromServer::StrategyUpdate(s) => self.apply_strategy(s),
                 FromServer::BookReply { req, reply } => self.book_reply(req, reply),
                 FromServer::BooksChanged { .. } => self.refresh_books(),
+                FromServer::Online { ids } => {
+                    self.state.lock().unwrap().online = ids.into_iter().collect();
+                    self.changed();
+                }
                 FromServer::Error(e) => {
                     warn!("server: {e}");
                     if e.contains("secret mismatch") || e.contains("replaced") {

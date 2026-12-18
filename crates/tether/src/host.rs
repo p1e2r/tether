@@ -1020,8 +1020,9 @@ async fn serve(
                                     let _ = to_server.send(ToServer::Audit(AuditEvent::File { session: session.to_string(), path, size, upload: true, clipboard }));
                                 }
                                 match r {
-                                    crate::files::Received::Done { error, .. } => {
+                                    crate::files::Received::Done { files, bytes, error } => {
                                         upload_failed.remove(&xfer);
+                                        info!("received {files} files ({bytes} bytes) from {who}");
                                         if let Some(dir) = clip_in.remove(&xfer) {
                                             match error {
                                                 Some(e) => info!("copied files from {who} failed: {e}"),

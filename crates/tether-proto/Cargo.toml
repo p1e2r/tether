@@ -23,7 +23,6 @@ base64.workspace = true
 hex.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 tokio = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
