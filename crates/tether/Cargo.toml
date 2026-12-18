@@ -41,7 +41,11 @@ portable-pty = "0.9"
 vt100 = "0.16"
 if-addrs = "0.16.0"
 gpui-kit = "1.0.0"
-gpui-kit-material = "0.7"
+# Without its default `embedded-symbols`, which builds in all four Material
+# Symbols sets (about 50 MB). The app and the kit draw the Rounded style only,
+# so only that font goes in (15 MB).
+gpui-kit-material = { version = "0.7", default-features = false, features = ["full", "serde"] }
+gpui-material-symbols = { version = "0.6", default-features = false, features = ["gpui-kit", "rounded"] }
 rpassword = "7"
 cpal = "0.18"
 opus = "0.4"

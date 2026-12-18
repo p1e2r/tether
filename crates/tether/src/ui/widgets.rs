@@ -15,6 +15,7 @@ use gpui_kit_material::components::{
     ButtonSize, ButtonTone, ButtonVariant, IconButton, InputChip, MaterialButton, MaterialCheckbox, MaterialRadio,
 };
 use gpui_kit_material::tokens::elevation;
+use gpui_kit_material::icons::Style::Rounded;
 use std::rc::Rc;
 
 pub const MAC: bool = cfg!(target_os = "macos");
@@ -40,9 +41,10 @@ pub fn icon_filled(name: &str, size: f32, color: u32) -> Svg {
     svg().path(SharedString::from(super::icons::path(name, true))).size(px(size)).flex_none().text_color(c(color))
 }
 
-/// A Material Symbol for a kit component.
+/// A Material Symbol for a kit component, in the Rounded style like every
+/// other icon (the only style built in).
 pub fn kit_icon(name: &str) -> gpui_kit_material::icons::Icon {
-    super::icons::symbol(name).unwrap_or_else(|| gpui_kit_material::icons::Symbol::named("help").expect("help symbol")).icon().into()
+    super::icons::symbol(name).unwrap_or_else(|| gpui_kit_material::icons::Symbol::named("help").expect("help symbol")).icon().style(Rounded).into()
 }
 
 /// Like [`kit_icon`], drawn filled (a solid record dot, say).
@@ -50,6 +52,7 @@ pub fn kit_icon_filled(name: &str) -> gpui_kit_material::icons::Icon {
     super::icons::symbol(name)
         .unwrap_or_else(|| gpui_kit_material::icons::Symbol::named("help").expect("help symbol"))
         .icon()
+        .style(Rounded)
         .filled(true)
         .into()
 }

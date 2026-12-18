@@ -36,6 +36,8 @@ pub const HELP: &str = "Usage:
                                            and print its public key
   tetherd doctor                           check the data folder, database, ports, public
                                            address and email
+  tetherd health                           exit 0 if the server on this machine answers on its port
+                                           (TETHER_BIND's, default 21800); the image's health check
   tetherd help                             this text
 
 The commands work on TETHER_DATA (default ./data) without starting the server.
@@ -43,11 +45,14 @@ See the README for the environment variables.";
 
 /// The commands this module runs.
 pub fn is_command(cmd: &str) -> bool {
-    matches!(cmd, "set-password" | "reset-2fa" | "reset-email-verification" | "genkeypair" | "validatekeypair" | "doctor")
+    matches!(cmd, "set-password" | "reset-2fa" | "reset-email-verification" | "genkeypair" | "validatekeypair" | "doctor" | "health")
 }
 
 /// Run a command; the answer is the process's exit code.
 pub fn run(cmd: &str, args: &[String]) -> Result<i32> {
+    if cmd == "health" {
+        return Ok(health());
+    }
     let dir = data_dir();
     match cmd {
         "set-password" => {
@@ -431,6 +436,24 @@ pub fn doctor(dir: &Path) -> Vec<Check> {
         out.push(check(Level::Info, "relay", "TETHER_ALWAYS_USE_RELAY: every session goes through a relay"));
     }
     out
+}
+
+/// The container's health check: does the server take a connection on its
+/// own port? (The image has no shell to do this with.)
+fn health() -> i32 {
+    let port = std::env::var("TETHER_BIND")
+        .ok()
+        .and_then(|b| b.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()))
+        .unwrap_or(21800);
+    let ok = [std::net::IpAddr::from([127, 0, 0, 1]), std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST)]
+        .into_iter()
+        .any(|ip| std::net::TcpStream::connect_timeout(&(ip, port).into(), std::time::Duration::from_secs(2)).is_ok());
+    if ok {
+        0
+    } else {
+        eprintln!("nothing answers on port {port}");
+        1
+    }
 }
 
 #[cfg(test)]
