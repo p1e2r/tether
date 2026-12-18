@@ -315,6 +315,12 @@ async fn serve(
     }
     // Linux headless: no desktop to share, so the person connecting signs in
     // to an account here and its desktop starts on a virtual display.
+    // The system service follows the display in front: the login screen
+    // before anyone signs in, then their desktop.
+    #[cfg(target_os = "linux")]
+    if matches!(kind, SessionKind::Control | SessionKind::View) {
+        tokio::task::spawn_blocking(crate::headless::follow_x).await?;
+    }
     #[cfg(target_os = "linux")]
     if matches!(kind, SessionKind::Control | SessionKind::View) && crate::headless::allowed(&cfg) && crate::headless::no_desktop() {
         let mut error = None;

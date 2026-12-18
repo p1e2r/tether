@@ -1,9 +1,13 @@
-//! Linux headless, as in RustDesk's `allow-linux-headless`: when the host
-//! runs as the system service and no desktop is running (a server with no
-//! monitor, or nobody logged in), the person connecting signs in with a
-//! Linux account here. The account is checked with PAM, then a virtual X
-//! display (Xvfb) and that account's desktop session start, and the session
-//! shares them. They keep running after the session, like a login does.
+//! Linux sessions for the system service, as in RustDesk.
+//!
+//! It follows the X display in front: the login screen (the greeter's
+//! display and Xauthority) before anyone signs in, then their desktop.
+//!
+//! Linux headless (`allow-linux-headless`): when no desktop is running (a
+//! server with no monitor, or nobody logged in), the person connecting signs
+//! in with a Linux account here. The account is checked with PAM, then a
+//! virtual X display (Xvfb) and that account's desktop session start, and the
+//! session shares them. They keep running after the session, like a login.
 
 use anyhow::{Result, bail};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -35,6 +39,43 @@ pub fn no_desktop() -> bool {
 /// root (only root can start a session for another account).
 pub fn allowed(cfg: &crate::config::Config) -> bool {
     (cfg.linux_headless || cfg.flag(OPTION)) && unsafe { libc::geteuid() } == 0
+}
+
+/// As the system service, share whatever X display is in front now: the
+/// login screen's (its greeter's display and Xauthority) before anyone signs
+/// in, then the user's desktop. Found from the processes running on it, as
+/// RustDesk finds them. Leaves `DISPLAY` and `XAUTHORITY` set to one that
+/// works; does nothing when the current one still works.
+pub fn follow_x() {
+    if unsafe { libc::geteuid() } != 0 || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return;
+    }
+    if std::env::var("DISPLAY").ok().filter(|d| !d.is_empty()).is_some_and(|d| x11rb::connect(Some(&d)).is_ok()) {
+        return;
+    }
+    let mut seen = Vec::new();
+    let Ok(procs) = std::fs::read_dir("/proc") else { return };
+    for p in procs.flatten() {
+        if !p.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let Ok(env) = std::fs::read(p.path().join("environ")) else { continue };
+        let get = |k: &str| env.split(|b| *b == 0).find_map(|kv| kv.strip_prefix(k.as_bytes())?.strip_prefix(b"=")).map(|v| String::from_utf8_lossy(v).into_owned());
+        let (Some(d), auth) = (get("DISPLAY"), get("XAUTHORITY")) else { continue };
+        if d.is_empty() || seen.contains(&(d.clone(), auth.clone())) {
+            continue;
+        }
+        seen.push((d.clone(), auth.clone()));
+        match &auth {
+            Some(a) => std::env::set_var("XAUTHORITY", a),
+            None => std::env::remove_var("XAUTHORITY"),
+        }
+        if x11rb::connect(Some(&d)).is_ok() {
+            tracing::info!("sharing X display {d}");
+            std::env::set_var("DISPLAY", d);
+            return;
+        }
+    }
 }
 
 fn sockets() -> Vec<u32> {
