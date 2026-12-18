@@ -553,6 +553,9 @@ Open the app, then Settings › Network, and enter your server, for example
   second, speed and delay). The keyboard menu has view only, swapped mouse
   buttons, a reversed wheel, lock the computer when the session ends and
   clipboard sharing off. The app keeps these for each computer.
+- Switch sides (in the power menu of a session) lets the other computer
+  control yours instead: it connects back with a one-time password that only
+  it can use, within 30 seconds, and your session to it closes.
 
 Command line:
 

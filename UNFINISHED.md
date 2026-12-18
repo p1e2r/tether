@@ -594,6 +594,11 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
       ends; clipboard sharing off. Saved per computer. Tested in the app on
       Linux. The host reads its pointer with enigo, which may not work under
       Wayland. "Follow remote cursor" and "follow remote window" are not done.
+- [x] Switch sides: the controlled computer connects back with a one-time
+      token (good once, for 30 seconds, only from that ID) and the first
+      session closes. Tested live between two apps. Needs the app open on
+      both sides, and the app (not the background service) sharing the screen
+      on the side that asks; LAN direct sessions can't switch.
 
 ## Known gaps
 

@@ -112,6 +112,8 @@ pub struct Session {
     fps: u32,
     bytes_per_sec: usize,
     delay: Option<u32>,
+    /// "Switch sides" was asked with this token at this time.
+    switching: Option<(String, Instant)>,
 }
 
 impl Drop for Session {
@@ -306,6 +308,9 @@ impl Session {
                     if action == RemoteAction::Restart {
                         self.restart_asked = None;
                     }
+                    if action == RemoteAction::SwitchSides {
+                        self.switching = None;
+                    }
                     return Some(capitalize(&e));
                 }
                 (RemoteAction::Restart, None) => {
@@ -313,6 +318,7 @@ impl Session {
                     return Some("The other computer is restarting".into());
                 }
                 (RemoteAction::LockScreen, None) => return Some("Locked the other computer".into()),
+                (RemoteAction::SwitchSides, _) => {}
                 _ => {}
             },
             Event::Closed(r) => {
@@ -698,6 +704,7 @@ impl RemoteWindow {
             fps: 0,
             bytes_per_sec: 0,
             delay: None,
+            switching: None,
         };
         let mut s = s;
         s.opts = self.core.cfg().peers.get(&s.target).map(|p| p.view).unwrap_or_default();
@@ -784,6 +791,48 @@ impl RemoteWindow {
             window.remove_window();
         }
         cx.notify();
+    }
+
+    /// Ask the other computer to control this one instead, then close this
+    /// tab once it has connected back (as RustDesk's "Switch sides").
+    fn switch_sides(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get_mut(i) else { return };
+        let token = tether_proto::crypto::random_password(32);
+        let from = t.info.as_ref().map(|h| h.id.clone()).filter(|id| !id.is_empty());
+        self.core.state.lock().unwrap().switch_tokens.push(crate::core::SwitchToken { token: token.clone(), from, at: Instant::now() });
+        t.send(Msg::SwitchSides(token.clone()));
+        t.switching = Some((token, Instant::now()));
+        let sid = t.sid;
+        self.toast("Waiting for the other computer to connect back…", cx);
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(400)).await;
+                let done = this.update_in(cx, |this, window, cx| {
+                    let Some(i) = this.tabs.iter().position(|t| t.sid == sid) else { return true };
+                    let Some((token, at)) = this.tabs[i].switching.clone() else { return true };
+                    let waiting = this.core.state.lock().unwrap().switch_tokens.iter().any(|t| t.token == token);
+                    if at.elapsed() >= Duration::from_secs(crate::core::SWITCH_SECONDS) {
+                        this.core.state.lock().unwrap().switch_tokens.retain(|t| t.token != token);
+                        this.tabs[i].switching = None;
+                        this.toast("The other computer didn't connect back", cx);
+                        return true;
+                    }
+                    if waiting {
+                        return false;
+                    }
+                    // Used: the other computer is in control now.
+                    let t = &mut this.tabs[i];
+                    t.ask_for_note = false;
+                    t.opts.lock_after = false;
+                    this.close_tab(i, window, cx);
+                    true
+                });
+                if done.unwrap_or(true) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn reconnect(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1053,6 +1102,11 @@ impl RemoteWindow {
                         })
                         .danger(),
                     );
+                }
+                // Only when this app shares this screen and knows the
+                // other computer's ID to let in.
+                if s.perms.input && this.core.host_mode && s.info.is_some() && s.switching.is_none() {
+                    items.push(MenuItem::new("Switch sides", move |this: &mut Self, window, cx| this.switch_sides(idx, window, cx)).divider());
                 }
                 this.menu = Some(Menu { at: ev.position(), items });
                 cx.notify();

@@ -490,6 +490,12 @@ impl MainWindow {
 
     fn poll(&mut self, cx: &mut Context<Self>) {
         self.sync_cm(cx);
+        // A computer we were controlling asked us to switch sides: it gets
+        // to control this one, with the one-time token it was handed.
+        let switches = std::mem::take(&mut self.core.state.lock().unwrap().switch_out);
+        for (id, token) in switches {
+            super::open_session(cx, id, token, SessionKind::Control);
+        }
         let (notice, personal) = {
             let mut st = self.core.state.lock().unwrap();
             (st.books.notice.take(), st.books.personal().map(|b| b.id))

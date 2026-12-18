@@ -116,8 +116,24 @@ async fn serve(
     let pw_allowed = accept != Accept::Click;
     // Asking alone (no password) is only for the modes that allow a click.
     let ask_allowed = accept != Accept::Password && can_ask;
-    e.tx.send(&Msg::Challenge { salt: cfg.salt.clone(), password: pw_allowed, approval: ask_allowed }).await?;
+    // After "Switch sides" here, the other computer connects back with a
+    // one-time token instead of a password.
+    let switching = {
+        let mut st = core.state.lock().unwrap();
+        st.switch_tokens.retain(|t| t.at.elapsed() < Duration::from_secs(crate::core::SWITCH_SECONDS));
+        st.switch_tokens.iter().any(|t| t.from.is_none() || t.from == from_id)
+    };
+    e.tx.send(&Msg::Challenge { salt: cfg.salt.clone(), password: pw_allowed || switching, approval: ask_allowed }).await?;
     let hash = e.handshake_hash;
+    let switch_check = |p: &[u8]| {
+        let mut st = core.state.lock().unwrap();
+        let found = st.switch_tokens.iter().position(|t| {
+            (t.from.is_none() || t.from == from_id)
+                && crypto::ct_eq(p, &crypto::password_proof(&crypto::password_verifier(&cfg.salt, &t.token), &hash))
+        });
+        // Good for one session only.
+        found.map(|i| st.switch_tokens.remove(i)).is_some()
+    };
     let check = |p: &[u8]| {
         let otp = core.state.lock().unwrap().otp.clone();
         let otp_ok = !otp.is_empty()
@@ -175,6 +191,10 @@ async fn serve(
             }
             m = e.rx.recv() => {
                 let Ok(Some(Msg::Auth { proof, ask_approval })) = m else { break false };
+                if switching && proof.as_deref().is_some_and(|p| switch_check(p)) {
+                    info!("{who} connected back after switching sides");
+                    break true;
+                }
                 if let Some(p) = proof.filter(|_| pw_allowed) {
                     if check(&p) {
                         if !notify {
@@ -483,6 +503,30 @@ async fn serve(
                                     let r = crate::actions::run(a);
                                     let _ = t.send((a, r.err().map(|e| format!("{e:#}"))));
                                 });
+                            }
+                        }
+                        Msg::SwitchSides(token) => {
+                            // The controller wants to be controlled: open a
+                            // session to it from here, with its token.
+                            let error = if !perms.input {
+                                Some("switching sides needs control of this computer")
+                            } else if !core.ui.load(Ordering::Relaxed) {
+                                Some("nobody is at the other computer to see the switched session")
+                            } else if from_id.is_none() {
+                                Some("this session came straight over the network, without an ID to connect back to")
+                            } else if token.len() < 16 || token.len() > 128 {
+                                Some("that switch request isn't valid")
+                            } else {
+                                None
+                            };
+                            match error {
+                                Some(e) => tx.send(&Msg::ActionDone { action: RemoteAction::SwitchSides, error: Some(e.into()) }).await?,
+                                None => {
+                                    info!("{who} asks to switch sides");
+                                    audit(AuditEvent::Action { session: session.to_string(), action: "switch_sides".into(), error: None });
+                                    core.state.lock().unwrap().switch_out.push((from_id.clone().unwrap_or_default(), token));
+                                    core.changed();
+                                }
                             }
                         }
                         Msg::AudioOn(on) => {

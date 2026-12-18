@@ -128,7 +128,23 @@ pub struct State {
     pub account: Option<String>,
     /// The server's address books, while logged in.
     pub books: crate::books::Books,
+    /// One-time passwords handed out by "Switch sides", good for one session
+    /// from the given ID for a short while.
+    pub switch_tokens: Vec<SwitchToken>,
+    /// Sessions to open because a controller asked to switch sides:
+    /// (its ID, the token to use as the password).
+    pub switch_out: Vec<(String, String)>,
 }
+
+pub struct SwitchToken {
+    pub token: String,
+    /// The computer that may use it (the one being controlled).
+    pub from: Option<String>,
+    pub at: std::time::Instant,
+}
+
+/// How long the other computer has to connect back after "Switch sides".
+pub const SWITCH_SECONDS: u64 = 30;
 
 pub struct Core {
     pub state: Mutex<State>,
@@ -178,6 +194,8 @@ impl Core {
                 asks: Vec::new(),
                 failures: Vec::new(),
                 books: Default::default(),
+                switch_tokens: Vec::new(),
+                switch_out: Vec::new(),
             }),
             to_server: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),

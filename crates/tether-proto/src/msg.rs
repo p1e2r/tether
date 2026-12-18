@@ -213,6 +213,8 @@ pub enum RemoteAction {
     /// Blank the host's physical screen while connected (privacy mode).
     PrivacyOn,
     PrivacyOff,
+    /// Only in ActionDone: why "Switch sides" couldn't start.
+    SwitchSides,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -461,6 +463,10 @@ pub enum Msg {
         action: RemoteAction,
         error: Option<String>,
     },
+    /// Controller -> host: switch sides. The host connects back to the
+    /// controller's ID as a controller itself, with this one-time token as
+    /// the password; the controller then ends this session.
+    SwitchSides(String),
 }
 
 /// Sound in sessions: Opus at this rate, in frames of this many samples per channel.
