@@ -125,15 +125,10 @@ Built:
       intersects them with its own managed settings and enforces them: input
       is dropped, file requests answer "file transfer isn't allowed in this
       session", tunnel and file sessions are refused up front.
-- [x] Preauthorized sessions: a strategy can let a logged-in controller that
-      passed access control in without the device's password. Off unless a
-      strategy turns it on. The host trusts it only from the server's own
-      message (never on a LAN direct connection), still shows the session,
-      and with "ask every time" someone at the device must click Accept.
 - [x] Strategies: named sets of settings (incoming on/off, accept mode,
       permanent password, one-time password length or off, logged-in
       controllers only, direct LAN on/off, ask every time, lock settings,
-      highest quality and frame rate, permissions, preauthorized, record).
+      highest quality and frame rate, permissions, record).
       Assigned to a device, a device group, a user group (for its members'
       devices) or as the server default; device > device group > user group
       > default, field by field. Pushed to online devices at once
@@ -165,8 +160,7 @@ refused, `--forward` refused), same-group with "Support without files",
 strategy precedence, managed permanent password and 8-character one-time
 password pushed to a running host, "logged-in only" refused by the server and
 by the host on a LAN direct connection, host-side permissions on a direct
-connection, direct LAN closed by a strategy, incoming off, preauthorized
-without a password, "ask every time" on a host with no window, six sessions
+connection, direct LAN closed by a strategy, incoming off, "ask every time" on a host with no window, six sessions
 at once, address book copy at first login and sync between two logged-in
 computers (pushed to a running one), editing a shared book from the app
 window, read-only book in the app.
@@ -175,8 +169,8 @@ Not tested yet:
 
 - The quality and frame-rate cap: the host clamps them, but nothing measured
   the frames.
-- Preauthorized and "ask every time" with the app window open (only a
-  headless host, which refuses, was tried).
+- "Ask every time" with the app window open (only a headless host, which
+  refuses, was tried).
 - Strategies on macOS and Windows.
 
 Gaps:
@@ -192,9 +186,6 @@ Gaps:
 - The address book picker isn't remembered between runs (it starts on "My
   address book" when logged in). Notes on entries show in the console and
   `tether books`, not in the app window yet.
-- The Strategy struct gained a field (`preauthorized`), which changes the
-  wire format: apps and servers from before this round don't understand
-  strategies from this one. No release had strategies yet.
 - Setting a strategy over the API replaces all of its settings (leave
   `permanent_password` out to keep the password).
 
@@ -228,14 +219,15 @@ Built:
 - [x] LDAP / Active Directory: `ldap://` (with StartTLS) or `ldaps://`,
       optional extra CA certificate, bind DN and password (a secret, never
       shown back), search base, filter with `{username}` (RFC 4515 escaped),
-      name and email attributes, group search base, an admins group, and
-      "directory group = Tether user group" mapping lines. Tether searches
+      name and email attributes. Tether searches
       as the bind account, then binds as the user's DN to check the
       password. Empty passwords are refused before the directory is asked.
       LDAP users log in with the normal form (console, app, CLI,
       `/api/login`), and Tether's two-step verification still applies.
-      Their name, email (counted as confirmed), role (admins group) and
-      user group are refreshed at every login. A Test button checks the
+      A Tether user is made at the first LDAP login, and their name and
+      email (counted as confirmed) are refreshed at every login. As in
+      RustDesk, LDAP groups aren't used and local users can't be switched to
+      LDAP. A Test button checks the
       connection, the bind and a lookup.
 - [x] Email (Settings › Email): SMTP server, port, STARTTLS / TLS / none,
       username, password (a secret), From, and a test email button. Sent
@@ -300,7 +292,8 @@ Tested (Linux, local server, all against local stand-ins, no real provider):
   good and wrong passwords, empty password, injection attempts in the
   username (`*`, `*)(uid=*`, ...), auto-create, group mapping, admins group,
   a group change picked up at the next login, a local user with the same
-  name, an admin switching a user to LDAP, a disabled LDAP user, a missing
+  name, an admin switching a user to LDAP, a disabled LDAP user (group
+  mapping, the admins group and switching were dropped later, in round 7), a missing
   CA, a wrong bind password, `/api/login`, the Test button. 34 checks.
 - An SMTP catcher (aiosmtpd) on STARTTLS with a login and on plain: test
   email (wrong password, self-signed certificate refused unless told),
@@ -388,11 +381,12 @@ distribution" below):
       (`allow_privacy`: allowed / not allowed / no change), a toolbar
       button, a "Privacy mode: your screen is black" chip in the host's
       connection window and an audit record.
-- [x] Ctrl+Alt+Del, lock, log out and restart from a power menu in the
+- [x] Ctrl+Alt+Del, lock and restart from a power menu in the
       toolbar. Restart asks first, then shows "Restarting…" and reconnects
       when the computer is back (up to 10 minutes). Results go back to the
       controller and to the audit log. `TETHER_TEST_NO_REBOOT=1` makes restart
-      and log out only log what they would do.
+      only log what it would do. (Log out was dropped in round 7: RustDesk
+      doesn't have it.)
 
 Tested on Linux only (cloud machine, Xvfb X11 with Composite, PulseAudio,
 a local tetherd, no systemd running):
@@ -527,6 +521,62 @@ Not done or not tested:
   Gatekeeper asks once; the Windows package carries an Inno Setup script the
   admin compiles (the server doesn't build an installer); packages need the
   release files in the clients folder. Only Linux was run.
+
+## Round 7, RustDesk only
+
+Andrew set the scope to RustDesk's features, free and paid, and nothing else.
+These were dropped because RustDesk doesn't have them:
+
+- LDAP group mapping, the admins group and group search base (RustDesk's
+  LDAP only checks passwords and makes the user).
+- Switching a local user to LDAP, and the LDAP "auto-create" switch (LDAP
+  users are always made at first login).
+- Preauthorized sessions (a strategy letting a logged-in controller in
+  without the device's password).
+- Chat as its own permission: chat now comes with any session that shows the
+  screen or files, as in RustDesk.
+- Log out in the remote power menu (RustDesk has lock, restart and
+  Ctrl+Alt+Del).
+
+Added from RustDesk Pro in round 7:
+
+- [x] Custom client direction: both ways, incoming only (just the ID and
+      password; it can't connect out) or outgoing only (nobody can connect to
+      it). The console sets it, the signed config carries it, the app hides
+      the side it doesn't use, and the server refuses sessions the wrong way.
+- [x] Force logout: an admin logs a user out of the console and every
+      logged-in app at once (console button and `POST /api/users/{id}/logout`).
+      API tokens for scripts keep working.
+- [x] Two-step verification required per user: until it's set up the
+      console shows only its setup, app and CLI logins are refused with a
+      message, and the user can't turn it off.
+- [x] Log retention: Settings › General keeps the audit log for a number of
+      days (0 keeps everything); older entries are deleted every hour.
+- [x] API token permissions: per area, read and write, read only or none
+      (the token list shows them). Tested live: allowed reads, refused
+      reads and writes (403), `/api/me` open to every token.
+- [x] Invite by email: Users › Invite by email sends a link to choose a
+      password (one use, 7 days); "Send a new invite" on the user's page
+      replaces it until they log in. Needs email and the public address set.
+      Tested live with a local mail sink.
+
+- [x] Strategies can be turned off (devices skip them, falling back to
+      the next strategy that applies) and duplicated in the console.
+- [x] IP whitelist: Settings › Security in the app, or a strategy, lists
+      addresses and ranges (`192.168.1.0/24`, IPv6 too) allowed to connect.
+      Others are refused before the password, over the relay and on the
+      LAN. Empty lets everyone in. Tested live: refused outside the list,
+      connected inside it.
+- [x] `tether assign` (RustDesk's `--assign`): with an API token, files the
+      computer under a user, strategy, device group, note and an address
+      book entry. Tested live, including a read-only token, an unknown
+      strategy and a bad token.
+- Wire format note: this round added fields and messages, so the server and
+  the apps need upgrading together (an older app can't read a newer
+  server's strategy, and the other way round).
+
+Kept though RustDesk lacks them: the login lockout after wrong passwords
+(protects accounts), GitHub sign-in (asked for), and the CLI (tests use it).
 
 ## Known gaps
 

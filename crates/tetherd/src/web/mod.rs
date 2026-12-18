@@ -60,6 +60,7 @@ pub fn routes() -> Router<Shared> {
         .route("/account/identities/link/{slug}", post(sso::link_start))
         .route("/account/identities/{id}/unlink", post(sso::unlink))
         .route("/settings", get(settings::general).post(settings::general_save))
+        .route("/settings/retention", post(settings::retention_save))
         .route("/settings/sso", get(settings::sso))
         .route("/settings/sso/{id}", get(settings::sso_edit).post(settings::sso_save))
         .route("/settings/sso/{id}/delete", post(settings::sso_delete))
@@ -87,6 +88,7 @@ pub fn routes() -> Router<Shared> {
         .route("/devices/{id}/{action}", post(pages::device_action))
         .route("/users", get(pages::users).post(pages::user_create))
         .route("/users/bulk", post(control::users_bulk))
+        .route("/users/invite", post(pages::user_invite))
         .route("/users/{id}", get(pages::user))
         .route("/users/{id}/{action}", post(pages::user_action))
         .route("/groups", get(control::groups).post(control::group_create))
@@ -186,6 +188,10 @@ impl FromRequestParts<Shared> for Console {
         let path = parts.uri.path();
         if user.must_change && path != "/account/password" && path != "/logout" {
             return Err(Redirect::to("/account/password").into_response());
+        }
+        // Two-step verification required by an admin: only its setup.
+        if !user.must_change && user.needs_2fa_setup() && !matches!(path, "/account" | "/account/2fa-start" | "/account/2fa-confirm" | "/account/2fa-cancel" | "/logout") {
+            return Err(Redirect::to("/account").into_response());
         }
         Ok(Console {
             user,

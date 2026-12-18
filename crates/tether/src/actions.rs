@@ -20,7 +20,6 @@ pub fn name(a: RemoteAction) -> &'static str {
         RemoteAction::CtrlAltDel => "ctrl_alt_del",
         RemoteAction::LockScreen => "lock",
         RemoteAction::Restart => "restart",
-        RemoteAction::LogOut => "log_out",
         RemoteAction::PrivacyOn => "privacy_on",
         RemoteAction::PrivacyOff => "privacy_off",
     }
@@ -42,13 +41,6 @@ pub fn run(a: RemoteAction) -> Result<()> {
                 return Ok(());
             }
             restart()
-        }
-        RemoteAction::LogOut => {
-            if stubbed() {
-                info!("TETHER_TEST_NO_REBOOT: would log out now");
-                return Ok(());
-            }
-            log_out()
         }
         RemoteAction::CtrlAltDel => ctrl_alt_del(),
         RemoteAction::PrivacyOn | RemoteAction::PrivacyOff => bail!("not an action"),
@@ -97,14 +89,6 @@ fn restart() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn log_out() -> Result<()> {
-    match std::env::var("XDG_SESSION_ID") {
-        Ok(s) => cmd("loginctl", &["terminate-session", &s]),
-        Err(_) => cmd("loginctl", &["terminate-user", &whoami::username()]),
-    }
-}
-
-#[cfg(target_os = "linux")]
 fn ctrl_alt_del() -> Result<()> {
     Ok(())
 }
@@ -119,11 +103,6 @@ fn lock() -> Result<()> {
 fn restart() -> Result<()> {
     info!("restarting this computer (asked by the controller)");
     cmd("osascript", &["-e", "tell application \"System Events\" to restart"])
-}
-
-#[cfg(target_os = "macos")]
-fn log_out() -> Result<()> {
-    cmd("osascript", &["-e", "tell application \"System Events\" to log out"])
 }
 
 #[cfg(target_os = "macos")]
@@ -164,13 +143,6 @@ fn restart() -> Result<()> {
     shutdown_privilege();
     unsafe { ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED) }
         .map_err(|e| anyhow!("can't restart: {e}"))
-}
-
-#[cfg(windows)]
-fn log_out() -> Result<()> {
-    use windows::Win32::System::Shutdown::{ExitWindowsEx, EWX_FORCEIFHUNG, EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_OTHER};
-    unsafe { ExitWindowsEx(EWX_LOGOFF | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED) }
-        .map_err(|e| anyhow!("can't log out: {e}"))
 }
 
 /// The real Ctrl+Alt+Del: SendSAS from sas.dll. Windows only lets a service

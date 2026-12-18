@@ -255,7 +255,6 @@ impl Session {
                     return Some("The other computer is restarting".into());
                 }
                 (RemoteAction::LockScreen, None) => return Some("Locked the other computer".into()),
-                (RemoteAction::LogOut, None) => return Some("Logged out on the other computer".into()),
                 _ => {}
             },
             Event::Closed(r) => {
@@ -875,7 +874,9 @@ impl RemoteWindow {
                 }
                 items.push(act("Lock the screen", RemoteAction::LockScreen));
                 if s.perms.actions {
-                    items.push(act("Log out", RemoteAction::LogOut).divider());
+                    if let Some(last) = items.pop() {
+                        items.push(last.divider());
+                    }
                     items.push(
                         MenuItem::new("Restart the computer…", move |this: &mut Self, _, _| {
                             if let Some(t) = this.tabs.get_mut(idx) {
@@ -889,7 +890,7 @@ impl RemoteWindow {
                 cx.notify();
             })));
         }
-        if s.perms.chat {
+        if s.perms.chat() {
             let unread = s.unread;
             let dot = div().absolute().top(px(2.)).right(px(2.)).size(px(8.)).rounded_full().bg(c(t.err)).when(unread == 0, |d| d.invisible());
             bar = bar.child(Self::badged(

@@ -18,6 +18,8 @@ pub fn migrate(c: &Connection) -> Result<()> {
     add_column(c, "users", "email_login", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(c, "users", "source", "TEXT NOT NULL DEFAULT 'local'")?;
     add_column(c, "users", "display_name", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(c, "users", "require_2fa", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(c, "tokens", "scopes", "TEXT")?;
     add_column(c, "web_sessions", "after", "TEXT")?;
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS sso_providers (
@@ -534,18 +536,6 @@ impl Db {
     pub fn set_user_email(&self, id: i64, email: &str, verified: bool) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute("UPDATE users SET email=?2, email_verified=?3 WHERE id=?1", params![id, cut(email.trim(), 255), verified as i64])?;
-        Ok(())
-    }
-
-    /// How the user signs in: `local` or `ldap` (or a provider's source).
-    pub fn set_user_source(&self, id: i64, source: &str) -> Result<()> {
-        let c = self.0.lock().unwrap();
-        // The directory owns an LDAP user's password: a pending "change your
-        // password" from Tether could never be met.
-        c.execute(
-            "UPDATE users SET source=?2, must_change = CASE WHEN ?2 = 'ldap' THEN 0 ELSE must_change END WHERE id=?1",
-            params![id, source],
-        )?;
         Ok(())
     }
 

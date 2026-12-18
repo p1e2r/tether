@@ -284,6 +284,10 @@ pub fn device_done(st: &Shared, hash: &str, u: &crate::db::User, https: bool) ->
         let _ = st.db.finish_device_login(hash, Err(login::MUST_CHANGE));
         return html_status(StatusCode::UNAUTHORIZED, message("Change your password first", "lock", Some(false), login::MUST_CHANGE, Some(("/login", "Log in to the console"))));
     }
+    if u.needs_2fa_setup() {
+        let _ = st.db.finish_device_login(hash, Err(login::MUST_2FA));
+        return html_status(StatusCode::UNAUTHORIZED, message("Set up two-step verification first", "shield", Some(false), login::MUST_2FA, Some(("/login", "Log in to the console"))));
+    }
     match st.db.finish_device_login(hash, Ok(u.id)) {
         Ok(true) => {
             let (name, id) = dl.map(|d| (d.device_name, d.device_id)).unwrap_or_default();
@@ -520,14 +524,16 @@ pub async fn forgot_submit(State(st): State<Shared>, ConnectInfo(peer): ConnectI
     Html(forgot_page(&expected, None, true).into_string()).into_response()
 }
 
-fn reset_page(csrf: &str, name: &str, msg: Option<&Flash>) -> Markup {
+fn reset_page(csrf: &str, name: &str, invite: bool, msg: Option<&Flash>) -> Markup {
+    let title = if invite { "Choose your password" } else { "Choose a new password" };
     view::bare(
-        "Choose a new password",
+        title,
         html! {
             div.login {
                 div.logo { (icon("lock")) }
-                h1 { "Choose a new password" }
-                p.muted { "For " strong { (name) } ". At least 8 characters. Signs you out of the console everywhere." }
+                h1 { (title) }
+                @if invite { p.muted { "Welcome. Your username is " strong { (name) } ". At least 8 characters." } }
+                @else { p.muted { "For " strong { (name) } ". At least 8 characters. Signs you out of the console everywhere." } }
                 @if let Some(m) = msg { (view::banner(m)) }
                 form method="post" {
                     input type="hidden" name="csrf" value=(csrf);
@@ -551,7 +557,7 @@ fn reset_gone() -> Response {
 pub async fn reset_form(State(st): State<Shared>, headers: HeaderMap, Path(token): Path<String>) -> Response {
     let Some(u) = st.db.reset_token_user(&auth::hash_token(&token)).ok().flatten().and_then(|id| st.db.user(id).ok().flatten()) else { return reset_gone() };
     let csrf = auth::random_secret();
-    let mut r = Html(reset_page(&csrf, &u.name, None).into_string()).into_response();
+    let mut r = Html(reset_page(&csrf, &u.name, u.last_login == 0, None).into_string()).into_response();
     r.headers_mut().append(header::SET_COOKIE, super::login_csrf_cookie(&csrf, crate::is_https(&headers)));
     r
 }
@@ -566,7 +572,7 @@ pub async fn reset_submit(State(st): State<Shared>, ConnectInfo(peer): ConnectIn
     let (new, new2) = (field(&f, "new").to_string(), field(&f, "new2").to_string());
     let problem = if new != new2 { Some("The two passwords don't match") } else { auth::password_problem(&new) };
     if let Some(p) = problem {
-        return html_status(StatusCode::BAD_REQUEST, reset_page(&expected, &u.name, Some(&Flash { ok: false, text: p.into() })));
+        return html_status(StatusCode::BAD_REQUEST, reset_page(&expected, &u.name, u.last_login == 0, Some(&Flash { ok: false, text: p.into() })));
     }
     // Used up now: a second try with the same link finds nothing.
     let Some(id) = st.db.take_reset_token(&hash).ok().flatten() else { return reset_gone() };
@@ -577,6 +583,10 @@ pub async fn reset_submit(State(st): State<Shared>, ConnectInfo(peer): ConnectIn
     if h.is_empty() || st.db.set_password(u.id, &h, false).is_err() {
         return html_status(StatusCode::INTERNAL_SERVER_ERROR, message("That didn't work", "warning", Some(false), "The server couldn't save it. Ask for a new link.", None));
     }
+    // The link came by email, so the address is theirs (an invite starts unverified).
+    if !u.email_verified && !u.email.is_empty() {
+        let _ = st.db.set_user_email(u.id, &u.email, true);
+    }
     let _ = st.db.delete_web_sessions(u.id, None);
     st.limiter.clear(&format!("user:{}", u.name.to_ascii_lowercase()));
     st.audit(NewAudit {
@@ -584,8 +594,9 @@ pub async fn reset_submit(State(st): State<Shared>, ConnectInfo(peer): ConnectIn
         action: "password_reset".into(),
         user: u.name.clone(),
         ip: crate::client_ip(&headers, peer),
-        detail: "new password chosen with an emailed link".into(),
+        detail: if u.last_login == 0 { "accepted an emailed invite".into() } else { "new password chosen with an emailed link".into() },
         ..Default::default()
     });
-    message("Password changed", "check", Some(true), "Log in with your new password. Two-step verification, if it's on, still applies.", Some(("/login", "Log in"))).into_string().into_response()
+    let (head, text) = if u.last_login == 0 { ("You're all set", "Log in with your username and the password you chose.") } else { ("Password changed", "Log in with your new password. Two-step verification, if it's on, still applies.") };
+    message(head, "check", Some(true), text, Some(("/login", "Log in"))).into_string().into_response()
 }

@@ -199,7 +199,7 @@ mod tests {
     use super::*;
 
     const DEFAULT_DG: i64 = 1;
-    const VIEW: Permissions = Permissions { view: true, chat: true, ..Permissions::NONE };
+    const VIEW: Permissions = Permissions { view: true, ..Permissions::NONE };
     const NO_FILES: Permissions = Permissions { file_transfer: false, tunnel: false, ..Permissions::ALL };
 
     fn who(id: i64, group: i64) -> Who {

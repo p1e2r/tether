@@ -35,6 +35,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/audit", get(audit))
         .route("/api/devices/{id}/strategy", get(device_strategy))
         .route("/api/users/{id}", post(update_user))
+        .route("/api/users/{id}/logout", post(force_logout))
         .route("/api/user-groups", get(user_groups).post(create_user_group))
         .route("/api/user-groups/{id}", get(user_group).post(update_user_group).delete(delete_user_group))
         .route("/api/user-groups/{id}/members", post(user_group_members))
@@ -48,6 +49,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/strategies", get(strategies).post(create_strategy))
         .route("/api/strategies/default", get(default_strategy).post(set_default_strategy))
         .route("/api/strategies/{id}", get(strategy).post(update_strategy).delete(delete_strategy))
+        .route("/api/strategies/{id}/duplicate", post(duplicate_strategy))
         .route("/api/books", get(books).post(create_book))
         .route("/api/books/{id}", get(book).post(rename_book).delete(delete_book))
         .route("/api/books/{id}/entries", get(book).post(put_entry))
@@ -97,7 +99,13 @@ impl FromRequestParts<Shared> for ApiUser {
             return Err(err(StatusCode::UNAUTHORIZED, "send an API token: Authorization: Bearer tth_..."));
         };
         match st.db.check_token(&auth::hash_token(token), TokenKind::Api) {
-            Ok(Some((_, user))) => Ok(ApiUser { user, ip }),
+            Ok(Some((tok, user))) => {
+                let write = !matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD);
+                if !crate::scopes::allows(tok.scopes.as_deref(), parts.uri.path(), write) {
+                    return Err(err(StatusCode::FORBIDDEN, "this token's permissions don't include that"));
+                }
+                Ok(ApiUser { user, ip })
+            }
             Ok(None) => Err(err(StatusCode::UNAUTHORIZED, "invalid, expired or revoked token")),
             Err(e) => Err(err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
         }
@@ -364,11 +372,25 @@ async fn device_strategy(State(st): State<Shared>, u: ApiUser, Path(id): Path<St
 struct UserUpdate {
     /// User group id.
     group: Option<i64>,
+    /// Require two-step verification.
+    require_2fa: Option<bool>,
+}
+
+async fn force_logout(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match actions::force_logout(&st, &u.actor(), id) {
+        Ok(apps) => Json(json!({ "ok": true, "apps_logged_out": apps })).into_response(),
+        Err(m) => refused(m),
+    }
 }
 
 async fn update_user(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<UserUpdate>) -> Response {
     if let Some(g) = b.group {
         if let Err(m) = policy::move_users(&st, &u.actor(), &[id], g) {
+            return refused(m);
+        }
+    }
+    if let Some(on) = b.require_2fa {
+        if let Err(m) = actions::set_require_2fa(&st, &u.actor(), id, on) {
             return refused(m);
         }
     }
@@ -659,7 +681,7 @@ async fn delete_rule(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) 
 }
 
 fn strategy_row_json(r: &crate::store::StrategyRow) -> Value {
-    json!({ "id": r.id, "name": r.name, "settings": policy::strategy_json(&r.body), "created": r.created, "updated": r.updated })
+    json!({ "id": r.id, "name": r.name, "enabled": r.enabled, "settings": policy::strategy_json(&r.body), "created": r.created, "updated": r.updated })
 }
 
 /// A strategy's settings from JSON. Each field is the `Strategy` field of
@@ -679,6 +701,7 @@ fn strategy_from(v: &Value) -> actions::Res<(tether_proto::rendezvous::Strategy,
 struct StrategyBody {
     name: Option<String>,
     settings: Option<Value>,
+    enabled: Option<bool>,
 }
 
 async fn strategies(State(st): State<Shared>, u: ApiUser) -> Response {
@@ -717,10 +740,23 @@ async fn update_strategy(State(st): State<Shared>, u: ApiUser, Path(id): Path<i6
             Some(v) => strategy_from(v)?,
             None => (old.body.clone(), true),
         };
-        policy::update_strategy(&st, &u.actor(), id, b.name.as_deref().unwrap_or(&old.name), &s, keep)
+        if b.name.is_some() || b.settings.is_some() {
+            policy::update_strategy(&st, &u.actor(), id, b.name.as_deref().unwrap_or(&old.name), &s, keep)?;
+        }
+        if let Some(on) = b.enabled {
+            policy::set_strategy_enabled(&st, &u.actor(), id, on)?;
+        }
+        Ok(())
     })();
     match r {
         Ok(()) => strategy(State(st), u, Path(id)).await,
+        Err(m) => refused(m),
+    }
+}
+
+async fn duplicate_strategy(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>) -> Response {
+    match policy::duplicate_strategy(&st, &u.actor(), id) {
+        Ok(n) => strategy(State(st), u, Path(n)).await,
         Err(m) => refused(m),
     }
 }
