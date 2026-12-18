@@ -8,7 +8,8 @@ full feature list and rounds.
 - macOS and Windows builds. Everything so far was built and tested on Linux
   (X11, in a cloud machine). The Mac and Windows code paths compile in theory
   but have never run.
-- Wayland screen capture and input (only X11 was tested).
+- Wayland on a real desktop (GNOME, KDE, sway with a GPU). Only the
+  PipeWire picture and the portal's questions were tried; see round 9.
 - Multiple monitors: the screen picker is built but was only seen with one
   display.
 - Quality presets (Fast, Balanced, Best): built, not tuned on a real network.
@@ -697,8 +698,66 @@ Kept though RustDesk lacks them: the login lockout after wrong passwords
   unpinned, it hides when the mouse moves down the screen. Long menus
   scroll. Follow window focus and display switching on follow aren't
   tested live (the test machine has one display). Not done: relative
-  mouse mode (GPUI has no pointer lock or cursor warp) and displays in
-  separate windows. Block user input is in round 12.
+  mouse mode (GPUI has no pointer lock or cursor warp). Block user input is
+  in round 12.
+- [x] Displays in separate windows (RustDesk's "Show displays as individual
+      windows", Settings › General › Remote windows): a session opens one
+      window per display of the other computer, each its own session.
+      Off by default. Not tried with two real monitors (the test machine's
+      fake monitors aren't listed by the capture library).
+- [x] Clipboard pictures and files, both ways. Pictures go as PNG. Copied
+      files and folders go as a transfer into a temp folder on the other
+      side, which then holds them on its clipboard, up to 2 GiB; needs the
+      clipboard and file transfer permissions and is audited like
+      transfers. Tested on Linux X11 (xclip), where a copied picture only
+      shows up for programs that ask for PNG.
+- [x] Frame rate up to 240 (RustDesk stops at 120; asked for). The custom
+      quality dialog goes 5 to 60, then 75, 90, 120, 144, 165, 200 and 240.
+      A strategy's max_fps in the console replaces the ceiling, higher or
+      lower, from 1 up. Above 60, what you actually get depends on how fast
+      the host can capture and encode and on the network. Wire change: the
+      fps fields are 16-bit now, so upgrade the server and all apps
+      together.
+- [x] Terminal (RustDesk's "Terminal" connection): a shell on the other
+      computer in its own window, on a pseudo terminal, with a permission
+      switch and audit. It runs as the user the host runs as, which is
+      SYSTEM or root under the service. Tested on Linux; the Windows
+      ConPTY path builds but wasn't run.
+- [x] View camera (RustDesk's "View camera"): shows the other computer's
+      camera, with its own permission and accept prompt; a computer with no
+      camera says so. Built on nokhwa (V4L2, Media Foundation,
+      AVFoundation). Not tried on a real camera yet. macOS will ask for
+      camera access the first time.
+- [x] Wayland. The host asks the desktop portal to share the screen, and
+      the mouse and keyboard where the desktop offers RemoteDesktop (GNOME,
+      KDE). The picture comes from PipeWire. The portal's restore token is
+      saved, so the person is asked once where the desktop supports that.
+      On wlroots desktops (sway, Hyprland), which share the screen but not
+      input, input goes through enigo's virtual keyboard and pointer. If
+      the person says no, the other side is told so. Tested: reading a
+      PipeWire video stream (right colours, stride), and the portal session
+      on headless sway up to the start, where sway's portal needs a GPU
+      this test machine doesn't have. Not tested on a real GNOME, KDE or
+      sway desktop, so the RemoteDesktop input path hasn't run. The login
+      screen isn't reachable on Wayland (round 12 has DRM capture).
+- [x] Languages (RustDesk's "Language"): Settings › General › Language,
+      following the system by default, with 15 translations: Indonesian,
+      Spanish, French, German, Brazilian Portuguese, Italian, Dutch, Polish,
+      Russian, Turkish, Vietnamese, Simplified and Traditional Chinese,
+      Japanese and Korean. The translations are machine-quality and need a
+      native speaker's check. Still English: error messages from the
+      connection and some platform messages. Chinese, Japanese and Korean
+      need a system font that has them.
+- [x] Fixes found on the way: the host no longer spins a CPU core at 100%
+      during sessions without a screen (terminal, files), and a refusal
+      over a direct path now reaches the other side instead of showing as
+      a lost connection.
+- [ ] Virtual display: moved to round 12. RustDesk's Windows virtual
+      display needs a signed display driver, which needs a Microsoft
+      hardware dev account and EV certificate; that isn't possible here, so
+      Windows stays without it unless that changes. Linux headless (a
+      virtual X display with a desktop session when no monitor is attached)
+      is the part planned.
 
 ## Known gaps
 

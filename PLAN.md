@@ -114,14 +114,15 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
 - [x] **Round 8, admin and session**: admin roles like RustDesk's, GeoIP
       relay choice, voice call, switch sides, view options, tabs, connection
       notes.
-- [ ] **Round 9, media and platform**: NAT punching, video codecs, file and
-      image clipboard, terminal, camera, virtual display, Wayland, languages.
+- [x] **Round 9, media and platform**: NAT punching, video codecs, file and
+      image clipboard, terminal, camera, Wayland, languages.
       Session menus like RustDesk's: Transfer file and TCP tunnel in the
       actions menu, resolution change, enter OS password, send clipboard as
       keystrokes, take screenshot, custom quality and fps, codec choice in
       the session, custom scale, scroll style, follow remote cursor and
-      window, zoom cursor, keyboard mode, relative mouse, full screen, pin
-      toolbar, all displays in separate windows.
+      window, zoom cursor, keyboard mode, full screen, pin toolbar, all
+      displays in separate windows. Relative mouse isn't possible yet (GPUI
+      has no pointer lock).
 - [ ] **Round 10, client options**: the rest of RustDesk's client settings
       and custom client keys: verification method, numeric one-time
       password, unlock settings with a PIN, trusted devices, ID whitelist,
@@ -142,7 +143,9 @@ view-only) and the GPUI window. macOS and Windows builds are not tested yet.
       permission, which RustDesk doesn't have.
 - [ ] **Round 12, Windows and Linux extras**: request elevation and
       portable elevation, block user input, login screen and UAC capture,
-      remote printer, RDP shortcut, Linux DRM capture for the login screen.
+      remote printer, RDP shortcut, Linux DRM capture for the login screen,
+      Linux headless (virtual display). Windows virtual display needs a
+      signed driver and stays out unless that becomes possible.
 - [ ] **Round 13, UI cleanup and polish**: go through every screen of the
       app, the web console and the web client. Consistent spacing, sizes,
       icons and wording; empty, loading and error states; dialogs and menus
