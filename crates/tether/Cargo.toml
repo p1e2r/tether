@@ -25,6 +25,7 @@ xcap = "0.10"
 nokhwa = { version = "0.10", default-features = false, features = ["input-native", "decoding"] }
 enigo = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+sys-locale = "0.3"
 jpeg-encoder = "0.7"
 # H.264 for the screen, built from OpenH264's source (BSD-2-Clause).
 openh264 = "0.9"
