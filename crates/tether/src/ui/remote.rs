@@ -87,6 +87,9 @@ pub struct Session {
     privacy: bool,
     /// The restart question is showing.
     confirm_restart: bool,
+    /// The OS password dialog is showing: what is typed goes to the other
+    /// computer as keystrokes, then Enter.
+    os_password: bool,
     /// Restart was asked for at this time (the session ending soon after is expected).
     restart_asked: Option<Instant>,
     /// The other computer is restarting: reconnecting since then.
@@ -618,6 +621,32 @@ impl RemoteWindow {
         t.need_pw = None;
     }
 
+    /// Save what the other computer's screen shows now as a PNG in
+    /// Pictures/Tether, and say where.
+    fn screenshot(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get(idx) else { return };
+        let (w, h) = t.size;
+        if w == 0 || h == 0 || t.pixels.len() < w * h * 4 {
+            return;
+        }
+        // The buffer is BGRA (what GPUI draws); PNG wants RGBA.
+        let mut rgba = t.pixels[..w * h * 4].to_vec();
+        for p in rgba.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            p[3] = 255;
+        }
+        let dir = dirs::picture_dir().or_else(dirs::home_dir).unwrap_or_else(|| std::path::PathBuf::from(".")).join("Tether");
+        let name = format!("{} {}.png", crate::recording::stamp(crate::recording::now_unix()), crate::recording::safe_name(&t.target));
+        let path = dir.join(name);
+        let res = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| {
+            image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or_else(|| "bad size".to_string())?.save(&path).map_err(|e| e.to_string())
+        });
+        match res {
+            Ok(()) => self.toast(format!("Screenshot saved to {}", path.display()), cx),
+            Err(e) => self.toast(format!("Couldn't save the screenshot: {e}"), cx),
+        }
+    }
+
     fn toast(&mut self, s: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.toast = Some((s.into(), Instant::now()));
         cx.spawn(async move |this, cx| {
@@ -701,6 +730,7 @@ impl RemoteWindow {
             sound: false,
             privacy: false,
             confirm_restart: false,
+            os_password: false,
             restart_asked: None,
             restarting: None,
             retry_at: None,
@@ -827,6 +857,17 @@ impl RemoteWindow {
     fn submit_password(&mut self, sid: u64, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.iter_mut().find(|t| t.sid == sid) else { return };
         let pw = t.pw_field.update(cx, |f, cx| f.take(cx));
+        if t.os_password {
+            // Type the other computer's own sign-in password, then Enter.
+            t.os_password = false;
+            if !pw.is_empty() && t.connected {
+                t.send(Msg::Text(pw));
+                t.send(Msg::Key { key: Key::Enter, down: true });
+                t.send(Msg::Key { key: Key::Enter, down: false });
+            }
+            cx.notify();
+            return;
+        }
         if pw.is_empty() {
             return;
         }
@@ -1180,9 +1221,10 @@ impl RemoteWindow {
                 cx.notify();
             })));
         }
-        // Ctrl+Alt+Del, lock, log out, restart.
-        if s.kind == SessionKind::Control && (s.perms.input || s.perms.actions) {
-            bar = bar.child(Self::tool("tb-actions", "power", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+        // The actions menu (RustDesk's lightning bolt): other session kinds,
+        // keys, passwords, restart and switching sides.
+        if s.kind == SessionKind::Control {
+            bar = bar.child(Self::tool("tb-actions", "zap", false).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 let Some(s) = this.tabs.get(idx) else { return };
                 let act = |label: &'static str, a: RemoteAction| {
                     MenuItem::new(label, move |this: &mut Self, _, _| {
@@ -1192,16 +1234,62 @@ impl RemoteWindow {
                     })
                 };
                 let mut items = Vec::new();
+                if s.perms.file_transfer {
+                    items.push(MenuItem::new("Transfer file", move |this: &mut Self, _, cx| {
+                        if let Some(t) = this.tabs.get(idx) {
+                            super::open_session(cx, t.target.clone(), t.password.clone(), SessionKind::FileTransfer);
+                        }
+                    }));
+                }
+                if s.perms.tunnel {
+                    items.push(MenuItem::new("TCP tunneling", move |this: &mut Self, _, cx| {
+                        if let Some(t) = this.tabs.get(idx) {
+                            super::open_session(cx, t.target.clone(), t.password.clone(), SessionKind::Tunnel);
+                        }
+                    }));
+                }
+                if s.server_session.is_some() && s.connected {
+                    items.push(MenuItem::new("Note", move |this: &mut Self, window, cx| {
+                        if let Some(t) = this.tabs.get_mut(idx) {
+                            t.note = Some(false);
+                            let f = t.note_field.read(cx).focus.clone();
+                            window.focus(&f, cx);
+                        }
+                    }));
+                }
+                if let Some(last) = items.pop() {
+                    items.push(last.divider());
+                }
                 if s.perms.input {
                     items.push(act("Insert Ctrl + Alt + Del", RemoteAction::CtrlAltDel));
+                    items.push(act("Insert Lock", RemoteAction::LockScreen));
+                    items.push(MenuItem::new("OS password…", move |this: &mut Self, window, cx| {
+                        if let Some(t) = this.tabs.get_mut(idx) {
+                            t.os_password = true;
+                            let f = t.pw_field.read(cx).focus.clone();
+                            window.focus(&f, cx);
+                        }
+                    }));
+                    items.push(MenuItem::new("Send clipboard keystrokes", move |this: &mut Self, _, cx| {
+                        let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+                        if text.is_empty() {
+                            this.toast("The clipboard has no text", cx);
+                        } else if let Some(t) = this.tabs.get(idx) {
+                            t.send(Msg::Text(text));
+                        }
+                    }));
+                } else {
+                    items.push(act("Insert Lock", RemoteAction::LockScreen));
                 }
-                items.push(act("Lock the screen", RemoteAction::LockScreen));
+                if s.image.is_some() {
+                    items.push(MenuItem::new("Take screenshot", move |this: &mut Self, _, cx| this.screenshot(idx, cx)));
+                }
                 if s.perms.actions {
                     if let Some(last) = items.pop() {
                         items.push(last.divider());
                     }
                     items.push(
-                        MenuItem::new("Restart the computer…", move |this: &mut Self, _, _| {
+                        MenuItem::new("Restart remote device…", move |this: &mut Self, _, _| {
                             if let Some(t) = this.tabs.get_mut(idx) {
                                 t.confirm_restart = true;
                             }
@@ -1240,16 +1328,6 @@ impl RemoteWindow {
                 if let Some(t) = this.tabs.get(idx) {
                     super::open_session(cx, t.target.clone(), t.password.clone(), SessionKind::FileTransfer);
                 }
-            })));
-        }
-        if s.server_session.is_some() && s.connected {
-            bar = bar.child(Self::tool("tb-note", "pencil", false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                if let Some(t) = this.tabs.get_mut(idx) {
-                    t.note = Some(false);
-                    let f = t.note_field.read(cx).focus.clone();
-                    window.focus(&f, cx);
-                }
-                cx.notify();
             })));
         }
         bar = bar.child(Self::tool("tb-close", "x", true).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.close_tab(idx, window, cx))));
@@ -1414,6 +1492,32 @@ impl RemoteWindow {
                     .flex()
                     .child(button(t, "note-skip", "Skip", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.save_note(sid, false, window, cx))))
                     .child(button(t, "note-save", "Save", Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.save_note(sid, true, window, cx)))),
+            ));
+        }
+        if s.os_password && s.connected {
+            return Some(dialog(
+                t,
+                "OS password",
+                Some("lock"),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child("The password you use to sign in on the remote computer. It is typed there, followed by Enter, and not saved.")
+                    .child(s.pw_field.clone()),
+                div()
+                    .flex()
+                    .child(button(t, "ospw-cancel", "Cancel", Btn::Text).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if let Some(t) = this.tabs.iter_mut().find(|t| t.sid == sid) {
+                            t.os_password = false;
+                            t.pw_field.update(cx, |f, cx| {
+                                f.take(cx);
+                            });
+                            window.focus(&t.focus, cx);
+                        }
+                        cx.notify();
+                    })))
+                    .child(button(t, "ospw-ok", "OK", Btn::Primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.submit_password(sid, cx)))),
             ));
         }
         if s.confirm_restart && s.connected {
