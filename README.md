@@ -11,6 +11,8 @@
   <a href="https://github.com/p1e2r/tether/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/p1e2r/tether/ci.yml?branch=main&label=CI"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/p1e2r/tether"></a>
   <a href="https://github.com/p1e2r/tether/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/p1e2r/tether?include_prereleases"></a>
+  <a href="https://crates.io/crates/tether-desktop"><img alt="tether-desktop on crates.io" src="https://img.shields.io/crates/v/tether-desktop?label=crates.io%20app"></a>
+  <a href="https://crates.io/crates/tetherd"><img alt="tetherd on crates.io" src="https://img.shields.io/crates/v/tetherd?label=crates.io%20server"></a>
   <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-dea584?logo=rust">
   <img alt="Linux, macOS, Windows" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-6750a4">
   <a href="https://github.com/p1e2r/tether/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/p1e2r/tether?style=social"></a>
