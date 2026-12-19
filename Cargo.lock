@@ -8865,7 +8865,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "tether"
+name = "tether-console"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
+name = "tether-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -8920,15 +8929,6 @@ dependencies = [
  "winresource",
  "x11rb",
  "xcap",
-]
-
-[[package]]
-name = "tether-console"
-version = "0.1.0"
-dependencies = [
- "js-sys",
- "wasm-bindgen",
- "web-sys",
 ]
 
 [[package]]

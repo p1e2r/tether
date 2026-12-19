@@ -1,10 +1,19 @@
 [package]
-name = "tether"
+# "tether" is taken on crates.io; the program is still called tether.
+name = "tether-desktop"
 description = "Tether desktop app: share this screen or control another computer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["remote-desktop", "remote-access", "screen-sharing", "gpui", "remote-control"]
+categories = ["gui", "network-programming"]
 build = "build.rs"
+
+[[bin]]
+name = "tether"
+path = "src/main.rs"
 
 [dependencies]
 tether-proto.workspace = true

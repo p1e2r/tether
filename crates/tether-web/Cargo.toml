@@ -4,13 +4,17 @@ description = "Tether's web client: controls a computer from a browser (WebAssem
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["remote-desktop", "webassembly", "web-client"]
+categories = ["wasm", "web-programming"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # The protocol without its async network transports.
-tether-proto = { path = "../tether-proto", default-features = false }
+tether-proto = { path = "../tether-proto", version = "0.1.0", default-features = false }
 anyhow.workspace = true
 hex.workspace = true
 
