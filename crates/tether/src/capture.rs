@@ -335,12 +335,7 @@ impl Coder {
             }
         } else if codec == VideoCodec::Jpeg && !rects.is_empty() {
             self.h264 = None;
-            let tiles: Vec<Tile> = rects
-                .into_iter()
-                .filter_map(|(x, y, rw, rh)| {
-                    encode_rect(&img, x, y, rw, rh, quality).map(|jpeg| Tile { x: x as u16, y: y as u16, w: rw as u16, h: rh as u16, jpeg })
-                })
-                .collect();
+            let tiles = encode_tiles(&img, frame_rects(rects, full), quality);
             self.seq = self.seq.wrapping_add(1);
             ctl.in_flight.fetch_add(1, Ordering::AcqRel);
             let msg = Msg::Frame { seq: self.seq, display: idx as u8, width: w, height: h, full, tiles };
@@ -390,19 +385,61 @@ fn changed_rects(a: &image::RgbaImage, b: &image::RgbaImage) -> Vec<(u32, u32, u
     out
 }
 
+/// The rectangles to code. A full frame is cut into one horizontal band per
+/// core (whole 16-row JPEG blocks), so all cores code it at once; every
+/// viewer already draws a frame from many tiles.
+fn frame_rects(rects: Vec<(u32, u32, u32, u32)>, full: bool) -> Vec<(u32, u32, u32, u32)> {
+    let [(x, y, w, h)] = rects[..] else { return rects };
+    let cores = rayon::current_num_threads().clamp(1, 8) as u32;
+    if !full || cores == 1 || h < 32 * cores {
+        return rects;
+    }
+    let band = h.div_ceil(cores).next_multiple_of(16);
+    (0..h).step_by(band as usize).map(|by| (x, y + by, w, band.min(h - by))).collect()
+}
+
+/// The tiles of one frame against the previous picture (`None`: a full
+/// frame), and whether it is full.
+#[cfg(test)]
+pub(crate) fn jpeg_frame(prev: Option<&image::RgbaImage>, img: &image::RgbaImage, quality: u8) -> (Vec<Tile>, bool) {
+    let (w, h) = img.dimensions();
+    let full = prev.is_none_or(|p| p.dimensions() != (w, h));
+    let rects = if full { vec![(0, 0, w, h)] } else { changed_rects(prev.unwrap(), img) };
+    (encode_tiles(img, frame_rects(rects, full), quality), full)
+}
+
+/// JPEG tiles for the changed rectangles of `img`.
+pub(crate) fn encode_tiles(img: &image::RgbaImage, rects: Vec<(u32, u32, u32, u32)>, quality: u8) -> Vec<Tile> {
+    use rayon::prelude::*;
+    rects
+        .into_par_iter()
+        .filter_map(|(x, y, rw, rh)| {
+            encode_rect(img, x, y, rw, rh, quality).map(|jpeg| Tile { x: x as u16, y: y as u16, w: rw as u16, h: rh as u16, jpeg })
+        })
+        .collect()
+}
+
 fn encode_rect(img: &image::RgbaImage, x: u32, y: u32, w: u32, h: u32, quality: u8) -> Option<Vec<u8>> {
     let iw = img.width() as usize;
     let raw = img.as_raw();
-    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-    for row in y..y + h {
-        let s = (row as usize * iw + x as usize) * 4;
-        for px in raw[s..s + w as usize * 4].chunks_exact(4) {
-            rgb.extend_from_slice(&px[..3]);
+    // The encoder reads RGBA as it is (alpha ignored): full-width rows are
+    // already one block of memory; otherwise copy whole rows, not pixels.
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    let copied;
+    let pixels: &[u8] = if x == 0 && w == iw {
+        &raw[y * iw * 4..(y + h) * iw * 4]
+    } else {
+        let mut v = Vec::with_capacity(w * h * 4);
+        for row in y..y + h {
+            let s = (row * iw + x) * 4;
+            v.extend_from_slice(&raw[s..s + w * 4]);
         }
-    }
-    let mut buf = Vec::with_capacity(rgb.len() / 8);
+        copied = v;
+        &copied
+    };
+    let mut buf = Vec::with_capacity(pixels.len() / 16);
     let enc = jpeg_encoder::Encoder::new(&mut buf, quality);
-    match enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb) {
+    match enc.encode(pixels, w as u16, h as u16, jpeg_encoder::ColorType::Rgba) {
         Ok(()) => Some(buf),
         Err(e) => {
             warn!("jpeg encode: {e}");
@@ -435,5 +472,65 @@ mod tests {
         let j = encode_rect(&b, 0, 0, 128, 64, 70).unwrap();
         let d = image::load_from_memory_with_format(&j, image::ImageFormat::Jpeg).unwrap();
         assert_eq!((d.width(), d.height()), (128, 64));
+    }
+
+    /// A desktop-like picture: a real screenshot from TETHER_BENCH_IMAGE
+    /// tiled to fill the screen, or else flat panels, text-like strokes and a
+    /// noisy "photo".
+    fn bench_screen(w: u32, h: u32) -> image::RgbaImage {
+        if let Some(src) = std::env::var_os("TETHER_BENCH_IMAGE").and_then(|p| image::open(p).ok()).map(|i| i.to_rgba8()) {
+            return image::RgbaImage::from_fn(w, h, |x, y| *src.get_pixel(x % src.width(), y % src.height()));
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        image::RgbaImage::from_fn(w, h, |x, y| {
+            let panel = ((x / 320) + (y / 180)) % 3;
+            let base = [240 - panel as u8 * 30, 244 - panel as u8 * 20, 248, 255];
+            if x > w * 2 / 3 && y > h / 2 {
+                let n = rnd() as u8;
+                image::Rgba([n, n / 2 + (x as u8 / 4), 255 - n / 3, 255])
+            } else if (y % 18) < 11 && (x % 9) < 5 && (x / 4 + y / 3) % 7 != 0 {
+                image::Rgba([30, 30, 40, 255])
+            } else {
+                image::Rgba(base)
+            }
+        })
+    }
+
+    /// Times host-side frame coding and viewer-side decoding:
+    /// `cargo test --release -p tether-desktop bench_frames -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_frames() {
+        let (w, h) = (1920, 1080);
+        let a = bench_screen(w, h);
+        let mut b = a.clone();
+        // A window that changed: 400x300 near the top left.
+        for y in 100..400 {
+            for x in 200..600 {
+                b.put_pixel(x, y, image::Rgba([(x % 255) as u8, (y % 255) as u8, 90, 255]));
+            }
+        }
+        let runs = 20;
+        let time = |f: &mut dyn FnMut() -> usize| {
+            f();
+            let t = Instant::now();
+            let mut bytes = 0;
+            for _ in 0..runs {
+                bytes = f();
+            }
+            (t.elapsed().as_secs_f64() * 1000.0 / runs as f64, bytes)
+        };
+        let (full_ms, full_bytes) = time(&mut || jpeg_frame(None, &a, 70).0.iter().map(|t| t.jpeg.len()).sum());
+        let (part_ms, part_bytes) = time(&mut || jpeg_frame(Some(&a), &b, 70).0.iter().map(|t| t.jpeg.len()).sum());
+        let (same_ms, _) = time(&mut || changed_rects(&a, &a).len());
+        let tiles = jpeg_frame(None, &a, 70).0;
+        let (dec_ms, _) = time(&mut || crate::controller::decode_tiles(tiles.clone()).len());
+        println!("BENCH {w}x{h}: full frame {full_ms:.1} ms ({full_bytes} bytes), changed window {part_ms:.2} ms ({part_bytes} bytes), unchanged diff {same_ms:.2} ms, viewer decode full {dec_ms:.1} ms");
     }
 }

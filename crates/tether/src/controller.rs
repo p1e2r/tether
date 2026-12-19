@@ -854,9 +854,10 @@ fn trust(core: &CoreRef, label: &str, key: &[u8]) -> (String, bool) {
 /// Largest screen side we accept from a host (16K is above any real display).
 const MAX_SIDE: u32 = 16384;
 
-fn decode_tiles(tiles: Vec<tether_proto::msg::Tile>) -> Vec<Patch> {
+pub(crate) fn decode_tiles(tiles: Vec<tether_proto::msg::Tile>) -> Vec<Patch> {
+    use rayon::prelude::*;
     tiles
-        .into_iter()
+        .into_par_iter()
         .filter_map(|t| {
             let img = image::load_from_memory_with_format(&t.jpeg, image::ImageFormat::Jpeg).ok()?.to_rgba8();
             Some(Patch { x: t.x as usize, y: t.y as usize, w: img.width() as usize, h: img.height() as usize, rgba: img.into_raw() })
