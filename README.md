@@ -120,6 +120,19 @@ Releases are on the [Releases page](https://github.com/p1e2r/tether/releases):
 
 `SHA256SUMS.txt` lists a checksum for every file.
 
+With Rust installed, both can also come from [crates.io](https://crates.io)
+(the app's crate is named `tether-desktop`, because `tether` was taken; the
+program is still `tether`):
+
+```sh
+cargo install tether-desktop   # the app (Linux needs the build packages under "Build the app")
+cargo install tetherd          # the server
+```
+
+The server built this way has no web client files; take the `web` folder from
+the `tetherd-<version>-linux-x86_64.tar.gz` release file, or build it with
+`cargo xtask web <folder>`, and point `TETHER_WEB_DIR` at it.
+
 ## Run the server
 
 ```sh
@@ -635,7 +648,7 @@ Errors come back as `{"error": "..."}` with a 4xx status.
 Needs a recent stable Rust (tested with 1.100; `rustup update stable`).
 
 ```sh
-cargo build --release -p tether
+cargo build --release -p tether-desktop
 ./target/release/tether
 ```
 
@@ -829,6 +842,10 @@ server stores.
 3. The Release workflow builds every file, publishes the GitHub Release and
    pushes `ghcr.io/p1e2r/tetherd:<version>` and `:latest` (only the parts you
    ticked when run by hand).
+4. With a GitHub release, it also publishes the crates to crates.io when the
+   repository has a `CARGO_REGISTRY_TOKEN` secret (a crates.io API token with
+   the publish-new and publish-update scopes). Without the secret that step
+   does nothing.
 
 ## Contributing
 

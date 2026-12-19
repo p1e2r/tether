@@ -4,6 +4,10 @@ description = "Wire protocol, crypto and transport shared by the Tether client a
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["remote-desktop", "protocol", "noise", "encryption"]
+categories = ["network-programming", "cryptography"]
 
 [features]
 default = ["net"]

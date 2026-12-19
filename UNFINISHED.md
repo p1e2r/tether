@@ -775,7 +775,7 @@ Tested here (Linux, X11 under Xvfb, local server):
   recycle bin, tag colours, passwords) and device edits: server tests and the
   console pages.
 - Block user input on X11: the physical mouse and keyboard switch off and
-  back on (an ignored test, `DISPLAY=:99 cargo test -p tether blocks_and_unblocks -- --ignored`).
+  back on (an ignored test, `DISPLAY=:99 cargo test -p tether-desktop blocks_and_unblocks -- --ignored`).
 - Linux headless: with no desktop, a wrong Linux password is refused, the
   right one starts Xvfb and the account's desktop (openbox here) as that
   account, and the session shows it. The login screen part (following the X

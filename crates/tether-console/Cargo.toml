@@ -4,6 +4,10 @@ description = "The web console's few behaviours in the browser (WebAssembly): as
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["remote-desktop", "webassembly", "admin-console"]
+categories = ["wasm", "web-programming"]
 
 [lib]
 crate-type = ["cdylib"]
