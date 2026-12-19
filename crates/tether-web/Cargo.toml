@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # The protocol without its async network transports.
-tether-proto = { path = "../tether-proto", version = "0.1.0", default-features = false }
+tether-proto = { path = "../tether-proto", version = "0.1.1", default-features = false }
 anyhow.workspace = true
 hex.workspace = true
 
