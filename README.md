@@ -811,8 +811,10 @@ accepts the project. Free code signing provided by
 
 Privacy: this program will not transfer any information to other networked
 systems unless specifically requested by the user or the person installing or
-operating it. Tether only talks to the server you set in Settings › Network and
-to the computers you connect to.
+operating it. Tether talks to the server you set in Settings › Network, to the
+computers you connect to, and to GitHub to check for updates (which you can turn
+off). The full [privacy policy](PRIVACY.md) lists every connection and what the
+server stores.
 
 ## Making a release
 
