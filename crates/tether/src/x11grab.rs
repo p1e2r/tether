@@ -139,18 +139,37 @@ impl Drop for Grab {
 
 /// BGRX (the X server's 24/32-bit layout on little-endian) to RGBA.
 fn to_rgba(bgrx: &[u8], w: u32, h: u32) -> image::RgbaImage {
+    use rayon::prelude::*;
     let mut out = vec![0u8; bgrx.len()];
-    for (d, s) in out.chunks_exact_mut(4).zip(bgrx.chunks_exact(4)) {
-        d[0] = s[2];
-        d[1] = s[1];
-        d[2] = s[0];
-        d[3] = 255;
-    }
+    // A pixel at a time: B G R X, read as one little-endian word, byte
+    // swapped is X R G B; shifted down it is R G B in the low bytes, and
+    // alpha goes on top. Rows in parallel, in blocks of 64 rows.
+    let block = (w as usize * 4 * 64).max(4);
+    out.par_chunks_mut(block).zip(bgrx.par_chunks(block)).for_each(|(d, s)| {
+        for (d, s) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
+            let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            d.copy_from_slice(&((v.swap_bytes() >> 8) | 0xff00_0000).to_le_bytes());
+        }
+    });
     image::RgbaImage::from_raw(w, h, out).expect("w*h*4 bytes")
 }
 
 #[cfg(test)]
 mod tests {
+    /// `cargo test --release -p tether-desktop bench_swap -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_swap() {
+        let (w, h) = (1920u32, 1080u32);
+        let data: Vec<u8> = (0..w * h * 4).map(|i| (i * 7) as u8).collect();
+        let _ = super::to_rgba(&data, w, h);
+        let t = std::time::Instant::now();
+        for _ in 0..50 {
+            std::hint::black_box(super::to_rgba(std::hint::black_box(&data), w, h));
+        }
+        println!("BENCH swap {w}x{h}: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0 / 50.0);
+    }
+
     #[test]
     fn swaps_channels() {
         let img = super::to_rgba(&[1, 2, 3, 0, 4, 5, 6, 9], 2, 1);

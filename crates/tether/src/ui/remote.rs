@@ -345,11 +345,10 @@ impl Session {
                         let src = &p.rgba[row * p.w * 4..(row + 1) * p.w * 4];
                         let off = ((p.y + row) * w + p.x) * 4;
                         let dst = &mut self.pixels[off..off + p.w * 4];
+                        // RGBA to BGRA a pixel at a time (see x11grab's to_rgba).
                         for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                            d[0] = s[2];
-                            d[1] = s[1];
-                            d[2] = s[0];
-                            d[3] = 255;
+                            let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                            d.copy_from_slice(&((v.swap_bytes() >> 8) | 0xff00_0000).to_le_bytes());
                         }
                     }
                 }

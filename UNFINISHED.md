@@ -857,6 +857,43 @@ Not done or not measured:
 - Frame latency and bandwidth per codec weren't measured on a real network.
 - App start time and memory weren't compared (no earlier numbers).
 
+## 0.1.2, speed
+
+Measured here (Linux x86_64, 4 cores, release build, 1920x1080, quality
+70). "Screenshot" is tether's own login screen tiled to fill the picture;
+"busy" is a synthetic desktop with text and a noisy photo. Benchmarks:
+`cargo test --release -p tether-desktop bench_ -- --ignored --nocapture`
+(`TETHER_BENCH_IMAGE=<png>` for a real picture).
+
+| What | Before | After |
+| --- | --- | --- |
+| Host: code a full frame, screenshot | 16-19 ms | 3.3-3.7 ms |
+| Host: code a full frame, busy | 25-28 ms | 6 ms |
+| Host: code a changed 400x300 window | 2.2 ms | 1.2 ms |
+| Host: X11 colour swap of a frame | 2.2 ms | 1.0 ms |
+| Host: picture to H.264 input (YUV) | 6.0 ms | 2.0 ms |
+| Viewer: decode a full frame, screenshot | 5.5 ms | 1.8 ms |
+| Viewer: decode a full frame, busy | 13-17 ms | 5.3 ms |
+| Viewer: H.264 output to picture | 6.7 ms | 2.1 ms |
+
+- JPEG: the encoder's SIMD (AVX2, picked at run time; plain code on CPUs
+  without it and on ARM), and it reads the picture's RGBA as it is instead
+  of a copied RGB picture. On one core a full screenshot frame is
+  11.3-11.8 ms (was 16-19), so that is about a third less work.
+- All cores: a full frame is cut into one band per core (up to 8, in whole
+  16-row blocks) and the bands are coded at once; changed tiles are coded
+  and decoded in parallel; the colour conversions run by rows. Frames are
+  about 2% bigger for the extra band headers. Every viewer (app, web
+  client, recordings) already drew frames from many tiles, so the protocol
+  is the same.
+- The colour swaps (X11 capture, the viewer's drawing) work on whole
+  pixels at a time. A test checks the YUV conversions give the same bytes
+  as before.
+
+Not measured: Windows and macOS (never run here), Apple silicon (no AVX2,
+so only the parallel part applies), a real network, and the GPU side of
+drawing in the viewer.
+
 ## Known gaps
 
 - The Docker image isn't published to a registry yet; `docker compose up

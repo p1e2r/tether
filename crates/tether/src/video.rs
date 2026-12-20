@@ -16,6 +16,7 @@ pub struct Yuv {
 
 impl Yuv {
     pub fn from_rgba(rgba: &[u8], w: usize, h: usize) -> Yuv {
+        use rayon::prelude::*;
         let (w2, h2) = ((w + 1) & !1, (h + 1) & !1);
         let (cw, ch) = (w2 / 2, h2 / 2);
         let stride = w * 4;
@@ -23,10 +24,10 @@ impl Yuv {
             let o = y.min(h - 1) * stride + x.min(w - 1) * 4;
             (rgba[o] as i32, rgba[o + 1] as i32, rgba[o + 2] as i32)
         };
+        // Rows on all cores; the same sums as one at a time.
         let mut y = vec![0u8; w2 * h2];
-        for row in 0..h2 {
+        y.par_chunks_mut(w2).enumerate().for_each(|(row, dst)| {
             let src = &rgba[row.min(h - 1) * stride..][..stride];
-            let dst = &mut y[row * w2..(row + 1) * w2];
             for (p, out) in src.chunks_exact(4).zip(dst.iter_mut()) {
                 let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
                 *out = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
@@ -34,20 +35,20 @@ impl Yuv {
             if w2 > w {
                 dst[w2 - 1] = dst[w - 1];
             }
-        }
+        });
         let mut u = vec![0u8; cw * ch];
         let mut v = vec![0u8; cw * ch];
-        for cy in 0..ch {
+        u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw)).enumerate().for_each(|(cy, (ur, vr))| {
             for cx in 0..cw {
                 let (x, yy) = (cx * 2, cy * 2);
                 let ps = [px(x, yy), px(x + 1, yy), px(x, yy + 1), px(x + 1, yy + 1)];
                 let r = ps.iter().map(|p| p.0).sum::<i32>() >> 2;
                 let g = ps.iter().map(|p| p.1).sum::<i32>() >> 2;
                 let b = ps.iter().map(|p| p.2).sum::<i32>() >> 2;
-                u[cy * cw + cx] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
-                v[cy * cw + cx] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
+                ur[cx] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
+                vr[cx] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
             }
-        }
+        });
         Yuv { w: w2, h: h2, y, u, v }
     }
 }
@@ -59,12 +60,13 @@ fn clamp(x: i32) -> u8 {
 /// The top-left `w` x `h` of I420 planes (with their strides) as tightly
 /// packed RGBA.
 pub fn yuv_to_rgba(w: usize, h: usize, y: (&[u8], usize), u: (&[u8], usize), v: (&[u8], usize)) -> Vec<u8> {
+    use rayon::prelude::*;
     let mut out = vec![0u8; w * h * 4];
-    for row in 0..h {
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(row, dst)| {
         let yr = &y.0[row * y.1..];
         let ur = &u.0[(row / 2) * u.1..];
         let vr = &v.0[(row / 2) * v.1..];
-        for (col, px) in out[row * w * 4..(row + 1) * w * 4].chunks_exact_mut(4).enumerate() {
+        for (col, px) in dst.chunks_exact_mut(4).enumerate() {
             let c = 298 * (yr[col] as i32 - 16);
             let d = ur[col / 2] as i32 - 128;
             let e = vr[col / 2] as i32 - 128;
@@ -73,7 +75,7 @@ pub fn yuv_to_rgba(w: usize, h: usize, y: (&[u8], usize), u: (&[u8], usize), v: 
             px[2] = clamp((c + 516 * d + 128) >> 8);
             px[3] = 255;
         }
-    }
+    });
     out
 }
 
@@ -165,6 +167,100 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The conversions one row at a time, as before they ran on all cores.
+    struct Reference;
+    impl Reference {
+    fn reference_from_rgba(rgba: &[u8], w: usize, h: usize) -> Yuv {
+        let (w2, h2) = ((w + 1) & !1, (h + 1) & !1);
+        let (cw, ch) = (w2 / 2, h2 / 2);
+        let stride = w * 4;
+        let px = |x: usize, y: usize| {
+            let o = y.min(h - 1) * stride + x.min(w - 1) * 4;
+            (rgba[o] as i32, rgba[o + 1] as i32, rgba[o + 2] as i32)
+        };
+        let mut y = vec![0u8; w2 * h2];
+        for row in 0..h2 {
+            let src = &rgba[row.min(h - 1) * stride..][..stride];
+            let dst = &mut y[row * w2..(row + 1) * w2];
+            for (p, out) in src.chunks_exact(4).zip(dst.iter_mut()) {
+                let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                *out = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+            }
+            if w2 > w {
+                dst[w2 - 1] = dst[w - 1];
+            }
+        }
+        let mut u = vec![0u8; cw * ch];
+        let mut v = vec![0u8; cw * ch];
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let (x, yy) = (cx * 2, cy * 2);
+                let ps = [px(x, yy), px(x + 1, yy), px(x, yy + 1), px(x + 1, yy + 1)];
+                let r = ps.iter().map(|p| p.0).sum::<i32>() >> 2;
+                let g = ps.iter().map(|p| p.1).sum::<i32>() >> 2;
+                let b = ps.iter().map(|p| p.2).sum::<i32>() >> 2;
+                u[cy * cw + cx] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
+                v[cy * cw + cx] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
+            }
+        }
+        Yuv { w: w2, h: h2, y, u, v }
+    }
+    }
+fn reference_yuv_to_rgba(w: usize, h: usize, y: (&[u8], usize), u: (&[u8], usize), v: (&[u8], usize)) -> Vec<u8> {
+    let mut out = vec![0u8; w * h * 4];
+    for row in 0..h {
+        let yr = &y.0[row * y.1..];
+        let ur = &u.0[(row / 2) * u.1..];
+        let vr = &v.0[(row / 2) * v.1..];
+        for (col, px) in out[row * w * 4..(row + 1) * w * 4].chunks_exact_mut(4).enumerate() {
+            let c = 298 * (yr[col] as i32 - 16);
+            let d = ur[col / 2] as i32 - 128;
+            let e = vr[col / 2] as i32 - 128;
+            px[0] = clamp((c + 409 * e + 128) >> 8);
+            px[1] = clamp((c - 100 * d - 208 * e + 128) >> 8);
+            px[2] = clamp((c + 516 * d + 128) >> 8);
+            px[3] = 255;
+        }
+    }
+    out
+}
+
+    #[test]
+    fn same_as_one_row_at_a_time() {
+        for (w, h) in [(37, 23), (64, 48), (1, 1), (321, 200)] {
+            let p = picture(w, h, 2);
+            let (a, b) = (Yuv::from_rgba(&p, w, h), Reference::reference_from_rgba(&p, w, h));
+            assert_eq!((a.y.clone(), a.u.clone(), a.v.clone()), (b.y, b.u, b.v), "{w}x{h}");
+            let (cs, ys) = (a.w / 2, a.w);
+            assert_eq!(
+                yuv_to_rgba(w, h, (&a.y, ys), (&a.u, cs), (&a.v, cs)),
+                reference_yuv_to_rgba(w, h, (&a.y, ys), (&a.u, cs), (&a.v, cs)),
+                "{w}x{h}"
+            );
+        }
+    }
+
+    /// `cargo test --release -p tether-desktop bench_yuv -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_yuv() {
+        let (w, h) = (1920, 1080);
+        let p = picture(w, h, 3);
+        let runs = 30;
+        let t = std::time::Instant::now();
+        let mut yuv = Yuv::from_rgba(&p, w, h);
+        for _ in 0..runs {
+            yuv = Yuv::from_rgba(std::hint::black_box(&p), w, h);
+        }
+        let to = t.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..runs {
+            std::hint::black_box(yuv_to_rgba(w, h, (&yuv.y, yuv.w), (&yuv.u, yuv.w / 2), (&yuv.v, yuv.w / 2)));
+        }
+        let back = t.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+        println!("BENCH yuv {w}x{h}: rgba->yuv {to:.2} ms, yuv->rgba {back:.2} ms");
+    }
 
     fn picture(w: usize, h: usize, t: usize) -> Vec<u8> {
         let mut p = vec![0u8; w * h * 4];
