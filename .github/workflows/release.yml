@@ -81,6 +81,8 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked -p tether-desktop -p tetherd
       - name: Web client
         run: cargo xtask web "$PWD/target/web"
@@ -112,6 +114,7 @@ jobs:
           rm appimagetool
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: linux
           path: dist/*
 
@@ -136,6 +139,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked -p tether-desktop --target ${{ matrix.target }}
       - name: Package Tether.app
         run: |
@@ -153,6 +157,7 @@ jobs:
           rm -rf dmg
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: macos-${{ matrix.arch }}
           path: dist/*
 
@@ -166,6 +171,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked -p tether-desktop
       - name: Check the version resource
         shell: pwsh
@@ -207,6 +214,7 @@ jobs:
           Compress-Archive -Path $zip -DestinationPath "dist\$zip.zip"
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: windows
           path: dist/*
 
@@ -326,6 +334,8 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - if: steps.token.outputs.go == 'true'
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Publish
         if: steps.token.outputs.go == 'true'
         # In dependency order (tether-proto first); each crate is built from

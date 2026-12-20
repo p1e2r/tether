@@ -37,6 +37,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
 
@@ -49,12 +51,15 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p tether-web --locked
       - run: cargo xtask web "$PWD/target/web"
         env:
           CARGO_LOCKED: --locked
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: web-client
           path: target/web/*
 
@@ -65,6 +70,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
+        env:
+          # No build record artifact for every run.
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
           push: false

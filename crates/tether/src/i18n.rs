@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     fmt::Display,
     sync::{
-        LazyLock,
+        OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -66,9 +66,13 @@ pub const LANGS: &[Lang] = &[
     Lang { code: "ko", name: "한국어", table: ko::T },
 ];
 
-/// One lookup map per language, built the first time it's needed.
-static MAPS: LazyLock<Vec<HashMap<&'static str, &'static str>>> =
-    LazyLock::new(|| LANGS.iter().map(|l| l.table.iter().copied().collect()).collect());
+/// One lookup map per language, each built the first time that language is
+/// used (so only the language in use is in memory).
+static MAPS: [OnceLock<HashMap<&'static str, &'static str>>; LANGS.len()] = [const { OnceLock::new() }; LANGS.len()];
+
+fn map(i: usize) -> &'static HashMap<&'static str, &'static str> {
+    MAPS[i].get_or_init(|| LANGS[i].table.iter().copied().collect())
+}
 
 /// The language in use, as an index into `LANGS`.
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -109,7 +113,7 @@ pub fn tr(s: &str) -> &str {
     if i == 0 {
         return s;
     }
-    match MAPS[i].get(s) {
+    match map(i).get(s) {
         Some(t) => t,
         None => s,
     }

@@ -32,8 +32,11 @@ bytes = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [profile.release]
-lto = "thin"
-codegen-units = 4
+# Whole-program optimization in one unit: the app is about a sixth smaller
+# (and less of it in memory) than with thin LTO in 4 units, at the cost of a
+# longer release build.
+lto = "fat"
+codegen-units = 1
 strip = true
 opt-level = 3
 
