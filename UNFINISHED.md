@@ -894,6 +894,40 @@ Not measured: Windows and macOS (never run here), Apple silicon (no AVX2,
 so only the parallel part applies), a real network, and the GPU side of
 drawing in the viewer.
 
+## Size and memory
+
+Measured here (Linux x86_64, release builds; memory with the app on its
+home screen in a virtual X display).
+
+| What | Before | After |
+| --- | --- | --- |
+| Desktop app (`tether`) | 75.5 MB | 47.5 MB |
+| Server (`tetherd`) | 14.4 MB | 12.4 MB |
+| App code in memory | 35 MB | 30 MB |
+| Server memory, idle | 11.5 MB | 10.7 MB |
+| CI build files kept | 90 days (about 7.5 GB) | 7 days |
+
+- Icons: the app no longer carries the 15 MB Material Symbols font. build.rs
+  draws the 139 symbols the app and the kit use (assets/symbols.txt) to SVG,
+  outline and filled, and only those go in. A test checks that every icon the
+  app and the kit's icon list ask for is there and is what the font draws; a
+  symbol that's missing (after a kit upgrade, say) draws as the help symbol
+  and is named in the log.
+- Release builds use whole-program optimization in one unit (`lto = "fat"`,
+  `codegen-units = 1`): about 10 MB off the app and 2 MB off the server. The
+  release build takes longer (about 12 minutes for the app here, was about
+  5) and needs about 4.5 GB of memory for the last step. Coding a full frame
+  is about a tenth slower (3.8-4.5 ms, was 3.4-3.6 ms, screenshot); changed
+  windows and decoding are the same within the noise.
+- Translations: only the language in use is loaded.
+- CI: build files (the release packages, the web client) are kept 7 days,
+  not 90; only main saves Rust build caches (pull requests use main's), and
+  the server image check no longer uploads a build record every run.
+
+Not changed: the server was already small (no frame copies in the relay,
+one previous frame on the host). Most of the app's memory on a real
+computer is the graphics driver and the system libraries, not tether.
+
 ## Known gaps
 
 - The Docker image isn't published to a registry yet; `docker compose up

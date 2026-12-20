@@ -109,6 +109,23 @@ pub fn path(name: &str, filled: bool) -> String {
     maps[filled as usize].get(name).cloned().unwrap_or_else(|| format!("icons/{name}.svg"))
 }
 
+mod built_in {
+    include!(concat!(env!("OUT_DIR"), "/symbols.rs"));
+}
+
+/// The SVG of a Material Symbol asset path, if build.rs drew it (the symbols
+/// in assets/symbols.txt, Rounded, outline and filled). The font itself isn't
+/// built in.
+pub fn built_in(path: &str) -> Option<&'static str> {
+    let all = built_in::RENDERED;
+    all.binary_search_by_key(&path, |(p, _)| *p).ok().map(|i| all[i].1)
+}
+
+/// Every built-in Material Symbol asset path.
+pub fn built_in_paths() -> impl Iterator<Item = &'static str> {
+    built_in::RENDERED.iter().map(|(p, _)| *p)
+}
+
 pub const ICONS: &[(&str, &[u8])] = &[
     ("icons/arrow-down-up.svg", include_bytes!("../../assets/icons/arrow-down-up.svg")),
     ("icons/arrow-left.svg", include_bytes!("../../assets/icons/arrow-left.svg")),
@@ -180,28 +197,31 @@ mod tests {
         }
     }
 
-    /// Only the Rounded font is built in: every symbol the app and the kit
-    /// draw must load from it (none from the other styles' fonts or the
-    /// SVG-only set).
+    /// The font isn't built in, only the SVGs build.rs drew from it: every
+    /// symbol the app and the kit draw must be among them, and each must be
+    /// what the font draws.
     #[test]
-    fn every_symbol_loads() {
-        use gpui::AssetSource;
-        use gpui_kit_material::icons::{Assets, IconName, Style};
-        let assets = Assets::new();
+    fn every_symbol_is_built_in() {
+        use gpui_kit_material::icons::{IconName, Style, SymbolIcon};
         let mut paths: Vec<String> = Vec::new();
         for (n, _) in super::SYMBOLS {
             for fill in [false, true] {
                 paths.push(super::path(n, fill));
             }
         }
-        // kit_icon's fallback.
+        // kit_icon's fallback, and the one drawn for a missing symbol.
         paths.push(gpui_kit_material::icons::Symbol::named("help").unwrap().icon().style(Style::Rounded).asset_path());
         for name in IconName::ALL {
-            paths.push(name.symbol().icon().style(Style::Rounded).asset_path());
+            for fill in [false, true] {
+                paths.push(name.symbol().icon().style(Style::Rounded).filled(fill).asset_path());
+            }
         }
-        for p in paths {
-            let got = assets.load(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
-            assert!(got.is_some_and(|b| !b.is_empty()), "{p} is empty");
+        for p in &paths {
+            assert!(super::built_in(p).is_some(), "{p} isn't built in: add its name to assets/symbols.txt");
+        }
+        for p in super::built_in_paths() {
+            let want = SymbolIcon::from_asset_path(p).unwrap().to_svg().unwrap();
+            assert_eq!(super::built_in(p), Some(want.as_str()), "{p}");
         }
     }
 }

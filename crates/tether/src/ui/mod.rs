@@ -29,15 +29,37 @@ use gpui::{App, AppContext, AssetSource, Bounds, Global, SharedString, TitlebarO
 use std::borrow::Cow;
 use tether_proto::msg::SessionKind;
 
-/// The app's own SVG icons (the fallback behind Material Symbols).
+/// The icons: Material Symbols drawn to SVG at build time (see build.rs), and
+/// the app's own SVGs behind them.
 struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        if path.starts_with("material-symbols/") {
+            if let Some(svg) = icons::built_in(path) {
+                return Ok(Some(Cow::Borrowed(svg.as_bytes())));
+            }
+            // A symbol missing from assets/symbols.txt (a kit upgrade, say):
+            // draw the help symbol rather than nothing, and say which.
+            static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut warned = WARNED.lock().unwrap();
+            if !warned.iter().any(|p| p == path) {
+                tracing::warn!("icon {path} isn't built in; add it to crates/tether/assets/symbols.txt");
+                warned.push(path.to_string());
+            }
+            let help = gpui_kit_material::icons::Symbol::named("help").expect("help symbol").icon().style(gpui_kit_material::icons::Style::Rounded).asset_path();
+            return Ok(icons::built_in(&help).map(|svg| Cow::Borrowed(svg.as_bytes())));
+        }
         Ok(icons::ICONS.iter().find(|(p, _)| *p == path).map(|(_, b)| Cow::Borrowed(*b)))
     }
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
-        Ok(icons::ICONS.iter().filter(|(p, _)| p.starts_with(path)).map(|(p, _)| SharedString::from(*p)).collect())
+        Ok(icons::ICONS
+            .iter()
+            .map(|(p, _)| *p)
+            .chain(icons::built_in_paths())
+            .filter(|p| p.starts_with(path))
+            .map(SharedString::from)
+            .collect())
     }
 }
 
@@ -69,7 +91,7 @@ pub fn run(core: CoreRef) -> anyhow::Result<()> {
             let _ = tx.unbounded_send(());
         }));
     }
-    gpui_platform::application().with_assets(gpui_kit_material::icons::Assets::with(Assets)).run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(Assets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         gpui_kit_material::init(cx);
         crate::i18n::set(&core.cfg().language);
