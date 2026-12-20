@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="https://github.com/p1e2r/tether/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/p1e2r/tether/ci.yml?branch=main&label=CI"></a>
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/p1e2r/tether"></a>
+  <a href="https://github.com/p1e2r/tether/blob/main/LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/p1e2r/tether"></a>
   <a href="https://github.com/p1e2r/tether/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/p1e2r/tether?include_prereleases"></a>
   <a href="https://crates.io/crates/tether-desktop"><img alt="tether-desktop on crates.io" src="https://img.shields.io/crates/v/tether-desktop?label=crates.io%20app"></a>
   <a href="https://crates.io/crates/tetherd"><img alt="tetherd on crates.io" src="https://img.shields.io/crates/v/tetherd?label=crates.io%20server"></a>
@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/tour.gif" width="800"
+  <img src="https://raw.githubusercontent.com/p1e2r/tether/main/docs/screenshots/tour.gif" width="800"
        alt="Tether: connect by ID, control the screen, send files, the web console's devices and audit log, and the web client">
 </p>
 
@@ -65,8 +65,8 @@ its ID and password.
 
 Tether is young. The Linux build is tested end to end; the macOS and Windows
 builds pass CI but haven't been tried on real machines yet. See
-[UNFINISHED.md](UNFINISHED.md) for what isn't done or tested, and
-[PLAN.md](PLAN.md) for the full feature list.
+[UNFINISHED.md](https://github.com/p1e2r/tether/blob/main/UNFINISHED.md) for what isn't done or tested, and
+[PLAN.md](https://github.com/p1e2r/tether/blob/main/PLAN.md) for the full feature list.
 
 ## Features
 
@@ -828,7 +828,7 @@ Privacy: this program will not transfer any information to other networked
 systems unless specifically requested by the user or the person installing or
 operating it. Tether talks to the server you set in Settings › Network, to the
 computers you connect to, and to GitHub to check for updates (which you can turn
-off). The full [privacy policy](PRIVACY.md) lists every connection and what the
+off). The full [privacy policy](https://github.com/p1e2r/tether/blob/main/PRIVACY.md) lists every connection and what the
 server stores.
 
 ## Making a release
@@ -852,12 +852,12 @@ server stores.
 ## Contributing
 
 Bug reports, ideas and pull requests are welcome. See
-[CONTRIBUTING.md](CONTRIBUTING.md) to get started; issues labelled
+[CONTRIBUTING.md](https://github.com/p1e2r/tether/blob/main/CONTRIBUTING.md) to get started; issues labelled
 [good first issue](https://github.com/p1e2r/tether/labels/good%20first%20issue)
 are a good place to begin.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/p1e2r/tether/blob/main/LICENSE).
 
 If tether is useful to you, a star on GitHub helps other people find it.
