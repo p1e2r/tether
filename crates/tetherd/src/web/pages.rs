@@ -832,7 +832,7 @@ pub async fn user(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> 
             @if may(Perm::UsersEditEmail) { (super::identity::user_card(&st, &c, &u)) }
             @if may(Perm::UsersEditPassword) { div.card {
                 h3 { (if u.has_password() { "Reset password" } else { "Set a password" }) }
-                p.muted { "Signs them out everywhere; they choose a new password at the next login." }
+                p.muted { "Signs them out of the console and of every app; they choose a new password at the next login. Their API tokens keep working." }
                 form method="post" action={ (base) "/password" } {
                     (view::csrf(&c.csrf))
                     div.field { label for="rp" { "Temporary password" } input #rp type="password" name="password" required minlength="8" autocomplete="new-password"; }
