@@ -182,17 +182,30 @@ impl Limiter {
 /// A generic small rate limit: at most `max` events per `window` seconds per key.
 #[derive(Default)]
 pub struct Throttle {
-    hits: Mutex<HashMap<String, Vec<u64>>>,
+    inner: Mutex<ThrottleMap>,
+}
+
+#[derive(Default)]
+struct ThrottleMap {
+    /// Per key: its own window (seconds) and the times of its events.
+    hits: HashMap<String, (u64, Vec<u64>)>,
+    /// Clean up expired keys once the map is bigger than this.
+    sweep_at: usize,
 }
 
 impl Throttle {
     /// Count an event; false when the key is over its limit (the event isn't counted).
     pub fn allow(&self, key: &str, max: usize, window: u64, now: u64) -> bool {
-        let mut m = self.hits.lock().unwrap();
-        if m.len() > 10_000 {
-            m.retain(|_, v| v.iter().any(|t| now.saturating_sub(*t) < window));
+        let mut g = self.inner.lock().unwrap();
+        let m = &mut *g;
+        if m.hits.len() > m.sweep_at.max(10_000) {
+            // Each key expires by its own window, so an hourly limit isn't
+            // forgotten during a call with a one-minute window.
+            m.hits.retain(|_, (w, v)| v.iter().any(|t| now.saturating_sub(*t) < *w));
+            m.sweep_at = m.hits.len() * 2;
         }
-        let v = m.entry(key.to_string()).or_default();
+        let (w, v) = m.hits.entry(key.to_string()).or_default();
+        *w = window;
         v.retain(|t| now.saturating_sub(*t) < window);
         if v.len() >= max {
             return false;
@@ -328,5 +341,27 @@ mod tests {
         assert!(t.allow("k", 2, 60, 0) && t.allow("k", 2, 60, 1));
         assert!(!t.allow("k", 2, 60, 2));
         assert!(t.allow("k", 2, 60, 61));
+    }
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+
+    #[test]
+    fn long_windows_survive_cleanup() {
+        let t = Throttle::default();
+        // An hourly limit of 2, used up.
+        assert!(t.allow("hourly", 2, 3600, 1_000));
+        assert!(t.allow("hourly", 2, 3600, 1_000));
+        assert!(!t.allow("hourly", 2, 3600, 1_000));
+        // Many short-window keys, then a short-window call that cleans up.
+        for i in 0..10_050 {
+            t.allow(&format!("short:{i}"), 5, 1, 1_000);
+        }
+        t.allow("short:again", 5, 1, 1_010);
+        assert!(!t.allow("hourly", 2, 3600, 1_010), "the hourly limit was forgotten");
+        // Past its own window it's free again.
+        assert!(t.allow("hourly", 2, 3600, 4_700));
     }
 }
