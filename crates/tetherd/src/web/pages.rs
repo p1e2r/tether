@@ -1351,6 +1351,9 @@ pub async fn password_submit(State(st): State<Shared>, c: Console, axum::Form(f)
     if new == cur {
         return flash_to(&st, &c, false, "Choose a password different from the current one", back);
     }
+    if login::locked(&st, &c.user.name, &c.ip) {
+        return flash_to(&st, &c, false, login::LOCKED, back);
+    }
     let user = c.user.clone();
     let ok = tokio::task::spawn_blocking(move || {
         if !auth::verify_password(&user.pw_hash, &cur) {
@@ -1601,11 +1604,14 @@ pub async fn account_action(State(st): State<Shared>, c: Console, Path(action): 
             if action == "2fa-off" && c.user.require_2fa {
                 return flash_to(&st, &c, false, "Your admin requires two-step verification, so it stays on", "/account");
             }
+            if crate::login::locked(&st, &c.user.name, &c.ip) {
+                return flash_to(&st, &c, false, crate::login::LOCKED, "/account");
+            }
             let ok = if c.user.has_password() {
                 check_pw(field(&f, "password").to_string()).await.unwrap_or(false)
             } else {
                 // Single sign-on users have no password: a code from the app.
-                !crate::login::locked(&st, &c.user.name, &c.ip) && crate::login::check_code(&st, &c.user, field(&f, "code"))
+                crate::login::check_code(&st, &c.user, field(&f, "code"))
             };
             if !ok {
                 crate::login::failed(&st, &c.user.name, &c.ip, "wrong password or code", "console two-step settings");
@@ -1670,6 +1676,14 @@ mod tests {
     use super::*;
     use axum::extract::FromRequestParts;
 
+    fn console(st: &Shared, id: i64) -> Console {
+        Console { user: st.db.user(id).unwrap().unwrap(), sess: String::new(), csrf: "c".into(), flash: None, ip: "127.0.0.1".into(), https: false }
+    }
+
+    fn form(v: &[(&str, &str)]) -> HashMap<String, String> {
+        v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
     fn expires(st: &Shared) -> i64 {
         st.db.0.lock().unwrap().query_row("SELECT expires FROM web_sessions", [], |r| r.get(0)).unwrap()
     }
@@ -1696,6 +1710,24 @@ mod tests {
         assert!(super::super::second_step(&st, &headers).is_none());
     }
 
+    /// While a user is locked out, their password can't be tried through
+    /// the account forms either.
+    #[tokio::test]
+    async fn locked_accounts_cant_use_the_password_forms() {
+        let st = crate::test_state();
+        let pw = "the current password";
+        let uid = st.db.create_user("ana", &auth::hash_password(pw), Role::User, false).unwrap();
+        for _ in 0..auth::USER_MAX_FAILS {
+            login::failed(&st, "ana", "9.9.9.9", "test", "test");
+        }
+        assert!(login::locked(&st, "ana", "127.0.0.1"));
+        let f = form(&[("csrf", "c"), ("current", pw), ("new", "a brand new password"), ("new2", "a brand new password")]);
+        password_submit(State(st.clone()), console(&st, uid), axum::Form(f)).await;
+        assert!(auth::verify_password(&st.db.user(uid).unwrap().unwrap().pw_hash, pw), "unchanged while locked");
+        st.db.set_totp(uid, Some("JBSWY3DPEHPK3PXP"), 0, &[]).unwrap();
+        account_action(State(st.clone()), console(&st, uid), Path("2fa-off".into()), axum::Form(form(&[("csrf", "c"), ("password", pw)]))).await;
+        assert!(st.db.user(uid).unwrap().unwrap().has_2fa(), "still on while locked");
+    }
 
     #[test]
     fn percent_search() {
