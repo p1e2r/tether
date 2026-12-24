@@ -253,7 +253,8 @@ async fn security_headers(req: Request, next: Next) -> Response {
     set(
         h,
         "content-security-policy",
-        "default-src 'none'; style-src 'self'; img-src 'self' data:; script-src 'self' 'wasm-unsafe-eval'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        // `connect-src 'self'`: the console's script fetches its own WebAssembly module.
+        "default-src 'none'; style-src 'self'; img-src 'self' data:; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     );
     set(h, "x-frame-options", "DENY");
     set(h, "x-content-type-options", "nosniff");
@@ -507,5 +508,36 @@ mod client_ip_tests {
         assert_eq!(client_ip_with(&t, &xff, "[::ffff:192.0.2.7]:4000".parse().unwrap()), "198.51.100.5");
         assert_eq!(client_ip_with(&TrustedProxies::parse(Some("none")).unwrap(), &xff, from("127.0.0.1")), "127.0.0.1");
         assert!(TrustedProxies::parse(Some("10.0.0.0/8, proxy.example.com")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A CSP directive's sources, falling back to `default-src` as browsers do.
+    fn sources<'a>(csp: &'a str, name: &str) -> Vec<&'a str> {
+        let find = |n: &str| csp.split(';').map(str::trim).find(|d| d.split_whitespace().next() == Some(n)).map(|d| d.split_whitespace().skip(1).collect::<Vec<_>>());
+        find(name).or_else(|| find("default-src")).unwrap_or_default()
+    }
+
+    /// Every console page loads `console.js`, which fetch()es its WebAssembly
+    /// module and compiles it: the page's policy has to allow both.
+    #[tokio::test]
+    async fn console_pages_allow_their_script_to_load() {
+        let st = test_state();
+        let app = Router::new().merge(web::routes()).layer(axum::middleware::from_fn(security_headers)).with_state(st);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r = http.get(format!("http://{addr}/login")).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let csp = r.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
+        let body = r.text().await.unwrap();
+        assert!(body.contains("src=\"/web/assets/console.js\""), "the page loads the console script");
+        let script = sources(&csp, "script-src");
+        assert!(script.contains(&"'self'") && script.contains(&"'wasm-unsafe-eval'"), "{csp}");
+        assert!(sources(&csp, "connect-src").contains(&"'self'"), "console.js fetches /web/assets/tether_console_bg.wasm: {csp}");
     }
 }

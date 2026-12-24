@@ -101,6 +101,16 @@ pub fn migrate(c: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Clean up after a deleted user (inside its transaction): linked accounts
+/// (so the same person can sign in again as a new user), emailed codes,
+/// reset links and sign-ins in progress.
+pub fn forget_user(tx: &rusqlite::Transaction, id: i64) -> Result<()> {
+    for table in ["identities", "email_codes", "reset_tokens", "sso_states", "device_logins"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE user_id=?1"), [id])?;
+    }
+    Ok(())
+}
+
 /// What kind of sign-in a provider is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -520,6 +530,11 @@ impl Db {
         if taken {
             bail!("that username is taken");
         }
+        // A provider's default group that no longer exists means the default.
+        let group = match group {
+            Some(g) if c.query_row("SELECT EXISTS(SELECT 1 FROM user_groups WHERE id=?1 AND builtin=0)", [g], |r| r.get::<_, bool>(0))? => Some(g),
+            _ => None,
+        };
         c.execute(
             "INSERT INTO users (name, pw_hash, role, must_change, created, source, email, email_verified, display_name, group_id)
              VALUES (?1,'','user',0,?2,?3,?4,?5,?6,?7)",
@@ -735,6 +750,12 @@ impl Db {
         Ok(())
     }
 
+    /// Cancel a user's reset links and invites.
+    pub fn delete_reset_tokens(&self, user_id: i64) -> Result<usize> {
+        let c = self.0.lock().unwrap();
+        Ok(c.execute("DELETE FROM reset_tokens WHERE user_id=?1", [user_id])?)
+    }
+
     /// The user a reset link is for, if it still works (doesn't use it up).
     pub fn reset_token_user(&self, hash: &str) -> Result<Option<i64>> {
         let c = self.0.lock().unwrap();
@@ -808,6 +829,28 @@ mod tests {
         db.link_identity(b, p, "sub-1", "", "").unwrap();
         db.delete_provider(p).unwrap();
         assert!(db.identities(b).unwrap().is_empty());
+    }
+
+    /// Deleting a user takes their linked accounts, codes and links with
+    /// them, so the same person can sign in again as a new user.
+    #[test]
+    fn deleted_users_leave_nothing_behind() {
+        let db = Db::memory();
+        let p = db.create_provider(&input("example")).unwrap();
+        let a = db.create_user("alice", "h", Role::User, false).unwrap();
+        db.link_identity(a, p, "sub-1", "alice@example.com", "Alice").unwrap();
+        db.put_email_code(a, "login", "alice@example.com", "123456", 600).unwrap();
+        db.put_reset_token("link", a, 600).unwrap();
+        db.delete_user(a).unwrap();
+        assert!(db.identity_by_subject(p, "sub-1").unwrap().is_none());
+        assert_eq!(db.reset_token_user("link").unwrap(), None);
+        let count = |t: &str| -> i64 { db.0.lock().unwrap().query_row(&format!("SELECT COUNT(*) FROM {t} WHERE user_id=?1"), [a], |r| r.get(0)).unwrap() };
+        for t in ["identities", "email_codes", "reset_tokens", "sso_states", "device_logins", "tokens", "web_sessions", "recovery_codes", "admin_role_members"] {
+            assert_eq!(count(t), 0, "{t}");
+        }
+        let b = db.create_user("alice2", "h", Role::User, false).unwrap();
+        db.link_identity(b, p, "sub-1", "alice@example.com", "Alice").unwrap();
+        assert_eq!(db.identity_by_subject(p, "sub-1").unwrap().unwrap().user_id, b);
     }
 
     #[test]

@@ -225,16 +225,16 @@ pub fn validate(claims: &Value, e: &Expect) -> Result<IdClaims, Error> {
         return Err(Error::Audience);
     }
     let exp = claims.get("exp").and_then(num).ok_or(Error::Malformed("no exp"))?;
-    if exp + LEEWAY <= e.now {
+    if exp.saturating_add(LEEWAY) <= e.now {
         return Err(Error::Expired);
     }
     if let Some(nbf) = claims.get("nbf").and_then(num) {
-        if nbf > e.now + LEEWAY {
+        if nbf > e.now.saturating_add(LEEWAY) {
             return Err(Error::NotYetValid);
         }
     }
     if let Some(iat) = claims.get("iat").and_then(num) {
-        if iat > e.now + LEEWAY {
+        if iat > e.now.saturating_add(LEEWAY) {
             return Err(Error::NotYetValid);
         }
     }
@@ -301,6 +301,19 @@ pub(crate) mod tests {
 
     fn expect(now: u64) -> Expect<'static> {
         Expect { issuer: "https://id.example.com", client_id: "tether", nonce: "n0nce", now }
+    }
+
+    #[test]
+    fn huge_times_dont_overflow() {
+        let now = 1_800_000_000;
+        let mut c = claims(now);
+        c["exp"] = json!(u64::MAX);
+        c["nbf"] = json!(u64::MAX);
+        assert!(matches!(validate(&c, &expect(now)), Err(Error::NotYetValid)));
+        c["nbf"] = json!(0);
+        c["iat"] = json!(now);
+        assert!(validate(&c, &expect(now)).is_ok());
+        assert!(matches!(validate(&claims(now), &expect(u64::MAX)), Err(Error::Expired)));
     }
 
     #[test]

@@ -127,7 +127,11 @@ pub fn device_change_id(st: &AppState, a: &Actor, id: &str, new_id: &str) -> Res
     if new == d.id {
         return Ok(new);
     }
-    st.db.change_device_id(&d.id, &new).map_err(|e| if e.to_string().contains("taken") { "That ID is taken".to_string() } else { internal(e) })?;
+    st.db.change_device_id(&d.id, &new).map_err(|e| match e.to_string() {
+        m if m.contains("earlier device") => "That ID belonged to a device that was removed (the audit log keeps its records); choose another".to_string(),
+        m if m.contains("taken") => "That ID is taken".to_string(),
+        _ => internal(e),
+    })?;
     st.hub.renamed(&d.id, &new);
     a.audit(st, "id_change", &new, format!("{} → {new}", d.id));
     Ok(new)
@@ -340,8 +344,13 @@ pub fn reset_password(st: &AppState, a: &Actor, id: i64, password: &str) -> Res 
     }
     // They pick their own at the next login.
     st.db.set_password(id, &auth::hash_password(password), true).map_err(internal)?;
+    // Signed out everywhere, as with force_logout: console sessions and
+    // logged-in apps. Their API tokens for scripts stay.
     st.db.delete_web_sessions(id, None).map_err(internal)?;
-    a.audit(st, "password_reset", "", u.name.clone());
+    let apps = st.db.delete_user_device_tokens(id).map_err(internal)?;
+    st.hub.drop_account(id, None);
+    a.audit(st, "password_reset", "", format!("{} (signed out of {apps} apps)", u.name));
+    crate::rendezvous::push_strategies(st);
     Ok(())
 }
 
@@ -490,6 +499,44 @@ mod tests {
         assert!(!st.db.user(uid).unwrap().unwrap().needs_2fa_setup());
         set_require_2fa(&st, &a, uid, false).unwrap();
         assert!(!st.db.user(uid).unwrap().unwrap().require_2fa);
+    }
+
+    /// "Reset password" signs the user out of the console and of every app;
+    /// tokens for scripts stay, as with "Log out everywhere".
+    #[test]
+    fn reset_password_ends_app_logins() {
+        let st = crate::test_state();
+        let admin_id = st.db.create_user("boss", &auth::hash_password(&auth::random_password()), Role::Admin, false).unwrap();
+        let uid = st.db.create_user("ana", &auth::hash_password(&auth::random_password()), Role::User, false).unwrap();
+        let admin = st.db.user(admin_id).unwrap().unwrap();
+        let a = Actor { user: &admin, ip: "127.0.0.1", via: "test" };
+        st.db.create_token(uid, TokenKind::Device, "laptop", &auth::hash_token("laptop"), "", None, Some("111")).unwrap();
+        st.db.create_token(uid, TokenKind::Api, "ci", &auth::hash_token("ci"), "", None, None).unwrap();
+        st.db.create_web_session("s1", uid, "c", "full", 600, "", None).unwrap();
+        reset_password(&st, &a, uid, "a new temporary password").unwrap();
+        assert!(st.db.web_session("s1", 600, 600).unwrap().is_none());
+        assert!(st.db.check_token(&auth::hash_token("laptop"), TokenKind::Device).unwrap().is_none(), "the app is signed out");
+        assert!(st.db.check_token(&auth::hash_token("ci"), TokenKind::Api).unwrap().is_some());
+    }
+
+    /// A device can't take the ID of a deleted device and with it that
+    /// device's history.
+    #[test]
+    fn ids_with_history_stay_unused() {
+        let st = crate::test_state();
+        let uid = st.db.create_user("ana", &auth::hash_password(&auth::random_password()), Role::User, false).unwrap();
+        let ana = st.db.user(uid).unwrap().unwrap();
+        let a = Actor { user: &ana, ip: "127.0.0.1", via: "test" };
+        let crate::db::RegisterOutcome::Ok(r) = st.db.register("u1", &auth::random_secret(), &[0; 32], "pc", "linux", "x", "0.1", "1.2.3.4").unwrap() else { panic!() };
+        st.db.set_device_owner(&r.id, Some(uid)).unwrap();
+        // Someone else's device, long gone, left its sessions in the log.
+        st.audit(NewAudit { category: "conn", action: "start".into(), device_id: "555666777".into(), detail: "old session".into(), ..Default::default() });
+        st.audit(NewAudit { category: "conn", action: "start".into(), peer_id: "555666888".into(), ..Default::default() });
+        assert!(device_change_id(&st, &a, &r.id, "555666777").is_err());
+        assert!(device_change_id(&st, &a, &r.id, "555666888").is_err());
+        assert_eq!(device_change_id(&st, &a, &r.id, "555666999").unwrap(), "555666999");
+        let rows = st.db.audit_rows(&crate::db::Scope::of(&ana), &crate::db::AuditFilter { limit: 100, ..Default::default() }).unwrap();
+        assert!(rows.iter().all(|r| r.detail != "old session"));
     }
 
     #[test]

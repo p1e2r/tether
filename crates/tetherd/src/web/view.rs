@@ -137,13 +137,15 @@ impl Menu {
         use crate::adminroles::{Grants, On, Perm};
         let g = Grants::of(st, u);
         let has = |p: Perm| g.can(p, On::Any);
+        let any = |ps: &[Perm]| ps.iter().any(|p| has(*p));
+        use super::control::{CONTROL_ROLES, CUSTOM_CLIENTS, DEVICE_GROUPS, STRATEGIES, USER_GROUPS};
         Menu {
             admin: g.admin(),
             users: has(Perm::UsersView),
-            groups: has(Perm::UserGroupsView) || has(Perm::DeviceGroupsView),
-            access: has(Perm::ControlRolesView) || has(Perm::UserGroupsView),
-            strategies: has(Perm::StrategiesView),
-            clients: has(Perm::CustomClientsView),
+            groups: any(USER_GROUPS) || any(DEVICE_GROUPS),
+            access: any(CONTROL_ROLES) || any(USER_GROUPS),
+            strategies: any(STRATEGIES),
+            clients: any(CUSTOM_CLIENTS),
         }
     }
 }
@@ -283,7 +285,7 @@ pub fn parse_date(s: &str) -> Option<i64> {
     let y: i64 = it.next()?.parse().ok()?;
     let m: u32 = it.next()?.parse().ok()?;
     let d: u32 = it.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !(0..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
     Some(days_from_civil(y, m, d) * 86_400)
@@ -374,6 +376,7 @@ mod tests {
         assert_eq!(parse_date("1970-01-01"), Some(0));
         assert_eq!(parse_date("2024-02-29").map(|t| datetime(t + 3600)), Some("2024-02-29 01:00 UTC".into()));
         assert!(parse_date("2024-13-01").is_none() && parse_date("x").is_none());
+        assert!(parse_date("99999999999999999-01-01").is_none() && parse_date("-99999999999999999-12-31").is_none());
         assert_eq!(size(1536), "1.5 KB");
         assert_eq!(duration(3725), "1 h 2 min");
     }
