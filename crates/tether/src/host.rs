@@ -317,12 +317,16 @@ async fn serve(
     // to an account here and its desktop starts on a virtual display.
     // The system service follows the display in front: the login screen
     // before anyone signs in, then their desktop.
+    // A virtual desktop started for a session stops once no session shares it.
+    #[cfg(target_os = "linux")]
+    let mut _desktop: Option<crate::headless::InUse> = None;
     #[cfg(target_os = "linux")]
     if matches!(kind, SessionKind::Control | SessionKind::View) {
         tokio::task::spawn_blocking(crate::headless::follow_x).await?;
+        _desktop = crate::headless::share_current();
     }
     #[cfg(target_os = "linux")]
-    if matches!(kind, SessionKind::Control | SessionKind::View) && crate::headless::allowed(&cfg) && crate::headless::no_desktop() {
+    if _desktop.is_none() && matches!(kind, SessionKind::Control | SessionKind::View) && crate::headless::allowed(&cfg) && crate::headless::no_desktop() {
         let mut error = None;
         let mut started = false;
         for _ in 0..MAX_TRIES {
@@ -333,10 +337,12 @@ async fn serve(
             };
             let who_signs = user.clone();
             match tokio::task::spawn_blocking(move || crate::headless::login(&user, &password)).await? {
-                Ok(shown) => {
-                    info!("{who} signed in to {who_signs} on {shown}");
-                    // The whole host shares this display from now on.
-                    std::env::set_var("DISPLAY", &shown);
+                Ok(desk) => {
+                    info!("{who} signed in to {who_signs} on {}", desk.display);
+                    // The whole host shares this display while it runs.
+                    std::env::set_var("XAUTHORITY", &desk.auth);
+                    std::env::set_var("DISPLAY", &desk.display);
+                    _desktop = Some(desk.in_use);
                     how.push("linux_login");
                     started = true;
                     break;
