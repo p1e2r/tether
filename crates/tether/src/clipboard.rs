@@ -251,12 +251,68 @@ pub fn files_size(paths: &[PathBuf], limit: u64) -> u64 {
     total
 }
 
+/// Where files pasted from the other computer go: this user's own cache
+/// folder (not the shared temporary folder), private to them.
+fn files_root() -> std::io::Result<PathBuf> {
+    let root = match dirs::cache_dir() {
+        Some(d) => d.join("tether").join("clipboard"),
+        None => std::env::temp_dir().join(format!("tether-clipboard-{}", whoami::username())),
+    };
+    private_dir(&root)?;
+    Ok(root)
+}
+
+/// Make `dir` a folder only this user can open. One that is there already
+/// and isn't theirs (or is a link) is refused, never used.
+#[cfg(unix)]
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if let Some(p) = dir.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let m = std::fs::symlink_metadata(dir)?;
+    if !m.is_dir() || m.uid() != my_uid()? {
+        return Err(std::io::Error::other(format!("{} isn't a folder of this user's own", dir.display())));
+    }
+    if m.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
+    // Under the user's own profile (LocalAppData), which only they can open.
+    std::fs::create_dir_all(dir)
+}
+
+/// This process's user id.
+#[cfg(unix)]
+fn my_uid() -> std::io::Result<u32> {
+    #[cfg(target_os = "linux")]
+    return Ok(unsafe { libc::geteuid() });
+    // Without libc here: the owner of a file this process just made.
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let probe = std::env::temp_dir().join(format!("tether-uid-{}-{}", std::process::id(), crate::recording::now_unix()));
+        let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe)?;
+        let uid = f.metadata()?.uid();
+        drop(f);
+        let _ = std::fs::remove_file(&probe);
+        Ok(uid)
+    }
+}
+
 /// A new, empty folder for files pasted from the other computer. This
 /// app's older ones are removed (the clipboard only ever points at the
 /// newest), and any left over for a day by other runs.
 pub fn new_files_dir() -> std::io::Result<PathBuf> {
-    let root = std::env::temp_dir().join("tether-clipboard");
-    std::fs::create_dir_all(&root)?;
+    let root = files_root()?;
     let mine = format!("{}-", std::process::id());
     if let Ok(rd) = std::fs::read_dir(&root) {
         for e in rd.flatten() {
@@ -269,7 +325,7 @@ pub fn new_files_dir() -> std::io::Result<PathBuf> {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = root.join(format!("{}-{}-{n}", std::process::id(), crate::recording::now_unix()));
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir(&dir)?;
     Ok(dir)
 }
 
@@ -311,6 +367,36 @@ impl ImageParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn pasted_files_go_to_a_private_folder() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("tether-clip-private-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("clipboard");
+        private_dir(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        // An open folder already there is closed up.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        private_dir(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        // A link put there in its place is refused.
+        let other = base.join("elsewhere");
+        std::fs::create_dir(&other).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert!(private_dir(&link).is_err());
+        // So is a folder of another user (only root can make one to test).
+        if my_uid().unwrap() == 0 {
+            std::os::unix::fs::chown(&other, Some(65534), Some(65534)).unwrap();
+            assert!(private_dir(&other).is_err());
+        }
+        // The real one is the user's own cache, not the shared temp folder.
+        let root = files_root().unwrap();
+        assert!(!root.starts_with(std::env::temp_dir()) || dirs::cache_dir().is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn picture_round_trip_and_parts() {
