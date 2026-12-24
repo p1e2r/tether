@@ -621,6 +621,10 @@ async fn serve(
                 Some(mut m) = peer_rx.recv() => {
                     // The person here changed what the session may do.
                     if let Msg::Perms(p) = &m {
+                        if !p.input {
+                            // Keys and buttons held over there would stay down here.
+                            if let Some(inj) = &injector { inj.release_all() }
+                        }
                         if !p.recording {
                             if let Some((file, at)) = ctl_rec.take() {
                                 info!("recording by {who} isn't allowed any more ({file})");
