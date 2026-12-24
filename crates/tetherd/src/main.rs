@@ -344,7 +344,7 @@ async fn main() -> anyhow::Result<()> {
         }
     });
     if let Some(b) = st.cfg.stun_bind {
-        tokio::spawn(stun::serve(b, st.blocklist.clone()));
+        tokio::spawn(stun::serve(b, st.blocklist.clone(), st.hub.stun_seen.clone()));
     }
     let app = Router::new()
         .route("/api/health", get(|| async { "ok" }))
@@ -418,7 +418,7 @@ pub fn client_ip_with(trusted: &TrustedProxies, headers: &axum::http::HeaderMap,
         return peer_ip.to_string();
     }
     let header_ip = |name: &str| {
-        headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| tether_proto::ipmatch::parse_ip(v)).map(|ip| ip.to_string())
+        headers.get(name).and_then(|v| v.to_str().ok()).and_then(tether_proto::ipmatch::parse_ip).map(|ip| ip.to_string())
     };
     for h in ["cf-connecting-ip", "x-real-ip"] {
         if let Some(ip) = header_ip(h) {
