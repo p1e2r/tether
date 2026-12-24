@@ -735,6 +735,12 @@ impl Db {
         Ok(())
     }
 
+    /// Cancel a user's reset links and invites.
+    pub fn delete_reset_tokens(&self, user_id: i64) -> Result<usize> {
+        let c = self.0.lock().unwrap();
+        Ok(c.execute("DELETE FROM reset_tokens WHERE user_id=?1", [user_id])?)
+    }
+
     /// The user a reset link is for, if it still works (doesn't use it up).
     pub fn reset_token_user(&self, hash: &str) -> Result<Option<i64>> {
         let c = self.0.lock().unwrap();
