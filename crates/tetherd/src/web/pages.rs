@@ -345,7 +345,7 @@ pub async fn devices(State(st): State<Shared>, c: Console, Query(q): Q) -> Respo
     let accounts = st.hub.online_accounts();
     let search = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
     let status = q.get("status").cloned().unwrap_or_default();
-    let offline_days: i64 = q.get("offline_days").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let offline_days: i64 = q.get("offline_days").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).clamp(0, 36_500);
     let now = crate::now() as i64;
     let (online, managed, disabled) = (
         all.iter().filter(|d| accounts.contains_key(&d.id)).count(),
@@ -1727,6 +1727,17 @@ mod tests {
         st.db.set_totp(uid, Some("JBSWY3DPEHPK3PXP"), 0, &[]).unwrap();
         account_action(State(st.clone()), console(&st, uid), Path("2fa-off".into()), axum::Form(form(&[("csrf", "c"), ("password", pw)]))).await;
         assert!(st.db.user(uid).unwrap().unwrap().has_2fa(), "still on while locked");
+    }
+
+    #[tokio::test]
+    async fn huge_numbers_in_queries() {
+        let st = crate::test_state();
+        let uid = st.db.create_user("boss", "h", Role::Admin, false).unwrap();
+        st.db.register("u1", &auth::random_secret(), &[0; 32], "pc", "linux", "x", "0.1", "1.2.3.4").unwrap();
+        let q = HashMap::from([("offline_days".to_string(), i64::MAX.to_string())]);
+        assert_eq!(devices(State(st.clone()), console(&st, uid), Query(q)).await.status(), 200);
+        let q = HashMap::from([("from".to_string(), "99999999999999999-01-01".to_string()), ("to".to_string(), "-99999999999999999-01-01".to_string())]);
+        assert_eq!(audit(State(st.clone()), console(&st, uid), Query(q)).await.status(), 200);
     }
 
     #[test]

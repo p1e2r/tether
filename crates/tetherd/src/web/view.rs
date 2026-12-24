@@ -283,7 +283,7 @@ pub fn parse_date(s: &str) -> Option<i64> {
     let y: i64 = it.next()?.parse().ok()?;
     let m: u32 = it.next()?.parse().ok()?;
     let d: u32 = it.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !(0..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
     Some(days_from_civil(y, m, d) * 86_400)
@@ -374,6 +374,7 @@ mod tests {
         assert_eq!(parse_date("1970-01-01"), Some(0));
         assert_eq!(parse_date("2024-02-29").map(|t| datetime(t + 3600)), Some("2024-02-29 01:00 UTC".into()));
         assert!(parse_date("2024-13-01").is_none() && parse_date("x").is_none());
+        assert!(parse_date("99999999999999999-01-01").is_none() && parse_date("-99999999999999999-12-31").is_none());
         assert_eq!(size(1536), "1.5 KB");
         assert_eq!(duration(3725), "1 h 2 min");
     }
