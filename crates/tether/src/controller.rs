@@ -285,7 +285,7 @@ async fn run(
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(130);
     let mut want_code = false;
     let mut want_login = false;
-    let (perms, displays, host_info) = loop {
+    let (mut perms, displays, host_info) = loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => bail!("the other computer did not answer"),
             Some((p, remember)) = pw_rx.recv(), if pw_ok || want_login => {
@@ -354,9 +354,10 @@ async fn run(
 
     let mut tx = e.tx;
     let mut rx = e.rx;
-    let sync_clipboard = sync_clipboard && perms.clipboard;
+    // Clipboard sharing as picked here, while the other computer allows it
+    // (`perms` follows what the person there changes in the session).
     let mut clip = sync_clipboard.then(crate::clipboard::subscribe);
-    if sync_clipboard {
+    if sync_clipboard && perms.clipboard {
         // What you copied before connecting is ready to paste over there.
         if let Some(t) = tokio::task::spawn_blocking(crate::clipboard::current).await? {
             tx.send(&Msg::Clipboard(t)).await?;
@@ -373,7 +374,6 @@ async fn run(
     let mut clip_in: HashMap<u32, std::path::PathBuf> = HashMap::new();
     let mut clip_image = crate::clipboard::ImageParts::default();
     let mut clip_xfer = 0x8000_0000u32;
-    let clip_files = sync_clipboard && perms.file_transfer;
     let (mut tunnels, mut tunnel_rx) = Tunnels::new();
     let next_tunnel = Arc::new(AtomicU32::new(1));
     let mut listeners = Listeners::default();
@@ -539,7 +539,8 @@ async fn run(
             },
             Some(c) = async { match clip.as_mut() { Some(c) => c.rx.recv().await, None => std::future::pending().await } } => {
                 use crate::clipboard::Content;
-                if clip_on.load(Ordering::Relaxed) {
+                let clip_files = perms.clipboard && perms.file_transfer;
+                if perms.clipboard && clip_on.load(Ordering::Relaxed) {
                     match c {
                         Content::Text(t) => tx.send(&Msg::Clipboard(t)).await?,
                         Content::Image(png) => {
@@ -648,20 +649,20 @@ async fn run(
                     }
                     Msg::Cursor { x, y, .. } => emit(Event::Cursor { x, y }),
                     Msg::Clipboard(t) => {
-                        if sync_clipboard && clip_on.load(Ordering::Relaxed) {
+                        if sync_clipboard && perms.clipboard && clip_on.load(Ordering::Relaxed) {
                             crate::clipboard::set(t.clone());
                         }
                         emit(Event::Clipboard(t));
                     }
                     Msg::ClipboardImage { png, more } => {
                         if let Some(png) = clip_image.push(png, more) {
-                            if sync_clipboard && clip_on.load(Ordering::Relaxed) {
+                            if sync_clipboard && perms.clipboard && clip_on.load(Ordering::Relaxed) {
                                 crate::clipboard::set_content(crate::clipboard::Content::Image(png));
                             }
                         }
                     }
                     Msg::ClipboardFiles { xfer } => {
-                        if clip_files && clip_on.load(Ordering::Relaxed) {
+                        if sync_clipboard && perms.clipboard && perms.file_transfer && clip_on.load(Ordering::Relaxed) {
                             match crate::clipboard::new_files_dir() {
                                 Ok(dir) => {
                                     for old in clip_in.drain().map(|(x, _)| x).collect::<Vec<_>>() { downloads.cancel(old) }
@@ -679,7 +680,21 @@ async fn run(
                         Ok(f) => emit(Event::Printed { file: Some(f), error: None }),
                         Err(e) => emit(Event::Printed { file: None, error: Some(format!("{e:#}")) }),
                     },
-                    Msg::Perms(p) => emit(Event::Perms(p)),
+                    Msg::Perms(p) => {
+                        perms = p;
+                        if !p.recording {
+                            // The other computer took recording away: this side stops.
+                            if let Some(r) = rec.take() {
+                                let (file, seconds) = stop_recording(r);
+                                tx.send(&Msg::Recording { on: false, file: file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), seconds }).await?;
+                                if want_codec != VideoCodec::Jpeg {
+                                    tx.send(&Msg::SetCodec(want_codec)).await?;
+                                }
+                                emit(Event::Recording { on: false, file: Some(file), error: None });
+                            }
+                        }
+                        emit(Event::Perms(p));
+                    }
                     m @ (Msg::RootsList { .. } | Msg::DirEntries { .. } | Msg::FsOk { .. } | Msg::FsError { .. }) => emit(Event::Fs(m)),
                     Msg::FileError { xfer, msg } => {
                         // The other side can't take the rest of an upload.

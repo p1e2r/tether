@@ -501,6 +501,8 @@ async fn serve(
     let audit = |ev: AuditEvent| {
         let _ = to_server.send(ToServer::Audit(ev));
     };
+    // The controller records the session: its file name and since when.
+    let mut ctl_rec: Option<(String, Instant)> = None;
     // This computer records the session itself when its strategy says so.
     let mut rec = None;
     if cfg.record_incoming() && perms.view {
@@ -617,6 +619,16 @@ async fn serve(
                     }
                 }
                 Some(mut m) = peer_rx.recv() => {
+                    // The person here changed what the session may do.
+                    if let Msg::Perms(p) = &m {
+                        if !p.recording {
+                            if let Some((file, at)) = ctl_rec.take() {
+                                info!("recording by {who} isn't allowed any more ({file})");
+                                audit(AuditEvent::Recording { session: session.to_string(), file: format!("{file} (on the controller)"), seconds: at.elapsed().as_secs(), start: false });
+                                flag(&|i| i.recording = false);
+                            }
+                        }
+                    }
                     // The person here answered or ended a voice call.
                     if let Msg::VoiceState { on, .. } = m {
                         if on && voice.is_none() {
@@ -948,10 +960,15 @@ async fn serve(
                             update_audio!();
                         }
                         Msg::Recording { on, file, seconds } => {
-                            if perms.recording {
-                                info!("{who} {} recording this session ({file})", if on { "started" } else { "stopped" });
-                                audit(AuditEvent::Recording { session: session.to_string(), file: format!("{file} (on the controller)"), seconds, start: on });
-                                flag(&|i| i.recording = on);
+                            if on && perms.recording && ctl_rec.is_none() {
+                                info!("{who} started recording this session ({file})");
+                                audit(AuditEvent::Recording { session: session.to_string(), file: format!("{file} (on the controller)"), seconds, start: true });
+                                flag(&|i| i.recording = true);
+                                ctl_rec = Some((file, Instant::now()));
+                            } else if !on && ctl_rec.take().is_some() {
+                                info!("{who} stopped recording this session ({file})");
+                                audit(AuditEvent::Recording { session: session.to_string(), file: format!("{file} (on the controller)"), seconds, start: false });
+                                flag(&|i| i.recording = false);
                             }
                         }
                         Msg::Clipboard(t) => if perms.clipboard { crate::clipboard::set(t) },
@@ -1091,6 +1108,10 @@ async fn serve(
     drop(audio_cap);
     drop(privacy_on);
     drop(blocked);
+    if let Some((file, at)) = ctl_rec.take() {
+        // The session ended while the controller still recorded it.
+        audit(AuditEvent::Recording { session: session.to_string(), file: format!("{file} (on the controller)"), seconds: at.elapsed().as_secs(), start: false });
+    }
     if let Some(r) = rec {
         let name = r.file_name();
         let (path, took) = r.finish();
