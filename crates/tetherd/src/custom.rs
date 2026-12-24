@@ -71,6 +71,8 @@ pub fn migrate(c: &Connection) -> Result<()> {
     crate::db::add_column(c, "custom_clients", "direction", "TEXT NOT NULL DEFAULT 'both'")?;
     crate::db::add_column(c, "custom_clients", "overrides", "TEXT NOT NULL DEFAULT ''")?;
     crate::db::add_column(c, "custom_clients", "defaults", "TEXT NOT NULL DEFAULT ''")?;
+    // Who saved it last: its `preset-*` keys act with that user's permissions.
+    crate::db::add_column(c, "custom_clients", "saved_by", "INTEGER")?;
     Ok(())
 }
 
@@ -196,9 +198,19 @@ pub struct CustomClient {
     /// `preset-*` keys are used here when a device enrolls.
     pub overrides: Options,
     pub defaults: Options,
+    /// The user who saved it last (`None`: saved before this was kept).
+    #[serde(skip)]
+    pub saved_by: Option<i64>,
 }
 
-const COLS: &str = "id, name, app_name, server, relay, strategy, device_group, password, settings, accent, logo, enroll, created, updated, direction, overrides, defaults";
+impl CustomClient {
+    /// It has `preset-*` keys, which this server uses when a device enrolls.
+    pub fn has_presets(&self) -> bool {
+        self.defaults.keys().chain(self.overrides.keys()).any(|k| k.starts_with("preset-"))
+    }
+}
+
+const COLS: &str = "id, name, app_name, server, relay, strategy, device_group, password, settings, accent, logo, enroll, created, updated, direction, overrides, defaults, saved_by";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<CustomClient> {
     Ok(CustomClient {
@@ -219,6 +231,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<CustomClient> {
         direction: Direction::parse(&r.get::<_, String>(14)?),
         overrides: options::parse(&r.get::<_, String>(15)?).unwrap_or_default(),
         defaults: options::parse(&r.get::<_, String>(16)?).unwrap_or_default(),
+        saved_by: r.get(17)?,
     })
 }
 
@@ -358,7 +371,7 @@ impl Db {
         Ok(c.query_row(&format!("SELECT {COLS} FROM custom_clients WHERE enroll=?1"), [token], row).optional()?)
     }
 
-    fn save_custom_client(&self, id: Option<i64>, i: &ClientInput) -> Result<i64> {
+    fn save_custom_client(&self, id: Option<i64>, i: &ClientInput, saved_by: Option<i64>) -> Result<i64> {
         let c = self.0.lock().unwrap();
         let now = crate::now() as i64;
         let taken: bool =
@@ -371,8 +384,8 @@ impl Db {
         match id {
             None => {
                 c.execute(
-                    "INSERT INTO custom_clients (name, app_name, server, relay, strategy, device_group, password, settings, accent, logo, enroll, created, updated, direction, overrides, defaults)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15)",
+                    "INSERT INTO custom_clients (name, app_name, server, relay, strategy, device_group, password, settings, accent, logo, enroll, created, updated, direction, overrides, defaults, saved_by)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15,?16)",
                     params![
                         i.name,
                         i.app_name,
@@ -388,15 +401,16 @@ impl Db {
                         now,
                         direction,
                         i.overrides.as_ref().map(options::format).unwrap_or_default(),
-                        i.defaults.as_ref().map(options::format).unwrap_or_default()
+                        i.defaults.as_ref().map(options::format).unwrap_or_default(),
+                        saved_by
                     ],
                 )?;
                 Ok(c.last_insert_rowid())
             }
             Some(id) => {
                 let n = c.execute(
-                    "UPDATE custom_clients SET name=?2, app_name=?3, server=?4, relay=?5, strategy=?6, device_group=?7, settings=?8, accent=?9, updated=?10, direction=?11 WHERE id=?1",
-                    params![id, i.name, i.app_name, i.server, i.relay, i.strategy, i.device_group, settings, i.accent, now, direction],
+                    "UPDATE custom_clients SET name=?2, app_name=?3, server=?4, relay=?5, strategy=?6, device_group=?7, settings=?8, accent=?9, updated=?10, direction=?11, saved_by=?12 WHERE id=?1",
+                    params![id, i.name, i.app_name, i.server, i.relay, i.strategy, i.device_group, settings, i.accent, now, direction, saved_by],
                 )?;
                 if n == 0 {
                     bail!("No such custom client");
@@ -496,7 +510,7 @@ pub fn save(st: &Shared, a: &crate::actions::Actor, id: Option<i64>, i: &ClientI
     a.need(st, crate::adminroles::Perm::CustomClientsEdit, crate::adminroles::On::Any)?;
     let i = i.clean(st)?;
     let new = id.is_none();
-    let id = st.db.save_custom_client(id, &i).map_err(|e| e.to_string())?;
+    let id = st.db.save_custom_client(id, &i, Some(a.user.id)).map_err(|e| e.to_string())?;
     a.audit(st, if new { "custom_client_add" } else { "custom_client_change" }, "", format!("{} (app name {})", i.name, i.app_name));
     Ok(id)
 }
@@ -538,35 +552,24 @@ pub fn enroll(st: &Shared, device: &str, token: &str) {
 
 /// RustDesk's `preset-*` keys of a custom client, for a device that just
 /// enrolled with it: its user, strategy, device group, note and address
-/// book. Done as the custom client (audited); a name that doesn't exist on
-/// the server is skipped with a warning.
+/// book. Done as the user who last saved the custom client, with that
+/// user's permissions now (audited); what they may not do, or a name that
+/// doesn't exist on the server, is skipped with a warning.
 fn apply_presets(st: &Shared, device: &str, cc: &CustomClient) {
     let mut o = cc.defaults.clone();
     o.extend(cc.overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
     let get = |k: &str| o.get(k).map(|v| v.trim()).filter(|v| !v.is_empty());
-    if !o.keys().any(|k| k.starts_with("preset-")) {
+    if !cc.has_presets() {
         return;
     }
-    let me = crate::db::User {
-        id: 0,
-        name: format!("custom client {}", cc.name),
-        role: crate::db::Role::Admin,
-        disabled: false,
-        must_change: false,
-        pw_hash: String::new(),
-        totp_secret: None,
-        totp_last_step: 0,
-        created: 0,
-        last_login: 0,
-        group: None,
-        email: String::new(),
-        email_verified: false,
-        email_login: false,
-        source: "local".into(),
-        display_name: String::new(),
-        require_2fa: false,
+    let Some(saver) = cc.saved_by.and_then(|id| st.db.user(id).ok().flatten()).filter(|u| !u.disabled) else {
+        tracing::warn!(
+            "device {device}, custom client {}: its preset-… keys were skipped; they apply once someone who may make those changes saves the custom client again",
+            cc.name
+        );
+        return;
     };
-    let a = crate::actions::Actor { user: &me, ip: "", via: "custom client" };
+    let a = crate::actions::Actor { user: &saver, ip: "", via: "custom client" };
     let ids = [device.to_string()];
     let warn = |what: &str, e: String| tracing::warn!("device {device}, custom client {}: {what}: {e}", cc.name);
     if let Some(u) = get("preset-user-name") {
@@ -943,7 +946,7 @@ mod tests {
             direction: Some("outgoing".into()),
             ..Default::default()
         };
-        let id = db.save_custom_client(None, &input).unwrap();
+        let id = db.save_custom_client(None, &input, None).unwrap();
         assert_eq!(db.custom_client(id).unwrap().unwrap().direction, Direction::Outgoing);
         {
             let c = db.0.lock().unwrap();
@@ -957,7 +960,7 @@ mod tests {
         assert_eq!(db.device_direction("111222333").unwrap(), Direction::Outgoing);
         assert_eq!(db.device_direction("999").unwrap(), Direction::Both);
         let input = ClientInput { direction: Some("incoming".into()), ..input };
-        db.save_custom_client(Some(id), &input).unwrap();
+        db.save_custom_client(Some(id), &input, None).unwrap();
         assert_eq!(db.device_direction("111222333").unwrap(), Direction::Incoming);
         assert_eq!(Direction::parse("nonsense"), Direction::Both);
     }
@@ -978,7 +981,9 @@ mod tests {
             defaults: opts("theme=dark\npreset-user-name=alice\npreset-device-group-name=office\npreset-note=Front desk\npreset-address-book-name=Fleet\npreset-address-book-tag=lobby, kiosk\npreset-address-book-alias=Desk 1"),
             ..Default::default()
         };
-        let id = st.db.save_custom_client(None, &input).unwrap();
+        let boss = st.db.create_user("boss", "x", crate::db::Role::Admin, false).unwrap();
+        let boss = st.db.user(boss).unwrap().unwrap();
+        let id = save(&st, &crate::actions::Actor { user: &boss, ip: "", via: "test" }, None, &input).unwrap();
         let cc = st.db.custom_client(id).unwrap().unwrap();
         assert_eq!(cc.overrides.get("hide-tray").map(String::as_str), Some("Y"));
         // The app gets its own keys, not the server's.
@@ -1007,6 +1012,57 @@ mod tests {
         // Bad keys are refused.
         let bad = ClientInput { overrides: opts("preset-note=x"), defaults: Some([("nope".to_string(), "1".to_string())].into()), ..input };
         assert!(bad.clean(&st).is_err());
+    }
+
+    fn add_device(st: &Shared, id: &str) {
+        let c = st.db.0.lock().unwrap();
+        c.execute(
+            "INSERT INTO devices (id, uuid, secret_hash, pubkey, hostname, os, username, version, last_ip, created, last_seen)
+             VALUES (?1,?1,'h','k','pc','linux','me','0.1','1.2.3.4',0,0)",
+            [id],
+        )
+        .unwrap();
+    }
+
+    /// Presets act with the permissions of whoever saved the custom client.
+    #[test]
+    fn presets_follow_the_saver() {
+        use crate::adminroles::{Kind, Perm, RoleInput};
+        let st = crate::test_state();
+        let mk = |name: &str, role: crate::db::Role| {
+            let id = st.db.create_user(name, "x", role, false).unwrap();
+            st.db.user(id).unwrap().unwrap()
+        };
+        let (boss, ana, alice) = (mk("boss", crate::db::Role::Admin), mk("ana", crate::db::Role::User), mk("alice", crate::db::Role::User));
+        let a = crate::actions::Actor { user: &boss, ip: "", via: "test" };
+        let r = crate::adminroles::create(&st, &a, &RoleInput { name: "Packager".into(), kind: Some(Kind::Global), permissions: vec![Perm::CustomClientsEdit], ..Default::default() }).unwrap();
+        crate::adminroles::set_member(&st, &a, r, ana.id, true).unwrap();
+        st.db.create_strategy("Kiosk", &Default::default()).unwrap();
+        st.db.create_group(true, "Office", "").unwrap();
+        let book = st.db.create_book("Fleet", alice.id).unwrap();
+        let input = ClientInput {
+            name: "Kiosk".into(),
+            app_name: "Acme".into(),
+            server: "wss://a.example.com".into(),
+            defaults: Some(options::parse("preset-user-name=boss\npreset-strategy-name=Kiosk\npreset-device-group-name=Office\npreset-address-book-name=Fleet").unwrap()),
+            ..Default::default()
+        };
+        let id = save(&st, &crate::actions::Actor { user: &ana, ip: "", via: "test" }, None, &input).unwrap();
+        let cc = st.db.custom_client(id).unwrap().unwrap();
+        add_device(&st, "111222333");
+        enroll(&st, "111222333", &cc.enroll);
+        let d = st.db.device("111222333").unwrap().unwrap();
+        assert_eq!(st.db.device_custom_client("111222333").unwrap(), Some(id), "it enrolls");
+        assert_eq!((d.owner, d.strategy, d.group), (None, None, None), "custom_clients.edit alone doesn't place devices");
+        assert!(st.db.book_content(book).unwrap().entries.is_empty(), "nor add them to someone's address book");
+
+        // Saved again by a full admin, the presets apply to the next device.
+        save(&st, &a, Some(id), &input).unwrap();
+        add_device(&st, "111222444");
+        enroll(&st, "111222444", &cc.enroll);
+        let d = st.db.device("111222444").unwrap().unwrap();
+        assert_eq!(d.owner, Some(boss.id));
+        assert!(d.strategy.is_some() && d.group.is_some());
     }
 
     #[test]

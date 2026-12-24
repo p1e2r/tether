@@ -275,6 +275,9 @@ pub async fn edit(State(st): State<Shared>, c: Console, headers: HeaderMap, Path
     let devices = st.db.custom_client_devices().unwrap_or_default().get(&id).copied().unwrap_or(0);
     let body = html! {
         @if c.user.is_admin() { (tabs("/settings/clients")) }
+        @if cc.has_presets() && cc.saved_by.is_none() {
+            div.banner.info { (icon("info")) span { "Its preset-… keys aren't used until it is saved again: they act with the permissions of whoever saved it last." } }
+        }
         div.cards.wide-first {
             div.card {
                 h3 { "Change " (cc.name) }
