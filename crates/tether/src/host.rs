@@ -1075,7 +1075,11 @@ async fn serve(
                             crate::tunnel::connect(id, host, port, tunnels.ev_tx.clone());
                         }
                         Msg::TunnelOpen { id, .. } => tx.send(&Msg::TunnelClose { id }).await?,
-                        Msg::TunnelData { id, data } if perms.tunnel => tunnels.data(id, data),
+                        Msg::TunnelData { id, data } if perms.tunnel => {
+                            if !tunnels.data(id, data).await {
+                                tx.send(&Msg::TunnelClose { id }).await?;
+                            }
+                        }
                         Msg::TunnelClose { id } => {
                             tunnels.close(id);
                         }

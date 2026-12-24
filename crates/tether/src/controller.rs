@@ -730,7 +730,12 @@ async fn run(
                         tunnels.opened(id);
                         emit(Event::Tunnels(tunnels.count()));
                     }
-                    Msg::TunnelData { id, data } => tunnels.data(id, data),
+                    Msg::TunnelData { id, data } => {
+                        if !tunnels.data(id, data).await {
+                            tx.send(&Msg::TunnelClose { id }).await?;
+                            emit(Event::Tunnels(tunnels.count()));
+                        }
+                    }
                     Msg::TunnelClose { id } => {
                         tunnels.close(id);
                         emit(Event::Tunnels(tunnels.count()));
