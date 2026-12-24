@@ -10,6 +10,9 @@ services:
     environment:
       # Set this when the server sits behind HTTPS, e.g. wss://remote.example.com
       TETHER_PUBLIC_URL: ""
+      # A reverse proxy or tunnel that isn't this container's own localhost
+      # (for example nginx on the host, seen from the Docker network's gateway):
+      # TETHER_TRUSTED_PROXIES: "172.17.0.1"
       RUST_LOG: info
     volumes:
       # A named volume keeps the right owner for the server's non-root user.

@@ -317,6 +317,8 @@ async fn main() -> anyhow::Result<()> {
         info!("TETHER_ALWAYS_USE_RELAY: every session goes through a relay (no direct or hole-punched connections)");
     }
     tokio::spawn(st.blocklist.clone().watch());
+    // Read TETHER_TRUSTED_PROXIES now, so a mistake in it shows at start.
+    let _ = trusted_proxies();
     let pruner = st.clone();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -360,19 +362,78 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Client IP, honouring proxy headers (Cloudflare, nginx).
+/// Proxies whose forwarding headers are believed (`TETHER_TRUSTED_PROXIES`:
+/// addresses and ranges, comma-separated). Unset: this computer only
+/// (127.0.0.0/8 and ::1), so a reverse proxy or cloudflared on the same
+/// machine works without setting anything.
+pub struct TrustedProxies(Vec<(std::net::IpAddr, u8)>);
+
+impl TrustedProxies {
+    pub fn parse(v: Option<&str>) -> Result<Self, String> {
+        let v = v.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("127.0.0.0/8,::1");
+        let mut out = Vec::new();
+        for e in v.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            if e.eq_ignore_ascii_case("none") {
+                continue;
+            }
+            out.push(tether_proto::ipmatch::parse_entry(e)?);
+        }
+        Ok(TrustedProxies(out))
+    }
+
+    pub fn trusts(&self, ip: std::net::IpAddr) -> bool {
+        let Some(ip) = tether_proto::ipmatch::parse_ip(&ip.to_string()) else { return false };
+        self.0.iter().any(|(net, bits)| tether_proto::ipmatch::contains(*net, *bits, ip))
+    }
+}
+
+static TRUSTED_PROXIES: std::sync::OnceLock<TrustedProxies> = std::sync::OnceLock::new();
+
+/// `TETHER_TRUSTED_PROXIES`, read once. A bad entry is logged and the
+/// default (this computer only) is used.
+pub fn trusted_proxies() -> &'static TrustedProxies {
+    TRUSTED_PROXIES.get_or_init(|| {
+        let v = std::env::var("TETHER_TRUSTED_PROXIES").ok();
+        TrustedProxies::parse(v.as_deref()).unwrap_or_else(|e| {
+            error!("TETHER_TRUSTED_PROXIES: {e}; trusting only this computer's own proxies");
+            TrustedProxies::parse(None).expect("default")
+        })
+    })
+}
+
+/// The client's IP address: the TCP peer, or, when the peer is a trusted
+/// proxy (`TETHER_TRUSTED_PROXIES`), the address the proxy reports.
 pub fn client_ip(headers: &axum::http::HeaderMap, peer: SocketAddr) -> String {
+    client_ip_with(trusted_proxies(), headers, peer)
+}
+
+/// [`client_ip`] with a given list of trusted proxies. From a trusted proxy:
+/// `CF-Connecting-IP`, else `X-Real-IP`, else the right-most
+/// `X-Forwarded-For` entry that isn't itself a trusted proxy (entries to its
+/// left were written by the client and can't be believed). Headers that
+/// aren't an IP address are ignored.
+pub fn client_ip_with(trusted: &TrustedProxies, headers: &axum::http::HeaderMap, peer: SocketAddr) -> String {
+    let peer_ip = tether_proto::ipmatch::parse_ip(&peer.ip().to_string()).unwrap_or(peer.ip());
+    if !trusted.trusts(peer_ip) {
+        return peer_ip.to_string();
+    }
+    let header_ip = |name: &str| {
+        headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| tether_proto::ipmatch::parse_ip(v)).map(|ip| ip.to_string())
+    };
     for h in ["cf-connecting-ip", "x-real-ip"] {
-        if let Some(v) = headers.get(h).and_then(|v| v.to_str().ok()) {
-            return v.trim().to_string();
+        if let Some(ip) = header_ip(h) {
+            return ip;
         }
     }
-    if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = v.split(',').next() {
-            return first.trim().to_string();
+    // Several X-Forwarded-For headers count as one list, in order.
+    let hops: Vec<&str> = headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).collect();
+    for hop in hops.iter().rev() {
+        let Some(ip) = tether_proto::ipmatch::parse_ip(hop) else { break };
+        if !trusted.trusts(ip) {
+            return ip.to_string();
         }
     }
-    peer.ip().to_string()
+    peer_ip.to_string()
 }
 
 /// The request came over HTTPS (directly or through a proxy that says so).
@@ -393,4 +454,58 @@ pub fn base_url(st: &AppState, headers: &axum::http::HeaderMap) -> String {
 
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+#[cfg(test)]
+mod client_ip_tests {
+    use super::*;
+    use axum::http::HeaderMap;
+
+    fn h(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        for (k, v) in pairs {
+            m.insert(*k, v.parse().unwrap());
+        }
+        m
+    }
+
+    #[test]
+    fn headers_from_anyone_are_ignored() {
+        let peer: SocketAddr = "203.0.113.9:5555".parse().unwrap();
+        for hdr in ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"] {
+            assert_eq!(client_ip(&h(&[(hdr, "1.2.3.4")]), peer), "203.0.113.9", "{hdr} believed from a client");
+        }
+        assert_eq!(client_ip(&HeaderMap::new(), peer), "203.0.113.9");
+    }
+
+    #[test]
+    fn a_local_proxy_is_believed() {
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        assert_eq!(client_ip(&h(&[("cf-connecting-ip", "198.51.100.1"), ("x-real-ip", "198.51.100.2")]), peer), "198.51.100.1");
+        assert_eq!(client_ip(&h(&[("x-real-ip", "198.51.100.2")]), peer), "198.51.100.2");
+        // The proxy adds the address it saw at the end; earlier entries came from the client.
+        assert_eq!(client_ip(&h(&[("x-forwarded-for", "1.2.3.4, 198.51.100.3")]), peer), "198.51.100.3");
+        assert_eq!(client_ip(&h(&[]), peer), "127.0.0.1");
+        let v6: SocketAddr = "[::1]:40000".parse().unwrap();
+        assert_eq!(client_ip(&h(&[("x-real-ip", "198.51.100.2")]), v6), "198.51.100.2");
+        // Junk in a header: ignored.
+        assert_eq!(client_ip(&h(&[("x-real-ip", "not an address")]), peer), "127.0.0.1");
+    }
+
+    #[test]
+    fn trusted_proxies_setting() {
+        let t = TrustedProxies::parse(Some("10.0.0.0/8, 192.0.2.7")).unwrap();
+        let from = |ip: &str| -> SocketAddr { format!("{ip}:4000").parse().unwrap() };
+        let xff = h(&[("x-forwarded-for", "6.6.6.6, 198.51.100.5, 10.1.1.1")]);
+        // A chain of two trusted proxies: the first untrusted hop from the right.
+        assert_eq!(client_ip_with(&t, &xff, from("192.0.2.7")), "198.51.100.5");
+        assert_eq!(client_ip_with(&t, &xff, from("10.9.9.9")), "198.51.100.5");
+        // Setting it replaces the default: this computer isn't trusted any more.
+        assert_eq!(client_ip_with(&t, &xff, from("127.0.0.1")), "127.0.0.1");
+        assert_eq!(client_ip_with(&t, &xff, from("198.51.100.99")), "198.51.100.99");
+        // A dual-stack socket's IPv4-mapped peer counts as the IPv4 address.
+        assert_eq!(client_ip_with(&t, &xff, "[::ffff:192.0.2.7]:4000".parse().unwrap()), "198.51.100.5");
+        assert_eq!(client_ip_with(&TrustedProxies::parse(Some("none")).unwrap(), &xff, from("127.0.0.1")), "127.0.0.1");
+        assert!(TrustedProxies::parse(Some("10.0.0.0/8, proxy.example.com")).is_err());
+    }
 }
