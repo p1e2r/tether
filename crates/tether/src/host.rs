@@ -122,6 +122,8 @@ async fn serve(
     direct: bool,
 ) -> Result<bool> {
     let cfg = core.cfg();
+    // Small messages only until the controller is let in.
+    e.rx.set_max_message(tether_proto::secure::PRE_AUTH_MAX_MESSAGE);
     let Some(Msg::Hello { kind, name, from_id, .. }) = recv_timeout(&mut e.rx, 15).await? else {
         bail!("expected hello");
     };
@@ -313,6 +315,7 @@ async fn serve(
     if !admitted {
         return Ok(false);
     }
+    e.rx.set_max_message(tether_proto::secure::MAX_MESSAGE);
     // Linux headless: no desktop to share, so the person connecting signs in
     // to an account here and its desktop starts on a virtual display.
     // The system service follows the display in front: the login screen
