@@ -267,7 +267,8 @@ struct FrameRec {
     width: u32,
     height: u32,
     full: bool,
-    tiles: Vec<(u32, u32, Vec<u8>)>,
+    /// x, y, width, height and JPEG of each tile.
+    tiles: Vec<(u32, u32, u32, u32, Vec<u8>)>,
 }
 
 fn parse_frame(p: &[u8]) -> Option<FrameRec> {
@@ -282,9 +283,11 @@ fn parse_frame(p: &[u8]) -> Option<FrameRec> {
     for _ in 0..n {
         let x = u16_at(i)? as u32;
         let y = u16_at(i + 2)? as u32;
+        let w = u16_at(i + 4)? as u32;
+        let h = u16_at(i + 6)? as u32;
         let len = u32_at(i + 8)? as usize;
         let jpeg = p.get(i + 12..i + 12 + len)?.to_vec();
-        tiles.push((x, y, jpeg));
+        tiles.push((x, y, w, h, jpeg));
         i += 12 + len;
     }
     Some(FrameRec { width, height, full, tiles })
@@ -330,9 +333,12 @@ impl Player {
         if f.full || self.picture.dimensions() != (f.width, f.height) {
             self.picture = image::RgbaImage::from_pixel(f.width, f.height, image::Rgba([0, 0, 0, 255]));
         }
-        for (x, y, jpeg) in f.tiles {
-            if let Ok(img) = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg) {
-                image::imageops::replace(&mut self.picture, &img.to_rgba8(), x as i64, y as i64);
+        // As in a live session: only tiles whose JPEG is the size they say,
+        // inside the picture, about two pictures' worth at most.
+        let tiles = crate::controller::tiles_to_decode(f.tiles, f.width, f.height, |t| (t.0, t.1, t.2, t.3, &t.4));
+        for (x, y, w, h, jpeg) in tiles {
+            if let Some(img) = crate::controller::decode_jpeg(&jpeg, w, h) {
+                image::imageops::replace(&mut self.picture, &img, x as i64, y as i64);
             }
         }
         Ok(())

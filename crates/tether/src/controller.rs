@@ -589,7 +589,7 @@ async fn run(
                             }
                         }
                         let bytes = tiles.iter().map(|t| t.jpeg.len()).sum();
-                        let patches = tokio::task::spawn_blocking(move || decode_tiles(tiles)).await?;
+                        let patches = tokio::task::spawn_blocking(move || decode_tiles(tiles, width, height)).await?;
                         tx.send(&Msg::FrameAck { seq }).await?;
                         emit(Event::Frame { size: (width as usize, height as usize), full, patches, bytes });
                     }
@@ -854,12 +854,74 @@ fn trust(core: &CoreRef, label: &str, key: &[u8]) -> (String, bool) {
 /// Largest screen side we accept from a host (16K is above any real display).
 const MAX_SIDE: u32 = 16384;
 
-pub(crate) fn decode_tiles(tiles: Vec<tether_proto::msg::Tile>) -> Vec<Patch> {
-    use rayon::prelude::*;
+/// Width and height from a JPEG's frame header (SOFn), read without decoding.
+pub(crate) fn jpeg_size(j: &[u8]) -> Option<(u32, u32)> {
+    if j.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut i = 2;
+    loop {
+        if *j.get(i)? != 0xFF {
+            return None;
+        }
+        // Fill bytes before a marker.
+        while *j.get(i + 1)? == 0xFF {
+            i += 1;
+        }
+        let m = *j.get(i + 1)?;
+        i += 2;
+        match m {
+            0x01 | 0xD0..=0xD7 => continue,
+            // Scan data or the end before any frame header.
+            0xD9 | 0xDA => return None,
+            _ => {}
+        }
+        let len = u16::from_be_bytes([*j.get(i)?, *j.get(i + 1)?]) as usize;
+        if len < 2 {
+            return None;
+        }
+        if matches!(m, 0xC0..=0xCF) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
+            let h = u16::from_be_bytes([*j.get(i + 3)?, *j.get(i + 4)?]);
+            let w = u16::from_be_bytes([*j.get(i + 5)?, *j.get(i + 6)?]);
+            return Some((w as u32, h as u32));
+        }
+        i += len;
+    }
+}
+
+/// The tiles of a `width` x `height` frame worth decoding: each JPEG's own
+/// header must give the tile's size, the tile must lie inside the frame, and
+/// all of them together cover at most twice the frame. The rest is dropped
+/// before any decoding, so a frame can't make this side decode (and keep)
+/// more than about two screens of pixels.
+pub(crate) fn tiles_to_decode<T>(tiles: Vec<T>, width: u32, height: u32, rect: impl Fn(&T) -> (u32, u32, u32, u32, &[u8])) -> Vec<T> {
+    let mut budget = 2 * width as u64 * height as u64;
     tiles
+        .into_iter()
+        .filter(|t| {
+            let (x, y, w, h, jpeg) = rect(t);
+            let px = w as u64 * h as u64;
+            let ok = w > 0 && h > 0 && x + w <= width && y + h <= height && px <= budget && jpeg_size(jpeg) == Some((w, h));
+            if ok {
+                budget -= px;
+            }
+            ok
+        })
+        .collect()
+}
+
+/// Decode one tile known to be `w` x `h`; anything else is dropped.
+pub(crate) fn decode_jpeg(jpeg: &[u8], w: u32, h: u32) -> Option<image::RgbaImage> {
+    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?.to_rgba8();
+    (img.dimensions() == (w, h)).then_some(img)
+}
+
+pub(crate) fn decode_tiles(tiles: Vec<tether_proto::msg::Tile>, width: u32, height: u32) -> Vec<Patch> {
+    use rayon::prelude::*;
+    tiles_to_decode(tiles, width, height, |t| (t.x as u32, t.y as u32, t.w as u32, t.h as u32, &t.jpeg))
         .into_par_iter()
         .filter_map(|t| {
-            let img = image::load_from_memory_with_format(&t.jpeg, image::ImageFormat::Jpeg).ok()?.to_rgba8();
+            let img = decode_jpeg(&t.jpeg, t.w as u32, t.h as u32)?;
             Some(Patch { x: t.x as usize, y: t.y as usize, w: img.width() as usize, h: img.height() as usize, rgba: img.into_raw() })
         })
         .collect()
@@ -875,4 +937,59 @@ fn hex_encode(b: &[u8]) -> String {
         let _ = write!(s, "{x:02x}");
         s
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tether_proto::msg::Tile;
+
+    /// A real 8x8 JPEG whose header is changed to claim `w` x `h`.
+    fn lying_jpeg(w: u16, h: u16) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 200, 30, 255]));
+        let mut j = Vec::new();
+        jpeg_encoder::Encoder::new(&mut j, 80).encode(img.as_raw(), 8, 8, jpeg_encoder::ColorType::Rgba).unwrap();
+        let sof = j.windows(2).position(|m| m == [0xFF, 0xC0]).unwrap();
+        j[sof + 5..sof + 7].copy_from_slice(&h.to_be_bytes());
+        j[sof + 7..sof + 9].copy_from_slice(&w.to_be_bytes());
+        j
+    }
+
+    fn good_jpeg(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([90, 20, 30, 255]));
+        let mut j = Vec::new();
+        jpeg_encoder::Encoder::new(&mut j, 80).encode(img.as_raw(), w as u16, h as u16, jpeg_encoder::ColorType::Rgba).unwrap();
+        j
+    }
+
+    #[test]
+    fn jpeg_size_reads_the_frame_header() {
+        assert_eq!(jpeg_size(&good_jpeg(40, 24)), Some((40, 24)));
+        assert_eq!(jpeg_size(&lying_jpeg(8192, 8192)), Some((8192, 8192)));
+        assert_eq!(jpeg_size(b"not a jpeg"), None);
+        assert_eq!(jpeg_size(&good_jpeg(40, 24)[..4]), None);
+    }
+
+    #[test]
+    fn tiles_lying_about_their_size_are_not_decoded() {
+        // The image crate decodes such a file leniently, at the size claimed
+        // (hundreds of MB for one small tile), so it must not get that far.
+        let t = std::time::Instant::now();
+        let tiles = vec![Tile { x: 0, y: 0, w: 8, h: 8, jpeg: lying_jpeg(8192, 8192) }];
+        assert!(decode_tiles(tiles, 1920, 1080).is_empty());
+        assert!(t.elapsed() < Duration::from_secs(2));
+        // A tile whose header matches but that says it is bigger than it is.
+        let tiles = vec![Tile { x: 0, y: 0, w: 8192, h: 8192, jpeg: lying_jpeg(8192, 8192) }];
+        assert!(decode_tiles(tiles, 1920, 1080).is_empty(), "outside the frame");
+    }
+
+    #[test]
+    fn tiles_outside_the_frame_or_over_budget_are_dropped() {
+        let ok = |x, y| Tile { x, y, w: 16, h: 16, jpeg: good_jpeg(16, 16) };
+        let p = decode_tiles(vec![ok(0, 0), ok(16, 16), ok(40, 0)], 48, 32);
+        assert_eq!(p.iter().map(|p| (p.x, p.y, p.w, p.h)).collect::<Vec<_>>(), vec![(0, 0, 16, 16), (16, 16, 16, 16)]);
+        // A 32x32 frame takes at most 2 x 1024 pixels of tiles: 8 of 16x16.
+        let many: Vec<Tile> = (0..20).map(|_| ok(0, 0)).collect();
+        assert_eq!(decode_tiles(many, 32, 32).len(), 8);
+    }
 }
