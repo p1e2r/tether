@@ -1182,10 +1182,31 @@ async fn cc_create(State(st): State<Shared>, u: ApiUser, Json(b): Json<crate::cu
     }
 }
 
-async fn cc_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<crate::custom::ClientInput>) -> Response {
-    if let Err(r) = cc_load(&st, &u, id) {
-        return r;
+/// Only the fields sent change: the rest are filled in from what is stored
+/// (`null` clears `relay`, `strategy` or `device_group`).
+async fn cc_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<Value>) -> Response {
+    let cc = match cc_load(&st, &u, id) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let Value::Object(changes) = b else { return err(StatusCode::BAD_REQUEST, "Send a JSON object with the fields to change") };
+    // References to things deleted meanwhile aren't carried over.
+    let relay = cc.relay.filter(|r| st.db.relay(*r).ok().flatten().is_some());
+    let strategy = cc.strategy.filter(|s| st.db.strategy(*s).ok().flatten().is_some());
+    let device_group = cc.device_group.filter(|g| st.db.device_group(*g).ok().flatten().is_some());
+    // The password, logo and settings lists are kept when left out (`None`).
+    let mut merged = json!({
+        "name": cc.name, "app_name": cc.app_name, "server": cc.server,
+        "relay": relay, "strategy": strategy, "device_group": device_group,
+        "settings": cc.settings.as_str(), "direction": cc.direction.as_str(), "accent": cc.accent,
+    });
+    for (k, v) in changes {
+        merged[k] = v;
     }
+    let b: crate::custom::ClientInput = match serde_json::from_value(merged) {
+        Ok(b) => b,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("Bad custom client fields: {e}")),
+    };
     match crate::custom::save(&st, &u.actor(), Some(id), &b) {
         Ok(id) => cc_get(State(st), u, Path(id)).await,
         Err(m) => refused(m),
@@ -1357,6 +1378,48 @@ async fn admin_role_members(State(st): State<Shared>, u: ApiUser, Path(id): Path
 mod tests {
     use super::*;
     use crate::db::Role;
+
+    async fn serve(st: &Shared) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes().with_state(st.clone());
+        tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    fn api_token(st: &Shared, user: i64) -> String {
+        let (t, h) = auth::new_token(auth::API_PREFIX);
+        st.db.create_token(user, TokenKind::Api, "test", &h, "", None, None).unwrap();
+        t
+    }
+
+    /// Updating a custom client changes only the fields sent.
+    #[tokio::test]
+    async fn custom_client_update_is_partial() {
+        let st = crate::test_state();
+        let boss = st.db.create_user("boss", "h", Role::Admin, false).unwrap();
+        let s = st.db.create_strategy("Kiosk", &Default::default()).unwrap();
+        let (base, t) = (serve(&st).await, api_token(&st, boss));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = json!({ "name": "Staff", "app_name": "Acme", "server": "wss://a.example.com", "settings": "locked", "direction": "incoming", "accent": "#0b57d0", "strategy": s, "defaults": { "theme": "dark" } });
+        let r: Value = http.post(format!("{base}/api/custom-clients")).bearer_auth(&t).json(&body).send().await.unwrap().json().await.unwrap();
+        let id = r["id"].as_i64().unwrap();
+        let r = http.post(format!("{base}/api/custom-clients/{id}")).bearer_auth(&t).json(&json!({ "app_name": "Acme 2" })).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let r: Value = r.json().await.unwrap();
+        assert_eq!(r["app_name"], "Acme 2");
+        assert_eq!((r["name"].as_str(), r["server"].as_str()), (Some("Staff"), Some("wss://a.example.com")));
+        assert_eq!((r["settings"].as_str(), r["direction"].as_str(), r["accent"].as_str()), (Some("locked"), Some("incoming"), Some("#0b57d0")));
+        assert_eq!(r["strategy"], json!(s));
+        assert_eq!(r["defaults"]["theme"], "dark");
+        // null takes a reference off.
+        let r: Value = http.post(format!("{base}/api/custom-clients/{id}")).bearer_auth(&t).json(&json!({ "strategy": null })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["strategy"], Value::Null);
+        assert_eq!(r["settings"], "locked");
+        // A bad value is still refused, and nothing changes.
+        let r = http.post(format!("{base}/api/custom-clients/{id}")).bearer_auth(&t).json(&json!({ "accent": "red" })).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+    }
 
     /// A real HTTP round trip: an admin makes a group role over the API, and
     /// a user holding it sees exactly the users it covers.
