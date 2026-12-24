@@ -48,6 +48,9 @@ struct State {
     /// brings the text. Cleared by the paste, the next key or the timeout.
     paste_pending: Option<u32>,
     paste_seq: u32,
+    /// A tile didn't decode: ask for a whole frame (at most once a second).
+    refresh_due: bool,
+    last_refresh: f64,
     last_move: (i32, i32),
     wheel: (f64, f64),
     /// Bumped per session, so callbacks of an old one do nothing.
@@ -598,6 +601,7 @@ fn connect(st: &Shared) {
         s.keyboard = Keyboard::new(client_mac());
         s.buttons = Buttons::default();
         s.paste_pending = None;
+        s.refresh_due = false;
         s.epoch
     };
     show("w-connect", false);
@@ -883,32 +887,33 @@ async fn draw_frames(st: Shared) {
             u.canvas.set_height(f.height);
         }
         let win = web_sys::window().unwrap();
+        // A tile that doesn't decode leaves its area stale until a whole
+        // frame comes: draw the others, then ask for one.
+        let mut failed = false;
         let mut pending = Vec::with_capacity(f.tiles.len());
         for t in &f.tiles {
             let arr = js_sys::Array::new();
             arr.push(&js_sys::Uint8Array::from(&t.jpeg[..]));
             let opts = web_sys::BlobPropertyBag::new();
             opts.set_type("image/jpeg");
-            let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&arr, &opts) else {
-                continue;
-            };
-            let Ok(p) = win.create_image_bitmap_with_blob(&blob) else {
-                continue;
-            };
-            pending.push((t.x, t.y, p));
-        }
-        let all = js_sys::Array::new();
-        for (_, _, p) in &pending {
-            all.push(p);
-        }
-        if let Ok(bitmaps) = JsFuture::from(js_sys::Promise::all(&all)).await {
-            let bitmaps: js_sys::Array = bitmaps.unchecked_into();
-            for (i, (x, y, _)) in pending.iter().enumerate() {
-                if let Ok(b) = bitmaps.get(i as u32).dyn_into::<ImageBitmap>() {
-                    let _ = u.ctx.draw_image_with_image_bitmap(&b, *x as f64, *y as f64);
-                    b.close();
-                }
+            let p = Blob::new_with_u8_array_sequence_and_options(&arr, &opts)
+                .and_then(|blob| win.create_image_bitmap_with_blob(&blob));
+            match p {
+                Ok(p) => pending.push((t.x, t.y, JsFuture::from(p))),
+                Err(_) => failed = true,
             }
+        }
+        // All decode at once; draw them together, as one frame.
+        let mut bitmaps = Vec::with_capacity(pending.len());
+        for (x, y, p) in pending {
+            match p.await.map(|b| b.dyn_into::<ImageBitmap>()) {
+                Ok(Ok(b)) => bitmaps.push((x, y, b)),
+                _ => failed = true,
+            }
+        }
+        for (x, y, b) in bitmaps {
+            let _ = u.ctx.draw_image_with_image_bitmap(&b, x as f64, y as f64);
+            b.close();
         }
         if st.borrow().epoch != epoch {
             continue;
@@ -920,6 +925,20 @@ async fn draw_frames(st: Shared) {
             .map(|s| s.frame_drawn(f.seq))
             .unwrap_or_default();
         run(&st, acts);
+        let refresh = {
+            let mut s = st.borrow_mut();
+            s.refresh_due |= failed;
+            let now = js_sys::Date::now();
+            let due = s.refresh_due && now - s.last_refresh >= 1000.0;
+            if due {
+                s.refresh_due = false;
+                s.last_refresh = now;
+            }
+            due
+        };
+        if refresh {
+            send(&st, Msg::Refresh);
+        }
     }
 }
 
