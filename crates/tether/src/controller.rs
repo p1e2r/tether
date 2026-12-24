@@ -107,7 +107,7 @@ pub enum TunnelCmd {
 }
 
 /// Where the password being tried came from.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tried {
     /// Given when the session started.
     Given,
@@ -185,7 +185,7 @@ async fn run(
         anyhow::bail!("This app only takes incoming sessions");
     }
     let mut server_session = None;
-    let (mut e, target, fp, key_changed) = if let Some(addr) = parse_direct(target) {
+    let (mut e, target, fp, key, host_key) = if let Some(addr) = parse_direct(target) {
         // An IP address: go straight to the computer on the local network.
         emit(Event::Status("Connecting directly…".into()));
         let tcp = tokio::time::timeout(Duration::from_secs(6), tokio::net::TcpStream::connect(addr))
@@ -195,8 +195,9 @@ async fn run(
         let (sink, stream) = transport::tcp_frames(tcp);
         let e = transport::handshake(sink, stream, &cfg.keypair, true, None).await?;
         let label = if addr.port() == tether_proto::DEFAULT_DIRECT_PORT { addr.ip().to_string() } else { addr.to_string() };
-        let (fp, changed) = trust(core, &label, &e.remote_key);
-        (e, label, fp, changed)
+        let (fp, key) = check_key(core, &label, &e.remote_key);
+        let remote_key = e.remote_key.clone();
+        (e, label, fp, key, remote_key)
     } else {
         let target = tether_proto::id::normalize(target).ok_or_else(|| anyhow!("that doesn't look like an ID or an IP address"))?;
         emit(Event::Status("Asking the server…".into()));
@@ -209,7 +210,7 @@ async fn run(
             ConnectResult::NotFound => bail!("no computer has that ID"),
             ConnectResult::Denied(r) => bail!("{r}"),
         };
-        let (fp, changed) = trust(core, &target, &pubkey);
+        let (fp, key) = check_key(core, &target, &pubkey);
         emit(Event::Status("Connecting…".into()));
         // A direct path through the routers first, then the relay.
         let session = server_session.clone().unwrap_or_default();
@@ -231,8 +232,9 @@ async fn run(
                 transport::handshake(sink, stream, &cfg.keypair, true, Some(&pubkey)).await?
             }
         };
-        (e, target, fp, changed)
+        (e, target, fp, key, pubkey)
     };
+    let key_changed = key == KeyState::Changed;
     let my_id = core.state.lock().unwrap().id.clone();
     e.tx.send(&Msg::Hello {
         kind,
@@ -255,16 +257,16 @@ async fn run(
     // for this computer (its verifier for this salt, never the password
     // itself), else the default connection password. Only one goes without
     // asking, so a wrong one costs a single try.
+    // A remembered or default password only goes to a computer whose key
+    // is the one seen before; when the key changed, nothing goes without
+    // the person here typing it.
     let pw = password.trim();
     let saved = cfg.peers.get(&target).and_then(|p| p.saved_pw.as_ref()).filter(|s| s.salt == salt).and_then(|s| <[u8; 32]>::try_from(s.verifier.as_slice()).ok());
-    let mut trying = if !pw.is_empty() {
-        Some((verifier(pw), Tried::Given))
-    } else if let Some(v) = saved {
-        Some((v, Tried::Saved))
-    } else if !cfg.default_password.trim().is_empty() {
-        Some((verifier(&cfg.default_password), Tried::Default))
-    } else {
-        None
+    let mut trying = match first_try(key, !pw.is_empty(), saved.is_some(), !cfg.default_password.trim().is_empty()) {
+        Some(Tried::Given) => Some((verifier(pw), Tried::Given)),
+        Some(Tried::Saved) => saved.map(|v| (v, Tried::Saved)),
+        Some(Tried::Default) => Some((verifier(&cfg.default_password), Tried::Default)),
+        _ => None,
     };
     if let (Some((v, _)), true) = (&trying, pw_ok) {
         e.tx.send(&proof(v)).await?;
@@ -277,7 +279,7 @@ async fn run(
             bail!("that computer only lets people in when someone there clicks Accept, and nobody is there");
         }
         if pw_ok {
-            emit(Event::NeedPassword { waiting: approval, error: None });
+            emit(Event::NeedPassword { waiting: approval, error: key_changed.then(|| KEY_CHANGED.into()) });
         }
     }
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(130);
@@ -341,6 +343,8 @@ async fn run(
     let remember = matches!(trying, Some((_, Tried::Typed { remember: true })));
     let verifier_used = trying.map(|(v, _)| v);
     core.update_cfg(|c| {
+        // Only a key that got in is remembered for next time.
+        c.known_hosts.insert(target.clone(), hex_encode(&host_key));
         c.remember_peer(&target, host_info.as_ref());
         if let (true, Some(v), Some(p)) = (remember, verifier_used, c.peers.get_mut(&target)) {
             p.saved_pw = Some(crate::config::SavedPassword { salt: salt.clone(), verifier: v.to_vec() });
@@ -837,18 +841,48 @@ pub fn parse_direct(target: &str) -> Option<std::net::SocketAddr> {
     Some(std::net::SocketAddr::new(ip, tether_proto::DEFAULT_DIRECT_PORT))
 }
 
-/// Trust on first use: remember the host key, report whether it changed.
-fn trust(core: &CoreRef, label: &str, key: &[u8]) -> (String, bool) {
-    let mut changed = false;
-    core.update_cfg(|c| {
-        let hex = hex_encode(key);
-        if let Some(old) = c.known_hosts.get(label) {
-            changed = *old != hex;
-        }
-        c.known_hosts.insert(label.to_string(), hex);
-        c.add_recent(label);
-    });
-    (crypto::fingerprint(key), changed)
+/// What this side knows of a computer's key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeyState {
+    /// The key seen at the last sign-in there.
+    Known,
+    /// Never signed in there before.
+    New,
+    /// Another key than at the last sign-in.
+    Changed,
+}
+
+/// Shown when the other computer's key isn't the one from last time.
+const KEY_CHANGED: &str = "This computer's key changed since last time. If it wasn't reinstalled, disconnect.";
+
+/// Trust on first use: how `key` compares with the one remembered for
+/// `label`. Nothing is saved here: the key is remembered once a sign-in
+/// with it worked.
+fn check_key(core: &CoreRef, label: &str, key: &[u8]) -> (String, KeyState) {
+    let state = key_state(&core.cfg().known_hosts, label, key);
+    core.update_cfg(|c| c.add_recent(label));
+    (crypto::fingerprint(key), state)
+}
+
+fn key_state(known: &std::collections::BTreeMap<String, String>, label: &str, key: &[u8]) -> KeyState {
+    match known.get(label) {
+        None => KeyState::New,
+        Some(old) if *old == hex_encode(key) => KeyState::Known,
+        Some(_) => KeyState::Changed,
+    }
+}
+
+/// Which password goes first without asking: the one given for this
+/// session (not when the key changed), else the one remembered for this
+/// computer, else the default password, both only to a known key.
+fn first_try(key: KeyState, given: bool, saved: bool, default: bool) -> Option<Tried> {
+    match key {
+        KeyState::Changed => None,
+        _ if given => Some(Tried::Given),
+        KeyState::Known if saved => Some(Tried::Saved),
+        KeyState::Known if default => Some(Tried::Default),
+        _ => None,
+    }
 }
 
 /// Largest screen side we accept from a host (16K is above any real display).
@@ -991,5 +1025,31 @@ mod tests {
         // A 32x32 frame takes at most 2 x 1024 pixels of tiles: 8 of 16x16.
         let many: Vec<Tile> = (0..20).map(|_| ok(0, 0)).collect();
         assert_eq!(decode_tiles(many, 32, 32).len(), 8);
+    }
+
+    #[test]
+    fn a_changed_or_new_key_gets_no_saved_or_default_password() {
+        use KeyState::*;
+        // A key seen before: the given password, else the saved, else the default.
+        assert_eq!(first_try(Known, true, true, true), Some(Tried::Given));
+        assert_eq!(first_try(Known, false, true, true), Some(Tried::Saved));
+        assert_eq!(first_try(Known, false, false, true), Some(Tried::Default));
+        // Never signed in there: only what was given for this session.
+        assert_eq!(first_try(New, true, true, true), Some(Tried::Given));
+        assert_eq!(first_try(New, false, true, true), None);
+        assert_eq!(first_try(New, false, false, true), None);
+        // The key changed: nothing goes without the person typing it.
+        assert_eq!(first_try(Changed, true, true, true), None);
+        assert_eq!(first_try(Changed, false, false, true), None);
+    }
+
+    #[test]
+    fn key_state_compares_without_saving() {
+        let mut known = std::collections::BTreeMap::new();
+        assert_eq!(key_state(&known, "10.0.0.2", &[1, 2]), KeyState::New);
+        known.insert("10.0.0.2".to_string(), hex_encode(&[1, 2]));
+        assert_eq!(key_state(&known, "10.0.0.2", &[1, 2]), KeyState::Known);
+        assert_eq!(key_state(&known, "10.0.0.2", &[9, 9]), KeyState::Changed);
+        assert_eq!(known.len(), 1);
     }
 }
