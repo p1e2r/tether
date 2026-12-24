@@ -212,8 +212,10 @@ async fn device(State(st): State<Shared>, u: ApiUser, Path(id): Path<String>) ->
     }
 }
 
-/// Device actions. Every field is optional; the ones given are applied in
-/// this order: alias/note, owner, disabled, new_id.
+/// Device actions. Every field is optional. All of them are checked first
+/// (permissions, and that names and IDs exist), so a refusal changes
+/// nothing; then they're applied in this order: alias/note, names, owner,
+/// disabled, group, strategy, new_id.
 #[derive(Deserialize)]
 struct DeviceUpdate {
     alias: Option<String>,
@@ -242,6 +244,7 @@ async fn update_device(State(st): State<Shared>, u: ApiUser, Path(id): Path<Stri
     let mut id = id;
     let r: actions::Res = (|| {
         let d = actions::device(&st, &a, &id)?;
+        check_device_update(&st, &a, &d, &b)?;
         if b.alias.is_some() || b.note.is_some() {
             actions::device_info(&st, &a, &id, b.alias.as_deref().unwrap_or(&d.alias), b.note.as_deref().unwrap_or(&d.note))?;
         }
@@ -269,6 +272,49 @@ async fn update_device(State(st): State<Shared>, u: ApiUser, Path(id): Path<Stri
         Ok(()) => device(State(st), u, Path(id)).await,
         Err(m) => refused(m),
     }
+}
+
+/// What each change of a device update needs, checked before any is made.
+fn check_device_update(st: &Shared, a: &actions::Actor, d: &crate::db::Device, b: &DeviceUpdate) -> actions::Res {
+    let mine = a.user.is_admin() || d.owner == Some(a.user.id);
+    let on = On::Device(d);
+    if (b.alias.is_some() || b.note.is_some() || b.username.is_some() || b.hostname.is_some()) && !mine {
+        a.need(st, Perm::DevicesEditInfo, on)?;
+    }
+    if [&b.username, &b.hostname].iter().any(|v| v.as_deref().is_some_and(|v| v.trim().chars().count() > 64)) {
+        return Err("Names are up to 64 characters".into());
+    }
+    if let Some(o) = b.owner.as_deref().map(str::trim) {
+        a.need(st, Perm::DevicesAssignToUser, on)?;
+        if !o.is_empty() && st.db.user_by_name(o).map_err(|e| e.to_string())?.is_none() {
+            return Err(format!("No user named {o}"));
+        }
+    }
+    if b.disabled.is_some() && !mine {
+        a.need(st, Perm::DevicesEnableDisable, on)?;
+    }
+    if let Some(g) = b.group {
+        a.need(st, Perm::DevicesChangeGroup, On::Any)?;
+        a.need(st, Perm::DevicesChangeGroup, on)?;
+        policy::group_name(st, true, g)?;
+    }
+    if let Some(s) = b.strategy {
+        a.need(st, Perm::DevicesChangeStrategy, On::Any)?;
+        a.need(st, Perm::DevicesChangeStrategy, on)?;
+        if let Some(s) = s {
+            policy::strategy(st, s)?;
+        }
+    }
+    if let Some(n) = &b.new_id {
+        if !mine {
+            return Err("Only admins and the device's owner can change its ID".into());
+        }
+        let new = crate::auth::validate_new_id(n).map_err(str::to_string)?;
+        if new != d.id && st.db.exists(&new).map_err(|e| e.to_string())? {
+            return Err("That ID is taken".into());
+        }
+    }
+    Ok(())
 }
 
 async fn delete_device(State(st): State<Shared>, u: ApiUser, Path(id): Path<String>) -> Response {
@@ -1419,6 +1465,33 @@ mod tests {
         // A bad value is still refused, and nothing changes.
         let r = http.post(format!("{base}/api/custom-clients/{id}")).bearer_auth(&t).json(&json!({ "accent": "red" })).send().await.unwrap();
         assert_eq!(r.status(), 400);
+    }
+
+    /// A device update that asks for something the caller may not do
+    /// changes nothing.
+    #[tokio::test]
+    async fn device_update_is_all_or_nothing() {
+        let st = crate::test_state();
+        let mk = |name: &str, role: Role| st.db.create_user(name, "h", role, false).unwrap();
+        let (boss, ana) = (mk("boss", Role::Admin), mk("ana", Role::User));
+        let boss_u = st.db.user(boss).unwrap().unwrap();
+        let a = Actor { user: &boss_u, ip: "127.0.0.1", via: "test" };
+        let r = adminroles::create(&st, &a, &adminroles::RoleInput { name: "Desk".into(), kind: Some(adminroles::Kind::Global), permissions: vec![Perm::DevicesView, Perm::DevicesEditInfo], ..Default::default() }).unwrap();
+        adminroles::set_member(&st, &a, r, ana, true).unwrap();
+        let crate::db::RegisterOutcome::Ok(d) = st.db.register("u1", &auth::random_secret(), &[0; 32], "pc", "linux", "x", "0.1", "1.2.3.4").unwrap() else { panic!() };
+        let (base, t) = (serve(&st).await, api_token(&st, ana));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("{base}/api/devices/{}", d.id);
+        let r = http.post(&url).bearer_auth(&t).json(&json!({ "alias": "Front desk", "owner": "boss" })).send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        let dev = st.db.device(&d.id).unwrap().unwrap();
+        assert_eq!((dev.alias.as_str(), dev.owner), ("", None), "nothing was saved");
+        let r = http.post(&url).bearer_auth(&t).json(&json!({ "alias": "Front desk", "group": 999 })).send().await.unwrap();
+        assert_ne!(r.status(), 200);
+        assert_eq!(st.db.device(&d.id).unwrap().unwrap().alias, "");
+        let r = http.post(&url).bearer_auth(&t).json(&json!({ "alias": "Front desk" })).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(st.db.device(&d.id).unwrap().unwrap().alias, "Front desk");
     }
 
     /// A real HTTP round trip: an admin makes a group role over the API, and
