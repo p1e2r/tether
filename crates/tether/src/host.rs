@@ -65,7 +65,7 @@ pub async fn run(
             transport::handshake(sink, stream, &keypair, false, pinned).await
         };
         let punched = async {
-            let (sink, stream) = crate::punch::host(&core, &to_server, &session).await.ok_or_else(|| anyhow!("no direct path"))?;
+            let (sink, stream) = crate::punch::host(&core, &to_server, &session, &controller.ip).await.ok_or_else(|| anyhow!("no direct path"))?;
             transport::handshake(sink, stream, &keypair, false, pinned).await
         };
         let (e, direct) = first_ok(relayed, punched).await?;
@@ -320,12 +320,16 @@ async fn serve(
     // to an account here and its desktop starts on a virtual display.
     // The system service follows the display in front: the login screen
     // before anyone signs in, then their desktop.
+    // A virtual desktop started for a session stops once no session shares it.
+    #[cfg(target_os = "linux")]
+    let mut _desktop: Option<crate::headless::InUse> = None;
     #[cfg(target_os = "linux")]
     if matches!(kind, SessionKind::Control | SessionKind::View) {
         tokio::task::spawn_blocking(crate::headless::follow_x).await?;
+        _desktop = crate::headless::share_current();
     }
     #[cfg(target_os = "linux")]
-    if matches!(kind, SessionKind::Control | SessionKind::View) && crate::headless::allowed(&cfg) && crate::headless::no_desktop() {
+    if _desktop.is_none() && matches!(kind, SessionKind::Control | SessionKind::View) && crate::headless::allowed(&cfg) && crate::headless::no_desktop() {
         let mut error = None;
         let mut started = false;
         for _ in 0..MAX_TRIES {
@@ -336,10 +340,12 @@ async fn serve(
             };
             let who_signs = user.clone();
             match tokio::task::spawn_blocking(move || crate::headless::login(&user, &password)).await? {
-                Ok(shown) => {
-                    info!("{who} signed in to {who_signs} on {shown}");
-                    // The whole host shares this display from now on.
-                    std::env::set_var("DISPLAY", &shown);
+                Ok(desk) => {
+                    info!("{who} signed in to {who_signs} on {}", desk.display);
+                    // The whole host shares this display while it runs.
+                    std::env::set_var("XAUTHORITY", &desk.auth);
+                    std::env::set_var("DISPLAY", &desk.display);
+                    _desktop = Some(desk.in_use);
                     how.push("linux_login");
                     started = true;
                     break;
@@ -498,6 +504,8 @@ async fn serve(
     let audit = |ev: AuditEvent| {
         let _ = to_server.send(ToServer::Audit(ev));
     };
+    // The controller records the session: its file name and since when.
+    let mut ctl_rec: Option<(String, Instant)> = None;
     // This computer records the session itself when its strategy says so.
     let mut rec = None;
     if cfg.record_incoming() && perms.view {
@@ -614,6 +622,20 @@ async fn serve(
                     }
                 }
                 Some(mut m) = peer_rx.recv() => {
+                    // The person here changed what the session may do.
+                    if let Msg::Perms(p) = &m {
+                        if !p.input {
+                            // Keys and buttons held over there would stay down here.
+                            if let Some(inj) = &injector { inj.release_all() }
+                        }
+                        if !p.recording {
+                            if let Some((file, at)) = ctl_rec.take() {
+                                info!("recording by {who} isn't allowed any more ({file})");
+                                audit(AuditEvent::Recording { session: session.to_string(), file: format!("{file} (on the controller)"), seconds: at.elapsed().as_secs(), start: false });
+                                flag(&|i| i.recording = false);
+                            }
+                        }
+                    }
                     // The person here answered or ended a voice call.
                     if let Msg::VoiceState { on, .. } = m {
                         if on && voice.is_none() {
@@ -945,10 +967,15 @@ async fn serve(
                             update_audio!();
                         }
                         Msg::Recording { on, file, seconds } => {
-                            if perms.recording {
-                                info!("{who} {} recording this session ({file})", if on { "started" } else { "stopped" });
-                                audit(AuditEvent::Recording { session: session.to_string(), file: format!("{file} (on the controller)"), seconds, start: on });
-                                flag(&|i| i.recording = on);
+                            if on && perms.recording && ctl_rec.is_none() {
+                                info!("{who} started recording this session ({file})");
+                                audit(AuditEvent::Recording { session: session.to_string(), file: format!("{file} (on the controller)"), seconds, start: true });
+                                flag(&|i| i.recording = true);
+                                ctl_rec = Some((file, Instant::now()));
+                            } else if !on && ctl_rec.take().is_some() {
+                                info!("{who} stopped recording this session ({file})");
+                                audit(AuditEvent::Recording { session: session.to_string(), file: format!("{file} (on the controller)"), seconds, start: false });
+                                flag(&|i| i.recording = false);
                             }
                         }
                         Msg::Clipboard(t) => if perms.clipboard { crate::clipboard::set(t) },
@@ -1051,7 +1078,11 @@ async fn serve(
                             crate::tunnel::connect(id, host, port, tunnels.ev_tx.clone());
                         }
                         Msg::TunnelOpen { id, .. } => tx.send(&Msg::TunnelClose { id }).await?,
-                        Msg::TunnelData { id, data } if perms.tunnel => tunnels.data(id, data),
+                        Msg::TunnelData { id, data } if perms.tunnel => {
+                            if !tunnels.data(id, data).await {
+                                tx.send(&Msg::TunnelClose { id }).await?;
+                            }
+                        }
                         Msg::TunnelClose { id } => {
                             tunnels.close(id);
                         }
@@ -1088,6 +1119,10 @@ async fn serve(
     drop(audio_cap);
     drop(privacy_on);
     drop(blocked);
+    if let Some((file, at)) = ctl_rec.take() {
+        // The session ended while the controller still recorded it.
+        audit(AuditEvent::Recording { session: session.to_string(), file: format!("{file} (on the controller)"), seconds: at.elapsed().as_secs(), start: false });
+    }
     if let Some(r) = rec {
         let name = r.file_name();
         let (path, took) = r.finish();

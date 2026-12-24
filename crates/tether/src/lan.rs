@@ -3,8 +3,8 @@
 use crate::core::CoreRef;
 use std::{
     collections::HashMap,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    time::Duration,
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    time::{Duration, Instant},
 };
 use tether_proto::lan::{self, LanMsg};
 use tokio::net::UdpSocket;
@@ -96,10 +96,16 @@ pub async fn responder(core: CoreRef) {
         };
         info!("answering LAN discovery");
         let mut buf = [0u8; 2048];
+        let mut limit = Limit::default();
         loop {
             tokio::select! {
                 r = sock.recv_from(&mut buf) => {
                     let Ok((n, from)) = r else { continue };
+                    // Only computers on the local network hear who this is,
+                    // and not faster than a few times a second.
+                    if !local_source(from.ip()) || !limit.allow(from.ip(), Instant::now()) {
+                        continue;
+                    }
                     if let Some(LanMsg::Ping { nonce }) = lan::decode(&buf[..n]) {
                         let pong = pong(&core, nonce);
                         let _ = sock.send_to(&lan::encode(&pong), from).await;
@@ -110,6 +116,49 @@ pub async fn responder(core: CoreRef) {
                 }
             }
         }
+    }
+}
+
+/// An address on the local network: private IPv4 ranges, link-local,
+/// loopback, and IPv6 link-local and unique local addresses.
+fn local_source(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.is_private() || a.is_link_local() || a.is_loopback(),
+        IpAddr::V6(a) => match a.to_ipv4_mapped() {
+            Some(v4) => local_source(IpAddr::V4(v4)),
+            None => a.is_loopback() || a.segments()[0] & 0xffc0 == 0xfe80 || a.segments()[0] & 0xfe00 == 0xfc00,
+        },
+    }
+}
+
+/// Answers per second, in all and to one address.
+const ANSWERS_PER_SECOND: u32 = 32;
+const ANSWERS_PER_ASKER: u32 = 4;
+
+/// Keeps discovery answers to a few a second.
+#[derive(Default)]
+struct Limit {
+    /// The current second: when it began and the answers in it, in all
+    /// and by address.
+    since: Option<Instant>,
+    total: u32,
+    by_ip: HashMap<IpAddr, u32>,
+}
+
+impl Limit {
+    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if self.since.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1)) {
+            self.since = Some(now);
+            self.total = 0;
+            self.by_ip.clear();
+        }
+        let mine = self.by_ip.entry(ip).or_insert(0);
+        if self.total >= ANSWERS_PER_SECOND || *mine >= ANSWERS_PER_ASKER {
+            return false;
+        }
+        *mine += 1;
+        self.total += 1;
+        true
     }
 }
 
@@ -181,4 +230,31 @@ pub async fn wake(macs: &[String], last_ip: Option<Ipv4Addr>) -> std::io::Result
         }
     }
     Ok(sent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_local_network_is_answered() {
+        for ip in ["192.168.1.20", "10.1.2.3", "172.16.9.9", "169.254.3.4", "127.0.0.1", "fe80::1", "fd12:3456::9", "::1", "::ffff:192.168.0.5"] {
+            assert!(local_source(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "203.0.113.7", "172.32.0.1", "100.64.0.1", "2001:db8::1", "::ffff:8.8.8.8"] {
+            assert!(!local_source(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn answers_are_rate_limited() {
+        let mut l = Limit::default();
+        let t = Instant::now();
+        let a: IpAddr = "192.168.1.2".parse().unwrap();
+        assert_eq!((0..10).filter(|_| l.allow(a, t)).count(), ANSWERS_PER_ASKER as usize);
+        let many = (0..200u8).filter(|i| l.allow(IpAddr::V4(Ipv4Addr::new(10, 0, 0, *i)), t)).count();
+        assert_eq!(many, (ANSWERS_PER_SECOND - ANSWERS_PER_ASKER) as usize);
+        // A second later it answers again.
+        assert!(l.allow(a, t + Duration::from_secs(1)));
+    }
 }

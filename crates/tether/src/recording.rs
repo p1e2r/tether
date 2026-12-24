@@ -79,6 +79,21 @@ pub fn safe_name(s: &str) -> String {
     s.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).take(40).collect()
 }
 
+/// A new file `dir/base.ext`, or `dir/base (2).ext` and so on when that is
+/// taken. Never opens a file that is already there.
+pub fn create_unique(dir: &Path, base: &str, ext: &str) -> std::io::Result<(File, PathBuf)> {
+    for n in 1..=1000 {
+        let name = if n == 1 { format!("{base}.{ext}") } else { format!("{base} ({n}).{ext}") };
+        let path = dir.join(name);
+        match File::options().write(true).create_new(true).open(&path) {
+            Ok(f) => return Ok((f, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many files with that name"))
+}
+
 /// Writes one recording.
 pub struct Recorder {
     out: BufWriter<File>,
@@ -100,9 +115,10 @@ impl Recorder {
     pub fn create_named(dir: &Path, label: &str, peer: &str, incoming: bool) -> Result<Recorder> {
         std::fs::create_dir_all(dir).with_context(|| format!("can't make {}", dir.display()))?;
         let started = now_unix();
-        let name = format!("{} {} {}.{EXT}", stamp(started), if incoming { "from" } else { "to" }, safe_name(label));
-        let path = dir.join(name);
-        let f = File::options().write(true).create_new(true).open(&path).with_context(|| format!("can't write {}", path.display()))?;
+        let base = format!("{} {} {}", stamp(started), if incoming { "from" } else { "to" }, safe_name(label));
+        // Two sessions with the same computer can start in the same second
+        // (one per display, say): each gets a file of its own.
+        let (f, path) = create_unique(dir, &base, EXT).with_context(|| format!("can't write {}", dir.join(format!("{base}.{EXT}")).display()))?;
         let mut out = BufWriter::with_capacity(256 * 1024, f);
         let header = serde_json::to_vec(&Header { version: 1, started, peer: peer.to_string(), incoming })?;
         out.write_all(MAGIC)?;
@@ -267,7 +283,8 @@ struct FrameRec {
     width: u32,
     height: u32,
     full: bool,
-    tiles: Vec<(u32, u32, Vec<u8>)>,
+    /// x, y, width, height and JPEG of each tile.
+    tiles: Vec<(u32, u32, u32, u32, Vec<u8>)>,
 }
 
 fn parse_frame(p: &[u8]) -> Option<FrameRec> {
@@ -282,9 +299,11 @@ fn parse_frame(p: &[u8]) -> Option<FrameRec> {
     for _ in 0..n {
         let x = u16_at(i)? as u32;
         let y = u16_at(i + 2)? as u32;
+        let w = u16_at(i + 4)? as u32;
+        let h = u16_at(i + 6)? as u32;
         let len = u32_at(i + 8)? as usize;
         let jpeg = p.get(i + 12..i + 12 + len)?.to_vec();
-        tiles.push((x, y, jpeg));
+        tiles.push((x, y, w, h, jpeg));
         i += 12 + len;
     }
     Some(FrameRec { width, height, full, tiles })
@@ -330,9 +349,12 @@ impl Player {
         if f.full || self.picture.dimensions() != (f.width, f.height) {
             self.picture = image::RgbaImage::from_pixel(f.width, f.height, image::Rgba([0, 0, 0, 255]));
         }
-        for (x, y, jpeg) in f.tiles {
-            if let Ok(img) = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg) {
-                image::imageops::replace(&mut self.picture, &img.to_rgba8(), x as i64, y as i64);
+        // As in a live session: only tiles whose JPEG is the size they say,
+        // inside the picture, about two pictures' worth at most.
+        let tiles = crate::controller::tiles_to_decode(f.tiles, f.width, f.height, |t| (t.0, t.1, t.2, t.3, &t.4));
+        for (x, y, w, h, jpeg) in tiles {
+            if let Some(img) = crate::controller::decode_jpeg(&jpeg, w, h) {
+                image::imageops::replace(&mut self.picture, &img, x as i64, y as i64);
             }
         }
         Ok(())
@@ -627,6 +649,21 @@ mod tests {
     fn tile(x: u16, y: u16, w: u16, h: u16, rgb: [u8; 3]) -> Tile {
         let img = image::RgbaImage::from_pixel(w as u32, h as u32, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
         Tile { x, y, w, h, jpeg: jpeg_of(&img).unwrap() }
+    }
+
+    #[test]
+    fn two_recordings_in_the_same_second_both_get_a_file() {
+        let dir = std::env::temp_dir().join(format!("tether-rec-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Recorder::create_named(&dir, "123456789", "a", true).unwrap();
+        let b = Recorder::create_named(&dir, "123456789", "a", true).unwrap();
+        assert_ne!(a.path(), b.path());
+        let (_, p) = create_unique(&dir, "shot", "png").unwrap();
+        let (_, q) = create_unique(&dir, "shot", "png").unwrap();
+        assert_eq!(q.file_name().unwrap(), "shot (2).png");
+        assert_ne!(p, q);
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
