@@ -150,6 +150,18 @@ set `TETHER_PUBLIC_URL` in `compose.yml` to your address, for example
 `wss://remote.example.com`, so the relay hands out the right URL. WebSocket
 upgrades must be allowed on `/ws/`.
 
+The server takes the client's address (for the blocklist, rate limits, the
+audit log and hosts' IP whitelists) from the connection itself. It believes
+the proxy's `CF-Connecting-IP`, `X-Real-IP` or `X-Forwarded-For` header only
+when the connection comes from a trusted proxy: by default one on the same
+computer (127.0.0.0/8 and ::1). A proxy or tunnel on another machine, or in
+another container, must be listed in `TETHER_TRUSTED_PROXIES`, and it must set
+or overwrite that header itself (nginx: `proxy_set_header X-Real-IP
+$remote_addr;`), never pass on one the client sent. In Docker the proxy on the
+host usually reaches the container from the Docker network's gateway (for
+example 172.17.0.1); `docker network inspect` shows it. Without that, every
+client looks like the proxy's address and they share its rate limits.
+
 Server settings (environment): `TETHER_BIND` (default `0.0.0.0:21800`),
 `TETHER_DATA` (default `/data` in Docker), `TETHER_PUBLIC_URL`,
 `TETHER_RELAY_SECRET` (optional; generated and saved if unset),
@@ -165,6 +177,7 @@ download have them, see [Web client](#web-client)). A relay node takes
 | `TETHER_RELAY_TOTAL_MBPS` | Bandwidth limit for everything this relay carries, in Mbit/s (main server or relay node; 0 or unset: none). Wins over Settings › Relays. |
 | `TETHER_RELAY_SESSION_MBPS` | Bandwidth limit per relayed session (both directions together), in Mbit/s. Wins over Settings › Relays. |
 | `TETHER_BLOCKLIST` | A text file of IP addresses and ranges to refuse (`203.0.113.7`, `198.51.100.0/24`, `2001:db8::/32`, one a line, `#` comments). The rendezvous, the relay and the STUN port drop them. Read again within 10 seconds of a change. Works on relay nodes too. |
+| `TETHER_TRUSTED_PROXIES` | Reverse proxies whose client-address headers are believed: IP addresses and ranges, comma-separated (`192.0.2.10, 10.0.0.0/8`), or `none`. Default: this computer only (`127.0.0.0/8, ::1`). Setting it replaces the default. Works on relay nodes too. See [Run the server](#run-the-server). |
 | `TETHER_ALWAYS_USE_RELAY` | `Y`: never help two devices connect directly (no STUN port, no addresses, no hole punching), so every session goes through a relay. Direct LAN connections the apps make on their own are a strategy setting ("direct LAN"). |
 
 Server commands (like RustDesk's `rustdesk-utils`). They work on the data

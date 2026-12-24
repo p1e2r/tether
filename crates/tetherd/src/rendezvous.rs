@@ -24,10 +24,10 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -42,6 +42,64 @@ use tracing::{debug, info, warn};
 
 const RELAY_TTL: u64 = 120;
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Messages queued for one connection; a client that lets more pile up
+/// (it doesn't read them) is dropped.
+const OUTBOX: usize = 256;
+/// Direct (LAN) addresses kept from a device's registration.
+const MAX_DIRECT_ADDRS: usize = 16;
+/// Device and app names, in characters.
+const MAX_NAME: usize = 128;
+/// New devices registered from one address, per [`NEW_DEVICES_WINDOW`].
+const NEW_DEVICES_PER_IP: usize = 100;
+const NEW_DEVICES_WINDOW: u64 = 600;
+/// Session requests per connection per minute, and per address per
+/// [`CONNECTS_WINDOW`] (each refused one is an audit entry).
+const CONNECTS_PER_CONN: usize = 20;
+const CONNECTS_PER_IP: usize = 200;
+const CONNECTS_WINDOW: u64 = 600;
+/// Session requests waiting for one device's answer at once, and in all.
+const MAX_PENDING_PER_TARGET: usize = 8;
+const MAX_PENDING: usize = 50_000;
+/// Online-status questions per connection per minute (the app asks every 30 s).
+const QUERIES_PER_MINUTE: usize = 30;
+/// Running sessions one device can have listed, and in all.
+const MAX_LIVE_PER_HOST: usize = 64;
+const MAX_LIVE: usize = 10_000;
+/// Hole-punching addresses passed on per side.
+const MAX_PUNCH_ADDRS: usize = 8;
+
+/// The queue of messages to one connection. Bounded: when it is full the
+/// connection is told to end (see `handle`).
+#[derive(Clone)]
+pub struct Outbox {
+    tx: mpsc::Sender<FromServer>,
+    full: Arc<tokio::sync::Notify>,
+}
+
+impl Outbox {
+    fn new() -> (Self, mpsc::Receiver<FromServer>) {
+        let (tx, rx) = mpsc::channel(OUTBOX);
+        (Outbox { tx, full: Arc::default() }, rx)
+    }
+
+    /// Queue a message; false if the connection is gone or its queue is full
+    /// (then the connection ends).
+    fn send(&self, m: FromServer) -> bool {
+        match self.tx.try_send(m) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.full.notify_one();
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    fn same_channel(&self, other: &Outbox) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
+}
 
 /// The account a connection is logged in to (through a device-login token).
 #[derive(Debug, Clone)]
@@ -63,7 +121,7 @@ pub enum Ctl {
 
 struct Online {
     conn: u64,
-    tx: mpsc::UnboundedSender<FromServer>,
+    tx: Outbox,
     ctl: mpsc::UnboundedSender<Ctl>,
     pubkey: Vec<u8>,
     direct_addrs: Vec<String>,
@@ -85,7 +143,7 @@ struct Asker {
 }
 
 struct Pending {
-    ctl: mpsc::UnboundedSender<FromServer>,
+    ctl: Outbox,
     req: u32,
     relay: RelayInfo,
     host_id: String,
@@ -118,23 +176,36 @@ pub struct Hub {
     online: Mutex<HashMap<String, Online>>,
     pending: Mutex<HashMap<String, Pending>>,
     /// Sessions the host accepted, until it reports the start (or a while passes).
-    accepted: Mutex<HashMap<String, (Asker, u64)>>,
+    accepted: Mutex<HashMap<String, AcceptedSession>>,
     live: Mutex<HashMap<String, LiveSession>>,
     /// Accepted sessions whose two sides may swap addresses for hole punching.
     punch: Mutex<HashMap<String, PunchPair>>,
     next_conn: AtomicU64,
+    /// Addresses the STUN port answered lately (see `stun::Seen`).
+    pub stun_seen: Arc<crate::stun::Seen>,
+}
+
+/// A session its host accepted, until the host reports that it started.
+struct AcceptedSession {
+    asker: Asker,
+    /// The device that accepted it: only it may report the start.
+    host_id: String,
+    at: u64,
 }
 
 /// The two sides of a session, for passing on `Punch` messages once each.
 struct PunchPair {
-    host: mpsc::UnboundedSender<FromServer>,
-    ctl: mpsc::UnboundedSender<FromServer>,
+    host: Outbox,
+    ctl: Outbox,
     /// Older apps don't know the `Punch` message: never sent to them.
     host_punch: bool,
     ctl_punch: bool,
     host_sent: bool,
     ctl_sent: bool,
     at: u64,
+    /// Each side's address as the rendezvous sees it.
+    host_ip: String,
+    ctl_ip: String,
 }
 
 /// How long after the host accepts the two sides may swap addresses.
@@ -180,7 +251,7 @@ impl Hub {
         let Some(l) = self.live_session(session) else { return false };
         let online = self.online.lock().unwrap();
         match online.get(&l.host_id) {
-            Some(h) => h.tx.send(FromServer::Kill { session: session.to_string() }).is_ok(),
+            Some(h) => h.tx.send(FromServer::Kill { session: session.to_string() }),
             None => false,
         }
     }
@@ -292,10 +363,31 @@ enum Flow {
 async fn handle(st: Shared, sock: WebSocket, ip: String, base: String) -> anyhow::Result<()> {
     let conn = st.hub.next_conn.fetch_add(1, Ordering::Relaxed);
     let (mut sink, mut stream) = sock.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<FromServer>();
+    let (tx, mut rx) = Outbox::new();
+    let full = tx.full.clone();
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Ctl>();
-    let writer = tokio::spawn(async move {
-        while let Some(m) = rx.recv().await {
+    // Told when the connection ends: other connections may still hold a copy
+    // of `tx` for a while (a pending session), so don't wait for them.
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut writer = tokio::spawn(async move {
+        loop {
+            let m = tokio::select! {
+                m = rx.recv() => match m {
+                    Some(m) => m,
+                    None => break,
+                },
+                _ = &mut done_rx => {
+                    // Send what is queued, then close.
+                    rx.close();
+                    while let Ok(m) = rx.try_recv() {
+                        let Ok(b) = tether_proto::encode(&m) else { continue };
+                        if sink.send(Message::Binary(b.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            };
             let Ok(b) = tether_proto::encode(&m) else { continue };
             if sink.send(Message::Binary(b.into())).await.is_err() {
                 break;
@@ -305,6 +397,7 @@ async fn handle(st: Shared, sock: WebSocket, ip: String, base: String) -> anyhow
     });
 
     let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false, punch: false };
+    let stalled = std::sync::atomic::AtomicBool::new(false);
     let result = async {
         loop {
             let msg = tokio::select! {
@@ -318,6 +411,10 @@ async fn handle(st: Shared, sock: WebSocket, ip: String, base: String) -> anyhow
                         break;
                     }
                     continue;
+                }
+                _ = full.notified() => {
+                    stalled.store(true, Ordering::Relaxed);
+                    anyhow::bail!("it doesn't read its messages");
                 }
             };
             let bytes = match msg {
@@ -341,22 +438,32 @@ async fn handle(st: Shared, sock: WebSocket, ip: String, base: String) -> anyhow
     .await;
 
     if let Some(id) = &me.id {
-        let mut online = st.hub.online.lock().unwrap();
-        if online.get(id).is_some_and(|o| o.conn == conn) {
-            online.remove(id);
-            info!("device {id} offline");
-            drop(online);
-            // Sessions it hosted can't be reported or ended from here any more.
-            st.hub.live.lock().unwrap().retain(|_, l| l.host_id != *id);
-            let _ = st.db.touch_device(id);
-        }
+        went_offline(&st, conn, id);
     }
     drop(tx);
-    let _ = writer.await;
+    let _ = done_tx.send(());
+    // A client that stopped reading gets no more time.
+    if stalled.load(Ordering::Relaxed) || tokio::time::timeout(Duration::from_secs(10), &mut writer).await.is_err() {
+        writer.abort();
+    }
     result
 }
 
-fn on_ctl(tx: &mpsc::UnboundedSender<FromServer>, me: &mut Me, c: Ctl) -> Flow {
+/// The device `id` on connection `conn` is gone (unless a newer connection
+/// took its place).
+fn went_offline(st: &Shared, conn: u64, id: &str) {
+    let mut online = st.hub.online.lock().unwrap();
+    if online.get(id).is_some_and(|o| o.conn == conn) {
+        online.remove(id);
+        info!("device {id} offline");
+        drop(online);
+        // Sessions it hosted can't be reported or ended from here any more.
+        st.hub.live.lock().unwrap().retain(|_, l| l.host_id != *id);
+        let _ = st.db.touch_device(id);
+    }
+}
+
+fn on_ctl(tx: &Outbox, me: &mut Me, c: Ctl) -> Flow {
     match c {
         Ctl::Renamed(id) => {
             me.id = Some(id.clone());
@@ -375,13 +482,39 @@ fn on_ctl(tx: &mpsc::UnboundedSender<FromServer>, me: &mut Me, c: Ctl) -> Flow {
     Flow::Continue
 }
 
+/// Who presents a device-login token.
+#[derive(Clone, Copy)]
+enum Presenter<'a> {
+    /// A connection registered as this device.
+    Device(&'a str),
+    /// A connection that only said `Hello`, from this address.
+    Hello(&'a str),
+}
+
 /// Look up a device-login token and bind the device to its account.
-fn bind_account(st: &Shared, device_id: Option<&str>, token: &str) -> Option<Account> {
+fn bind_account(st: &Shared, who: Presenter, token: &str) -> Option<Account> {
     let (tok, user) = st.db.check_token(&auth::hash_token(token), TokenKind::Device).ok()??;
     if crate::login::device_login_expired(st, &tok, &user) {
         crate::login::end_expired_device_login(st, &tok, &user);
         return None;
     }
+    let device_id = match who {
+        Presenter::Device(d) => Some(d),
+        Presenter::Hello(ip) => {
+            // A login made in the app belongs to the device it was made on.
+            // Another app process on that computer (it says Hello while the
+            // host process is registered) may use it: it comes from the
+            // same address as that device's own connection.
+            if let Some(dev) = tok.device_id.as_deref() {
+                let here = st.hub.online.lock().unwrap().get(dev).is_some_and(|o| o.ip == ip);
+                if !here {
+                    debug!("device login of {dev} presented by another connection from {ip}: refused");
+                    return None;
+                }
+            }
+            None
+        }
+    };
     if let Some(dev) = device_id {
         // A login belongs to the device it was made on.
         if tok.device_id.as_deref().is_some_and(|d| d != dev) {
@@ -407,7 +540,7 @@ fn set_online_account(st: &Shared, me: &Me) {
 fn on_message(
     st: &Shared,
     conn: u64,
-    tx: &mpsc::UnboundedSender<FromServer>,
+    tx: &Outbox,
     ctl: &mpsc::UnboundedSender<Ctl>,
     me: &mut Me,
     ip: &str,
@@ -420,10 +553,18 @@ fn on_message(
     }
     match m {
         ToServer::Register { uuid, secret, pubkey, hostname, os, username, version, direct_addrs, account_token } => {
-            if uuid.is_empty() || uuid.len() > 64 || secret.len() < 16 || pubkey.len() != 32 {
+            if uuid.is_empty() || uuid.len() > 64 || secret.len() < 16 || secret.len() > 256 || pubkey.len() != 32 {
                 let _ = tx.send(FromServer::Error("invalid registration".into()));
                 return Ok(Flow::Close);
             }
+            // Each new uuid is a new device row: limited per address.
+            if !st.db.uuid_known(&uuid)? && !st.throttle.allow(&format!("new-device:{ip}"), NEW_DEVICES_PER_IP, NEW_DEVICES_WINDOW, crate::now()) {
+                warn!("too many new devices from {ip}: registration refused");
+                let _ = tx.send(FromServer::Error("Too many new devices from this address; try again in a few minutes".into()));
+                return Ok(Flow::Close);
+            }
+            let hostname = cut(&hostname, MAX_NAME);
+            let direct_addrs = clean_direct_addrs(direct_addrs);
             match st.db.register(&uuid, &secret, &pubkey, &hostname, &os, &username, &version, ip)? {
                 RegisterOutcome::BadSecret => {
                     warn!("register with wrong secret for uuid {uuid} from {ip}");
@@ -435,11 +576,16 @@ fn on_message(
                     return Ok(Flow::Close);
                 }
                 RegisterOutcome::Ok(dev) => {
-                    info!("device {} online ({hostname}, {os}) from {ip}", dev.id);
+                    info!("device {} online ({hostname}, {}) from {ip}", dev.id, cut(&os, 32));
+                    // Registering again as another device: the first one is
+                    // no longer online on this connection.
+                    if let Some(prev) = me.id.as_deref().filter(|p| *p != dev.id) {
+                        went_offline(st, conn, prev);
+                    }
                     me.id = Some(dev.id.clone());
                     me.pubkey = Some(pubkey.clone());
                     me.name = hostname;
-                    me.account = account_token.as_deref().and_then(|t| bind_account(st, Some(&dev.id), t));
+                    me.account = account_token.as_deref().and_then(|t| bind_account(st, Presenter::Device(&dev.id), t));
                     let strategy = st.db.effective_strategy(&dev.id).unwrap_or_default();
                     let old = st.hub.online.lock().unwrap().insert(
                         dev.id.clone(),
@@ -454,7 +600,7 @@ fn on_message(
                             strategy: strategy.clone(),
                         },
                     );
-                    if let Some(old) = old {
+                    if let Some(old) = old.filter(|o| o.conn != conn) {
                         let _ = old.tx.send(FromServer::Error("replaced by a newer connection".into()));
                     }
                     let _ = tx.send(FromServer::Registered {
@@ -467,8 +613,12 @@ fn on_message(
             }
         }
         ToServer::Hello { name, account_token } => {
-            me.name = name;
-            me.account = account_token.as_deref().and_then(|t| bind_account(st, None, t));
+            me.name = cut(&name, MAX_NAME);
+            let who = match me.id.as_deref() {
+                Some(id) => Presenter::Device(id),
+                None => Presenter::Hello(ip),
+            };
+            me.account = account_token.as_deref().and_then(|t| bind_account(st, who, t));
             let _ = tx.send(FromServer::HelloOk { account: me.account.as_ref().map(|a| a.name.clone()) });
         }
         ToServer::WebHello { ticket, pubkey } => {
@@ -494,7 +644,7 @@ fn on_message(
         ToServer::Ping(n) => {
             let _ = tx.send(FromServer::Pong(n));
         }
-        ToServer::Connect { req, target, kind } if me.web && !st.throttle.allow(&format!("web-connect:{ip}"), 30, 600, crate::now()) => {
+        ToServer::Connect { req, target, kind } if !connect_allowed(st, conn, me, ip) => {
             let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::Denied("Too many attempts from this address; wait a few minutes".into()) });
             let _ = (target, kind);
         }
@@ -514,8 +664,8 @@ fn on_message(
             {
                 let now = crate::now();
                 let mut acc = st.hub.accepted.lock().unwrap();
-                acc.retain(|_, (_, t)| now.saturating_sub(*t) < 600);
-                acc.insert(session.clone(), (p.asker.clone(), now));
+                acc.retain(|_, a| now.saturating_sub(a.at) < 600);
+                acc.insert(session.clone(), AcceptedSession { asker: p.asker.clone(), host_id: p.host_id.clone(), at: now });
             }
             {
                 let now = crate::now();
@@ -530,7 +680,20 @@ fn on_message(
                         let _ = p.ctl.send(FromServer::Punch { session: session.clone(), addrs: vec![] });
                     }
                 } else if me.punch && p.ctl_punch {
-                    punch.insert(session.clone(), PunchPair { host: tx.clone(), ctl: p.ctl.clone(), host_punch: true, ctl_punch: true, host_sent: false, ctl_sent: false, at: now });
+                    punch.insert(
+                        session.clone(),
+                        PunchPair {
+                            host: tx.clone(),
+                            ctl: p.ctl.clone(),
+                            host_punch: true,
+                            ctl_punch: true,
+                            host_sent: false,
+                            ctl_sent: false,
+                            at: now,
+                            host_ip: ip.to_string(),
+                            ctl_ip: p.asker.controller.ip.clone(),
+                        },
+                    );
                 } else if me.punch {
                     // An older controller: tell the host not to wait for it.
                     let _ = tx.send(FromServer::Punch { session: session.clone(), addrs: vec![] });
@@ -551,6 +714,9 @@ fn on_message(
         }
         ToServer::Punch { session, addrs } => pass_punch(st, tx, session, addrs),
         ToServer::QueryOnline { ids } => {
+            if !st.throttle.allow(&format!("query-online:{conn}"), QUERIES_PER_MINUTE, 60, crate::now()) {
+                return Ok(Flow::Continue);
+            }
             // Registered devices only, so the list can't be read anonymously.
             let online = st.hub.online.lock().unwrap();
             let ids = if me.id.is_none() { Vec::new() } else { ids.into_iter().take(200).filter(|id| online.contains_key(id)).collect() };
@@ -582,7 +748,7 @@ fn on_message(
             };
             match account_token {
                 Some(t) => {
-                    me.account = bind_account(st, Some(&id), &t);
+                    me.account = bind_account(st, Presenter::Device(&id), &t);
                 }
                 None => {
                     // Log out: forget the login token and let the device go.
@@ -779,7 +945,7 @@ fn sso_poll(st: &Shared, me: &mut Me, ip: &str, poll: &str) -> Option<LoginResul
     }
 }
 
-fn change_id(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &mut Me, ip: &str, new_id: &str) {
+fn change_id(st: &Shared, tx: &Outbox, me: &mut Me, ip: &str, new_id: &str) {
     let fail = |m: &str| {
         let _ = tx.send(FromServer::ChangeIdFailed(m.into()));
     };
@@ -825,8 +991,18 @@ fn change_id(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &mut Me, i
     let _ = tx.send(FromServer::IdChanged { id: new });
 }
 
+/// Session requests are limited per connection and per address (a web
+/// browser's more tightly).
+fn connect_allowed(st: &Shared, conn: u64, me: &Me, ip: &str) -> bool {
+    let now = crate::now();
+    if me.web {
+        return st.throttle.allow(&format!("web-connect:{ip}"), 30, 600, now);
+    }
+    st.throttle.allow(&format!("connect:{conn}"), CONNECTS_PER_CONN, 60, now) && st.throttle.allow(&format!("connect-ip:{ip}"), CONNECTS_PER_IP, CONNECTS_WINDOW, now)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &str, base: &str, req: u32, target: String, kind: SessionKind) -> anyhow::Result<()> {
+fn connect(st: &Shared, tx: &Outbox, me: &Me, ip: &str, base: &str, req: u32, target: String, kind: SessionKind) -> anyhow::Result<()> {
     let mut asker = Asker {
         controller: Controller { id: me.id.clone(), name: me.name.clone(), user: me.account.as_ref().map(|a| a.name.clone()), ip: ip.to_string() },
         kind,
@@ -895,9 +1071,8 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
     if strategy.allow_privacy == Some(false) {
         perms.privacy = false;
     }
-    let online = st.hub.online.lock().unwrap();
-    let Some(host) = online.get(&target) else {
-        drop(online);
+    let host = st.hub.online.lock().unwrap().get(&target).map(|h| (h.tx.clone(), h.ip.clone()));
+    let Some((host_tx, host_ip)) = host else {
         conn_audit(st, "offline", &target, &asker, "", "");
         let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::Offline });
         return Ok(());
@@ -906,12 +1081,12 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
     let now = crate::now();
     // The relay nearest the host (or the least busy), else this server's own.
     let preferred = st.db.device_relay(&target).ok().flatten();
-    let relay = crate::relays::pick(st, base, &host.ip, ip, preferred);
+    let relay = crate::relays::pick(st, base, &host_ip, ip, preferred);
     let url = format!("{}/ws/relay", relay.base);
     let host_relay = RelayInfo { url: url.clone(), token: relay_token::issue_for(&relay.secret, &relay.token_id, &format!("{session}:h"), now, RELAY_TTL) };
     let ctl_relay = RelayInfo { url, token: relay_token::issue_for(&relay.secret, &relay.token_id, &format!("{session}:c"), now, RELAY_TTL) };
     asker.relay = relay.name.clone();
-    let _ = host.tx.send(FromServer::Incoming {
+    let incoming = FromServer::Incoming {
         session: session.clone(),
         relay: host_relay,
         controller: asker.controller.clone(),
@@ -919,10 +1094,26 @@ fn connect(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, me: &Me, ip: &st
         perms,
         controller_pubkey: me.pubkey.clone(),
         force: force.intersect(perms),
-    });
-    drop(online);
+    };
+    // Waiting for the host's answer, recorded before the host hears of it
+    // so its answer always finds it. A few at a time per device.
+    {
+        let mut pending = st.hub.pending.lock().unwrap();
+        if pending.len() >= MAX_PENDING || pending.values().filter(|p| p.host_id == target).count() >= MAX_PENDING_PER_TARGET {
+            drop(pending);
+            let _ = tx.send(FromServer::ConnectResult { req, result: ConnectResult::Denied("that computer has too many session requests waiting; try again in a moment".into()) });
+            return Ok(());
+        }
+        pending.insert(session.clone(), Pending { ctl: tx.clone(), req, relay: ctl_relay, host_id: target.clone(), asker, ctl_punch: me.punch });
+    }
+    if !host_tx.send(incoming) {
+        // Its connection just ended (or stopped reading).
+        if let Some(p) = st.hub.pending.lock().unwrap().remove(&session) {
+            let _ = p.ctl.send(FromServer::ConnectResult { req, result: ConnectResult::Offline });
+        }
+        return Ok(());
+    }
     info!("session {}: {:?} -> {target} ({kind:?}) via relay {}", &session[..8], me.id, relay.name);
-    st.hub.pending.lock().unwrap().insert(session.clone(), Pending { ctl: tx.clone(), req, relay: ctl_relay, host_id: target, asker, ctl_punch: me.punch });
     let st2 = st.clone();
     tokio::spawn(async move {
         tokio::time::sleep(ACCEPT_TIMEOUT).await;
@@ -979,7 +1170,28 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
     let live = |session: &str| st.hub.live.lock().unwrap().get(session).filter(|l| l.host_id == host_id).cloned();
     match ev {
         AuditEvent::SessionStart { session, peer_id, peer_name, peer_user, kind, direct, auth } => {
-            let asked = st.hub.accepted.lock().unwrap().remove(&session).map(|(a, _)| a);
+            // Only the device that accepted a session reports its start.
+            let asked = {
+                let mut acc = st.hub.accepted.lock().unwrap();
+                match acc.get(&session) {
+                    Some(a) if a.host_id == host_id => acc.remove(&session).map(|a| a.asker),
+                    Some(_) => {
+                        debug!("session start from {host_id} for another device's session: dropped");
+                        return;
+                    }
+                    None => None,
+                }
+            };
+            if asked.is_none() {
+                // Not through this server: a direct LAN session the host
+                // names itself, or one it already reported.
+                let own = st.hub.live.lock().unwrap().get(&session).is_some_and(|l| l.host_id == host_id);
+                let lan = direct && session.starts_with("direct-") && session.len() <= 64;
+                if !own && !lan {
+                    debug!("session start from {host_id} for a session the server doesn't know: dropped");
+                    return;
+                }
+            }
             let ip = asked.as_ref().map(|a| a.controller.ip.clone()).unwrap_or_else(|| if direct { peer_name.clone() } else { String::new() });
             // The server's own record of who logged in wins over the host's report.
             let user = asked.as_ref().and_then(|a| a.controller.user.clone()).or(peer_user);
@@ -998,8 +1210,21 @@ fn host_audit(st: &Shared, host_id: &str, host_name: &str, ev: AuditEvent) {
             };
             {
                 let mut live = st.hub.live.lock().unwrap();
-                if live.len() < 10_000 {
-                    live.insert(session.clone(), l);
+                match live.get(&session) {
+                    // Another device's running session: never overwritten.
+                    Some(other) if other.host_id != host_id => {
+                        debug!("session start from {host_id} for another device's running session: dropped");
+                        return;
+                    }
+                    Some(_) => {
+                        live.insert(session.clone(), l);
+                    }
+                    None => {
+                        let mine = live.values().filter(|l| l.host_id == host_id).count();
+                        if live.len() < MAX_LIVE && mine < MAX_LIVE_PER_HOST {
+                            live.insert(session.clone(), l);
+                        }
+                    }
                 }
             }
             st.audit(NewAudit {
@@ -1117,19 +1342,40 @@ fn cut(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// A device's direct (LAN) addresses: socket addresses only, a few of them.
+fn clean_direct_addrs(addrs: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in addrs {
+        if out.len() >= MAX_DIRECT_ADDRS {
+            break;
+        }
+        if a.len() > 64 {
+            continue;
+        }
+        let Ok(sa) = a.trim().parse::<SocketAddr>() else { continue };
+        if sa.port() == 0 || sa.ip().is_unspecified() || sa.ip().is_multicast() {
+            continue;
+        }
+        let s = sa.to_string();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// Pass one side's punch addresses to the other side of the session, once
 /// per side, within a minute of the host accepting it.
-fn pass_punch(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, session: String, addrs: Vec<String>) {
-    let addrs: Vec<String> = addrs.into_iter().filter(|a| a.len() <= 64).take(8).collect();
+fn pass_punch(st: &Shared, tx: &Outbox, session: String, addrs: Vec<String>) {
     let now = crate::now();
     let mut punch = st.hub.punch.lock().unwrap();
     let Some(p) = punch.get_mut(&session).filter(|p| now.saturating_sub(p.at) < PUNCH_WINDOW) else { return };
-    let to = if tx.same_channel(&p.host) && !p.host_sent {
+    let (to, from_ip, other_ip) = if tx.same_channel(&p.host) && !p.host_sent {
         p.host_sent = true;
-        p.ctl_punch.then(|| p.ctl.clone())
+        (p.ctl_punch.then(|| p.ctl.clone()), p.host_ip.clone(), p.ctl_ip.clone())
     } else if tx.same_channel(&p.ctl) && !p.ctl_sent {
         p.ctl_sent = true;
-        p.host_punch.then(|| p.host.clone())
+        (p.host_punch.then(|| p.host.clone()), p.ctl_ip.clone(), p.host_ip.clone())
     } else {
         return;
     };
@@ -1138,7 +1384,49 @@ fn pass_punch(st: &Shared, tx: &mpsc::UnboundedSender<FromServer>, session: Stri
     }
     drop(punch);
     if let Some(to) = to {
+        let addrs = punch_addrs(addrs, &from_ip, &other_ip, |ip| st.hub.stun_seen.recent(ip, now));
         let _ = to.send(FromServer::Punch { session, addrs });
+    }
+}
+
+/// The punch addresses worth passing on from a side whose rendezvous
+/// address is `from_ip` (the other side's is `other_ip`): its own public
+/// address, one our STUN port answered lately (a device on IPv4 may reach
+/// the rendezvous over IPv6), and local network addresses only when both
+/// sides are behind the same public address. The other side sends punch
+/// packets to these, so nothing else is passed on.
+fn punch_addrs(addrs: Vec<String>, from_ip: &str, other_ip: &str, stun_seen: impl Fn(IpAddr) -> bool) -> Vec<String> {
+    use tether_proto::ipmatch::parse_ip;
+    let from = parse_ip(from_ip);
+    let same_site = from.is_some() && from == parse_ip(other_ip);
+    let mut out: Vec<String> = Vec::new();
+    for a in addrs {
+        if out.len() >= MAX_PUNCH_ADDRS {
+            break;
+        }
+        if a.len() > 64 {
+            continue;
+        }
+        let Ok(sa) = a.trim().parse::<SocketAddr>() else { continue };
+        let Some(ip) = parse_ip(&sa.ip().to_string()) else { continue };
+        if sa.port() == 0 || ip.is_unspecified() || ip.is_multicast() || ip.is_loopback() {
+            continue;
+        }
+        let ok = Some(ip) == from || (same_site && is_local_network(ip)) || (!is_local_network(ip) && stun_seen(ip));
+        let s = SocketAddr::new(ip, sa.port()).to_string();
+        if ok && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// A private or local network address (RFC 1918, shared address space,
+/// IPv6 unique local).
+fn is_local_network(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
     }
 }
 
@@ -1155,6 +1443,9 @@ fn take_pending(st: &Shared, session: &str, me: &Me) -> Option<Pending> {
 mod tests {
     use super::*;
     use tether_proto::{msg::SessionKind, rendezvous::Controller};
+    fn accepted_entry(host: &str, asker: Asker, at: u64) -> AcceptedSession {
+        AcceptedSession { asker, host_id: host.into(), at }
+    }
 
     /// A host asks for the STUN port, then accepts a session from a
     /// controller that punches too: what each side hears.
@@ -1163,9 +1454,9 @@ mod tests {
             c.always_relay = always_relay;
             c.stun_public = Some(":21800".into());
         });
-        let (htx, mut hrx) = mpsc::unbounded_channel();
+        let (htx, mut hrx) = Outbox::new();
         let (hctl, _hctl_rx) = mpsc::unbounded_channel();
-        let (ctx, mut crx) = mpsc::unbounded_channel();
+        let (ctx, mut crx) = Outbox::new();
         st.hub.online.lock().unwrap().insert(
             "111".into(),
             Online { conn: 1, tx: htx.clone(), ctl: hctl.clone(), pubkey: vec![1; 32], direct_addrs: vec!["192.168.1.5:21801".into()], ip: "203.0.113.5".into(), account: None, strategy: Strategy::default() },
@@ -1185,10 +1476,245 @@ mod tests {
         (h, c)
     }
 
+    /// Register a device on its own connection; returns its ID and channels.
+    fn register(st: &Shared, conn: u64, uuid: &str, ip: &str) -> (String, Outbox, mpsc::Receiver<FromServer>, Me) {
+        let (tx, mut rx) = Outbox::new();
+        let (ctl, _ctl_rx) = mpsc::unbounded_channel();
+        let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false, punch: false };
+        on_message(st, conn, &tx, &ctl, &mut me, ip, "ws://x", reg_msg(uuid, vec![], "pc".into())).unwrap();
+        let id = loop {
+            match rx.try_recv() {
+                Ok(FromServer::Registered { id, .. }) => break id,
+                Ok(_) => continue,
+                Err(e) => panic!("not registered: {e:?}"),
+            }
+        };
+        (id, tx, rx, me)
+    }
+
+    fn reg_msg(uuid: &str, direct_addrs: Vec<String>, hostname: String) -> ToServer {
+        ToServer::Register {
+            uuid: uuid.into(),
+            secret: "0123456789abcdef0123".into(),
+            pubkey: vec![3; 32],
+            hostname,
+            os: "linux".into(),
+            username: "u".into(),
+            version: "0.1.2".into(),
+            direct_addrs,
+            account_token: None,
+        }
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<FromServer>) -> Vec<FromServer> {
+        let mut v = vec![];
+        while let Ok(m) = rx.try_recv() {
+            v.push(m);
+        }
+        v
+    }
+
+    #[test]
+    fn register_caps_and_replaces() {
+        let st = crate::test_state();
+        let (tx, mut rx) = Outbox::new();
+        let (ctl, _ctl_rx) = mpsc::unbounded_channel();
+        let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false, punch: false };
+        let addrs: Vec<String> = (0..500).map(|i| format!("10.0.{}.{}:21801", i / 250, i % 250)).chain(std::iter::once("x".repeat(10_000))).collect();
+        on_message(&st, 1, &tx, &ctl, &mut me, "203.0.113.5", "ws://x", reg_msg("uuid-a", addrs, "h".repeat(100_000))).unwrap();
+        let first = me.id.clone().unwrap();
+        {
+            let online = st.hub.online.lock().unwrap();
+            let o = online.get(&first).unwrap();
+            assert!(o.direct_addrs.len() <= MAX_DIRECT_ADDRS, "{} direct addresses kept", o.direct_addrs.len());
+            assert!(o.direct_addrs.iter().all(|a| a.parse::<SocketAddr>().is_ok()));
+        }
+        assert!(me.name.chars().count() <= MAX_NAME, "name of {} bytes kept", me.name.len());
+        // A second Register on the same connection, as another device: the
+        // first one is no longer listed as online.
+        on_message(&st, 1, &tx, &ctl, &mut me, "203.0.113.5", "ws://x", reg_msg("uuid-b", vec![], "pc".into())).unwrap();
+        let second = me.id.clone().unwrap();
+        assert_ne!(first, second);
+        assert!(!st.hub.is_online(&first), "the first registration stays online forever");
+        assert!(st.hub.is_online(&second));
+        // Hello's name is capped too.
+        let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false, punch: false };
+        on_message(&st, 2, &tx, &ctl, &mut me, "203.0.113.6", "ws://x", ToServer::Hello { name: "é".repeat(50_000), account_token: None }).unwrap();
+        assert!(me.name.chars().count() <= MAX_NAME && me.name.chars().all(|c| c == 'é'));
+        let _ = drain(&mut rx);
+    }
+
+    #[test]
+    fn new_devices_per_address_are_limited() {
+        let st = crate::test_state();
+        let (tx, mut rx) = Outbox::new();
+        let (ctl, _ctl_rx) = mpsc::unbounded_channel();
+        let mut made = 0;
+        for i in 0..200 {
+            let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false, punch: false };
+            on_message(&st, 100 + i, &tx, &ctl, &mut me, "203.0.113.7", "ws://x", reg_msg(&format!("uuid-{i}"), vec![], "pc".into())).unwrap();
+            if me.id.is_some() {
+                made += 1;
+            }
+        }
+        assert!(made <= NEW_DEVICES_PER_IP, "{made} devices made from one address");
+        // A known device still registers from that address.
+        let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false, punch: false };
+        on_message(&st, 999, &tx, &ctl, &mut me, "203.0.113.7", "ws://x", reg_msg("uuid-0", vec![], "pc".into())).unwrap();
+        assert!(me.id.is_some());
+        let _ = drain(&mut rx);
+    }
+
+    #[test]
+    fn reply_queue_is_bounded() {
+        let st = crate::test_state();
+        let (tx, rx) = Outbox::new();
+        let (ctl, _ctl_rx) = mpsc::unbounded_channel();
+        let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false, punch: false };
+        // A client that sends but never reads.
+        for n in 0..5_000 {
+            let _ = on_message(&st, 1, &tx, &ctl, &mut me, "203.0.113.5", "ws://x", ToServer::Ping(n));
+        }
+        assert!(rx.len() <= OUTBOX, "{} replies queued", rx.len());
+        // The connection is told to end.
+        assert!(futures_util::FutureExt::now_or_never(tx.full.notified()).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_is_throttled() {
+        let st = crate::test_state();
+        let (host, _htx, mut hrx, _hme) = register(&st, 1, "uuid-host", "203.0.113.5");
+        let (tx, mut rx) = Outbox::new();
+        let (ctl, _ctl_rx) = mpsc::unbounded_channel();
+        let mut me = Me { id: None, pubkey: Some(vec![4; 32]), name: "ctl".into(), account: None, web: false, punch: false };
+        for req in 0..100 {
+            on_message(&st, 2, &tx, &ctl, &mut me, "198.51.100.2", "ws://x", ToServer::Connect { req, target: host.clone(), kind: SessionKind::Control }).unwrap();
+        }
+        let incoming: Vec<String> = drain(&mut hrx).into_iter().filter_map(|m| if let FromServer::Incoming { session, .. } = m { Some(session) } else { None }).collect();
+        assert!(incoming.len() <= MAX_PENDING_PER_TARGET, "{} session requests reached the host", incoming.len());
+        assert!(!incoming.is_empty());
+        // Each one the host heard of is waiting for its answer.
+        let pending = st.hub.pending.lock().unwrap();
+        assert!(incoming.iter().all(|s| pending.contains_key(s)));
+        drop(pending);
+        let _ = drain(&mut rx);
+        // Offline targets: each refused Connect is an audit row; bounded too.
+        st.db.prune_audit(i64::MAX).unwrap();
+        let (tx, mut rx) = Outbox::new();
+        st.hub.online.lock().unwrap().clear();
+        for conn in 0..20u64 {
+            for req in 0..50 {
+                on_message(&st, 100 + conn, &tx, &ctl, &mut me, "198.51.100.4", "ws://x", ToServer::Connect { req, target: host.clone(), kind: SessionKind::Control }).unwrap();
+            }
+        }
+        let rows = st.db.prune_audit(i64::MAX).unwrap();
+        assert!(rows <= CONNECTS_PER_IP, "{rows} audit rows from one address");
+        let _ = drain(&mut rx);
+    }
+
+    #[test]
+    fn punch_addresses_are_limited() {
+        let st = crate::test_state();
+        let (htx, mut hrx) = Outbox::new();
+        let (ctx, _crx) = Outbox::new();
+        let (ctl, _ctl_rx) = mpsc::unbounded_channel();
+        st.hub.punch.lock().unwrap().insert("s1".into(), PunchPair { host: htx, ctl: ctx.clone(), host_punch: true, ctl_punch: true, host_sent: false, ctl_sent: false, at: crate::now(), host_ip: "203.0.113.5".into(), ctl_ip: "198.51.100.2".into() });
+        let mut me = Me { id: Some("222".into()), pubkey: None, name: "ctl".into(), account: None, web: false, punch: true };
+        let addrs = vec!["192.0.2.80:80".into(), "198.51.100.2:40000".into(), "192.168.1.9:40000".into()];
+        on_message(&st, 2, &ctx, &ctl, &mut me, "198.51.100.2", "ws://x", ToServer::Punch { session: "s1".into(), addrs }).unwrap();
+        match &drain(&mut hrx)[..] {
+            [FromServer::Punch { addrs, .. }] => assert_eq!(addrs, &vec!["198.51.100.2:40000".to_string()]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn punch_address_rules() {
+        let none = |_: IpAddr| false;
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Different sites: only the sender's own public address.
+        assert_eq!(punch_addrs(v(&["198.51.100.2:5", "192.168.1.9:5", "192.0.2.80:80"]), "198.51.100.2", "203.0.113.5", none), v(&["198.51.100.2:5"]));
+        // Same public address: the local network addresses too.
+        assert_eq!(punch_addrs(v(&["198.51.100.2:5", "192.168.1.9:5", "10.0.0.3:5", "192.0.2.80:80"]), "198.51.100.2", "198.51.100.2", none), v(&["198.51.100.2:5", "192.168.1.9:5", "10.0.0.3:5"]));
+        // On the rendezvous over IPv6, punching from IPv4: the address our STUN port answered.
+        let seen = |ip: IpAddr| ip == "192.0.2.44".parse::<IpAddr>().unwrap();
+        assert_eq!(punch_addrs(v(&["192.0.2.44:7", "192.0.2.45:7"]), "2001:db8::5", "203.0.113.5", seen), v(&["192.0.2.44:7"]));
+        // Junk, wildcards, loopback, too many.
+        assert!(punch_addrs(v(&["0.0.0.0:5", "127.0.0.1:5", "224.0.0.1:5", "x", "198.51.100.2:0"]), "198.51.100.2", "198.51.100.2", none).is_empty());
+        let many: Vec<String> = (1..100).map(|p| format!("198.51.100.2:{p}")).collect();
+        assert_eq!(punch_addrs(many, "198.51.100.2", "203.0.113.5", none).len(), MAX_PUNCH_ADDRS);
+    }
+
+    #[test]
+    fn session_start_only_from_its_host() {
+        let st = crate::test_state();
+        let asker = Asker { controller: Controller { id: Some("222".into()), name: "ctl".into(), user: None, ip: "198.51.100.2".into() }, kind: SessionKind::Control, why: String::new(), relay: "This server".into() };
+        st.hub.accepted.lock().unwrap().insert("s1".into(), accepted_entry("111", asker, crate::now()));
+        let start = |s: &str, direct: bool| AuditEvent::SessionStart { session: s.into(), peer_id: Some("222".into()), peer_name: "ctl".into(), peer_user: None, kind: SessionKind::Control, direct, auth: String::new() };
+        // Another device claims the session.
+        host_audit(&st, "999", "other", start("s1", false));
+        assert!(st.hub.live_session("s1").is_none(), "another device took over the session");
+        // Its host reports it.
+        host_audit(&st, "111", "host", start("s1", false));
+        assert_eq!(st.hub.live_session("s1").unwrap().host_id, "111");
+        // Nobody else can overwrite a running session.
+        host_audit(&st, "999", "other", start("s1", false));
+        assert_eq!(st.hub.live_session("s1").unwrap().host_id, "111");
+        // A direct LAN session the host reports itself.
+        host_audit(&st, "111", "host", start("direct-abcdef0123", true));
+        assert_eq!(st.hub.live_session("direct-abcdef0123").unwrap().host_id, "111");
+        host_audit(&st, "999", "other", start("direct-abcdef0123", true));
+        assert_eq!(st.hub.live_session("direct-abcdef0123").unwrap().host_id, "111");
+        // A made-up session that isn't direct.
+        host_audit(&st, "999", "other", start("made-up", false));
+        assert!(st.hub.live_session("made-up").is_none());
+        // One device can't fill the list.
+        for i in 0..(MAX_LIVE_PER_HOST + 50) {
+            host_audit(&st, "999", "other", start(&format!("direct-{i:010}"), true));
+        }
+        assert_eq!(st.hub.live_sessions().iter().filter(|l| l.host_id == "999").count(), MAX_LIVE_PER_HOST);
+    }
+
+    #[test]
+    fn hello_refuses_another_devices_login() {
+        let st = crate::test_state();
+        let uid = st.db.create_user("ana", "x", crate::db::Role::User, false).unwrap();
+        let (dev, _tx, _rx, _me) = register(&st, 1, "uuid-ana", "203.0.113.5");
+        st.db.create_token(uid, TokenKind::Device, "pc", &auth::hash_token("tthd_ana"), "", None, Some(&dev)).unwrap();
+        let (tx, _rx2) = Outbox::new();
+        let (ctl, _ctl_rx) = mpsc::unbounded_channel();
+        // From somewhere else: the login stays on its device.
+        let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false, punch: false };
+        on_message(&st, 2, &tx, &ctl, &mut me, "198.51.100.9", "ws://x", ToServer::Hello { name: "x".into(), account_token: Some("tthd_ana".into()) }).unwrap();
+        assert!(me.account.is_none(), "a device's login worked on another connection");
+        // From the same computer (another app process next to the host).
+        let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false, punch: false };
+        on_message(&st, 3, &tx, &ctl, &mut me, "203.0.113.5", "ws://x", ToServer::Hello { name: "x".into(), account_token: Some("tthd_ana".into()) }).unwrap();
+        assert_eq!(me.account.as_ref().map(|a| a.name.as_str()), Some("ana"));
+        // A login made outside the app (POST /api/login) isn't tied to a device.
+        st.db.create_token(uid, TokenKind::Device, "api", &auth::hash_token("tthd_api"), "", None, None).unwrap();
+        let mut me = Me { id: None, pubkey: None, name: String::new(), account: None, web: false, punch: false };
+        on_message(&st, 4, &tx, &ctl, &mut me, "198.51.100.9", "ws://x", ToServer::Hello { name: "x".into(), account_token: Some("tthd_api".into()) }).unwrap();
+        assert!(me.account.is_some());
+    }
+
+    #[test]
+    fn query_online_is_throttled() {
+        let st = crate::test_state();
+        let (tx, mut rx) = Outbox::new();
+        let (ctl, _ctl_rx) = mpsc::unbounded_channel();
+        let mut me = Me { id: Some("222".into()), pubkey: None, name: "x".into(), account: None, web: false, punch: false };
+        for _ in 0..1_000 {
+            on_message(&st, 2, &tx, &ctl, &mut me, "198.51.100.2", "ws://x", ToServer::QueryOnline { ids: vec!["111".into()] }).unwrap();
+        }
+        let answered = drain(&mut rx).len();
+        assert!(answered <= QUERIES_PER_MINUTE, "{answered} answered");
+    }
+
     #[test]
     fn online_dots() {
         let st = crate::test_state_with(|_| {});
-        let (htx, mut hrx) = mpsc::unbounded_channel();
+        let (htx, mut hrx) = Outbox::new();
         let (hctl, _hctl_rx) = mpsc::unbounded_channel();
         st.hub.online.lock().unwrap().insert(
             "111".into(),

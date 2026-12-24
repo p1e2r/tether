@@ -531,6 +531,12 @@ impl Db {
         Ok(RegisterOutcome::Ok(Registered { id, disabled }))
     }
 
+    /// A device registered with this uuid already.
+    pub fn uuid_known(&self, uuid: &str) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE uuid=?1)", [uuid], |r| r.get(0))?)
+    }
+
     pub fn exists(&self, id: &str) -> Result<bool> {
         let c = self.0.lock().unwrap();
         Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1)", [id], |r| r.get(0))?)

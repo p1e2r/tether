@@ -254,6 +254,11 @@ pub struct SecureStream {
 }
 
 impl SecureStream {
+    /// The largest message to accept, see [`Decryptor::set_max_message`].
+    pub fn set_max_message(&mut self, max: usize) {
+        self.dec.set_max_message(max);
+    }
+
     /// `Ok(None)` when the peer closed.
     pub async fn recv(&mut self) -> Result<Option<Msg>> {
         loop {
