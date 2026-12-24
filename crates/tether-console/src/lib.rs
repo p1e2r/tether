@@ -47,18 +47,56 @@ mod web {
         let Some(id) = button.get_attribute("data-copy") else { return };
         let Some(el) = window.document().and_then(|d| d.get_element_by_id(&id)) else { return };
         let text = el.text_content().unwrap_or_default();
-        let promise = window.navigator().clipboard().write_text(text.trim());
-        let done = Closure::once(move |_: JsValue| {
-            let old = button.text_content().unwrap_or_default();
-            button.set_text_content(Some("Copied"));
-            let back = Closure::once(move || button.set_text_content(Some(&old)));
-            if let Some(w) = web_sys::window() {
-                let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(back.as_ref().unchecked_ref(), 1500);
-            }
-            back.forget();
-        });
-        let _ = promise.then(&done);
+        // `navigator.clipboard` exists only on secure pages (https or
+        // localhost); a console over plain http has none.
+        let nav: JsValue = window.navigator().into();
+        let clip = js_sys::Reflect::get(&nav, &"clipboard".into()).ok().filter(|v| v.is_object());
+        let write = clip.as_ref().and_then(|c| js_sys::Reflect::get(c, &"writeText".into()).ok()).and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+        let promise = match (clip, write) {
+            (Some(c), Some(f)) => f.call1(&c, &JsValue::from_str(text.trim())).ok().and_then(|p| p.dyn_into::<js_sys::Promise>().ok()),
+            _ => None,
+        };
+        let Some(promise) = promise else {
+            fallback(&button, &el);
+            return;
+        };
+        let b2 = button.clone();
+        let done = Closure::once(move |_: JsValue| say(&b2, "Copied"));
+        let failed = Closure::once(move |_: JsValue| fallback(&button, &el));
+        let _ = promise.then2(&done, &failed);
         done.forget();
+        failed.forget();
+    }
+
+    /// Without the clipboard API: select the text and ask the browser to
+    /// copy it (the older way); if even that is refused, the text stays
+    /// selected for Ctrl+C.
+    fn fallback(button: &Element, el: &Element) {
+        let Some(window) = web_sys::window() else { return };
+        let w: JsValue = window.clone().into();
+        let call = |obj: &JsValue, name: &str, args: &js_sys::Array| -> Option<JsValue> {
+            let f = js_sys::Reflect::get(obj, &name.into()).ok()?.dyn_into::<js_sys::Function>().ok()?;
+            f.apply(obj, args).ok()
+        };
+        let selected = call(&w, "getSelection", &js_sys::Array::new())
+            .filter(|s| s.is_object())
+            .and_then(|s| call(&s, "selectAllChildren", &js_sys::Array::of1(el)))
+            .is_some();
+        let doc: Option<JsValue> = window.document().map(Into::into);
+        let copied = selected && doc.and_then(|d| call(&d, "execCommand", &js_sys::Array::of1(&"copy".into()))).and_then(|v| v.as_bool()).unwrap_or(false);
+        say(button, if copied { "Copied" } else if selected { "Press Ctrl+C" } else { "Couldn't copy" });
+    }
+
+    /// Show a word on the button for a moment.
+    fn say(button: &Element, word: &str) {
+        let old = button.text_content().unwrap_or_default();
+        button.set_text_content(Some(word));
+        let b = button.clone();
+        let back = Closure::once(move || b.set_text_content(Some(&old)));
+        if let Some(w) = web_sys::window() {
+            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(back.as_ref().unchecked_ref(), 1500);
+        }
+        back.forget();
     }
 
     fn close_menus(e: Event) {
