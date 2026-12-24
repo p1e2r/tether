@@ -704,6 +704,7 @@ impl Db {
         tx.execute("UPDATE devices SET owner=NULL WHERE owner=?1", [id])?;
         crate::store::forget_user(&tx, id)?;
         crate::adminroles::forget_user(&tx, id)?;
+        crate::idp::store::forget_user(&tx, id)?;
         tx.execute("DELETE FROM users WHERE id=?1", [id])?;
         tx.commit()?;
         Ok(())
