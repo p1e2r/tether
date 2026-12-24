@@ -881,7 +881,9 @@ impl Db {
     }
 
     /// A live session; pushes its expiry `ttl` seconds out (idle timeout),
-    /// never past `max_age` from its start.
+    /// never past `max_age` from its start. A session still waiting for its
+    /// second step is never pushed out and ends `SECOND_STEP_TTL` after it
+    /// started, whatever the caller asks.
     pub fn web_session(&self, hash: &str, ttl: i64, max_age: i64) -> Result<Option<WebSession>> {
         let c = self.0.lock().unwrap();
         let now = crate::now() as i64;
@@ -892,6 +894,7 @@ impl Db {
             })
             .optional()?;
         let Some((user_id, csrf, stage, created, expires, flash, after)) = row else { return Ok(None) };
+        let (ttl, max_age) = if stage == "full" { (ttl, max_age) } else { (0, max_age.min(crate::web::SECOND_STEP_TTL)) };
         if expires <= now || now - created > max_age {
             c.execute("DELETE FROM web_sessions WHERE hash=?1", [hash])?;
             return Ok(None);

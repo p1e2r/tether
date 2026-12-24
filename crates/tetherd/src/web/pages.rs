@@ -1668,6 +1668,34 @@ pub async fn token_revoke(State(st): State<Shared>, c: Console, Path(id): Path<i
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::FromRequestParts;
+
+    fn expires(st: &Shared) -> i64 {
+        st.db.0.lock().unwrap().query_row("SELECT expires FROM web_sessions", [], |r| r.get(0)).unwrap()
+    }
+
+    /// The half-signed-in session (password done, code still to type) lasts
+    /// five minutes, whatever pages are opened meanwhile.
+    #[tokio::test]
+    async fn second_step_sessions_end_after_five_minutes() {
+        let st = crate::test_state();
+        let uid = st.db.create_user("ana", "h", Role::User, false).unwrap();
+        let cookie = super::super::start_session(&st, uid, "2fa", super::super::SECOND_STEP_TTL, "1.2.3.4", false, None).unwrap();
+        let pair = cookie.to_str().unwrap().split(';').next().unwrap().to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, pair.parse().unwrap());
+        let limit = crate::now() as i64 + super::super::SECOND_STEP_TTL;
+        login_form(State(st.clone()), headers.clone(), Query(HashMap::new())).await;
+        assert!(expires(&st) <= limit, "the login page doesn't stretch it");
+        let (mut parts, _) = axum::http::Request::builder().uri("/devices").header(header::COOKIE, &pair).body(()).unwrap().into_parts();
+        assert!(Console::from_request_parts(&mut parts, &st).await.is_err());
+        assert!(expires(&st) <= limit, "nor does a console page");
+        assert!(super::super::second_step(&st, &headers).is_some());
+        // Six minutes in, it's over, even if it was pushed out somehow.
+        st.db.0.lock().unwrap().execute("UPDATE web_sessions SET created=created-360, expires=expires+600", []).unwrap();
+        assert!(super::super::second_step(&st, &headers).is_none());
+    }
+
 
     #[test]
     fn percent_search() {
