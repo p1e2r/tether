@@ -5,9 +5,10 @@
 use crate::input::{Buttons, Keyboard, Keys};
 use crate::keys::KeyEvent;
 use crate::machine::{Action, Options, Session};
+use crate::transfer::{Download, Next, Store, Uploads, DOWNLOAD_MAX};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     rc::Rc,
 };
 use tether_proto::msg::{
@@ -21,8 +22,6 @@ use web_sys::{
     MessageEvent, MouseEvent, WebSocket, WheelEvent,
 };
 
-/// The most a single downloaded file may take in the page's memory.
-const DOWNLOAD_MAX: usize = 1 << 30;
 /// Pause sending an upload while the relay socket holds more than this.
 const UPLOAD_BUFFER: u32 = 4 << 20;
 
@@ -68,22 +67,24 @@ struct Files {
     path: Option<String>,
     /// Only the answer to the newest listing is shown.
     list_req: u32,
-    downloads: HashMap<u32, Download>,
-    uploads: HashSet<u32>,
+    downloads: HashMap<u32, Download<Parts>>,
+    uploads: Uploads,
     /// Shown once the folder list that follows comes in.
     note: Option<String>,
 }
 
+/// A download's bytes, kept by the page as they come (outside WebAssembly
+/// memory, which never shrinks), then handed to a Blob without joining them.
 #[derive(Default)]
-struct Download {
-    /// The file coming in now (its path in the transfer).
-    name: String,
-    data: Vec<u8>,
-    files: u32,
-    /// Bytes so far, for the size limit.
-    total: usize,
-    /// A folder: its files go into one zip, saved as `<folder>.zip`.
-    folder: Option<(String, crate::zip::Zip)>,
+struct Parts(Vec<js_sys::Uint8Array>);
+
+impl Store for Parts {
+    fn push(&mut self, bytes: &[u8]) {
+        self.0.push(js_sys::Uint8Array::from(bytes));
+    }
+    fn append(&mut self, mut other: Self) {
+        self.0.append(&mut other.0);
+    }
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -1201,26 +1202,19 @@ fn list(st: &Shared, path: Option<String>) {
 
 fn download(st: &Shared, path: String, folder: bool) {
     let xfer = next_id(st);
-    let folder = folder.then(|| {
-        (
-            format!("{}.zip", base_name(&path)),
-            crate::zip::Zip::default(),
-        )
-    });
-    st.borrow_mut().files.downloads.insert(
-        xfer,
-        Download {
-            folder,
-            ..Default::default()
-        },
-    );
+    let d = if folder {
+        Download::folder(format!("{}.zip", crate::transfer::file_name(&path)))
+    } else {
+        Download::file()
+    };
+    st.borrow_mut().files.downloads.insert(xfer, d);
     files_note(&format!("Downloading {}…", base_name(&path)));
     send(st, Msg::Download { xfer, path });
 }
 
 async fn upload(st: Shared, files: Vec<web_sys::File>, dir: String, epoch: u32) {
     let xfer = next_id(&st);
-    st.borrow_mut().files.uploads.insert(xfer);
+    st.borrow_mut().files.uploads.start(xfer);
     let n = files.len();
     files_note(&format!(
         "Sending {n} file{}…",
@@ -1234,6 +1228,9 @@ async fn upload(st: Shared, files: Vec<web_sys::File>, dir: String, epoch: u32) 
             .map(|c| if c == '/' || c == '\\' { '_' } else { c })
             .collect();
         let size = f.size();
+        if !upload_goes_on(&st, xfer, epoch) {
+            return;
+        }
         send(
             &st,
             Msg::FileStart {
@@ -1251,7 +1248,7 @@ async fn upload(st: Shared, files: Vec<web_sys::File>, dir: String, epoch: u32) 
             let Ok(buf) = JsFuture::from(part.array_buffer()).await else {
                 return fail_upload(&st, xfer, &name);
             };
-            if st.borrow().epoch != epoch {
+            if !upload_goes_on(&st, xfer, epoch) {
                 return;
             }
             send(
@@ -1274,14 +1271,44 @@ async fn upload(st: Shared, files: Vec<web_sys::File>, dir: String, epoch: u32) 
                 }
             }
         }
+        if !upload_goes_on(&st, xfer, epoch) {
+            return;
+        }
         send(&st, Msg::FileEnd { xfer });
     }
-    send(&st, Msg::TransferDone { xfer, error: None });
+    if upload_goes_on(&st, xfer, epoch) {
+        send(&st, Msg::TransferDone { xfer, error: None });
+    }
+}
+
+/// Whether to send more of an upload. Once the other computer reported an
+/// error or ended the transfer, nothing more is sent; a transfer it still
+/// has open is ended, and its answer says why it stopped.
+fn upload_goes_on(st: &Shared, xfer: u32, epoch: u32) -> bool {
+    if st.borrow().epoch != epoch {
+        return false;
+    }
+    let next = st.borrow().files.uploads.next(xfer);
+    match next {
+        Next::Send => true,
+        Next::Stop { tell_host } => {
+            if tell_host {
+                send(
+                    st,
+                    Msg::TransferDone {
+                        xfer,
+                        error: Some("stopped".into()),
+                    },
+                );
+            }
+            false
+        }
+    }
 }
 
 fn fail_upload(st: &Shared, xfer: u32, name: &str) {
     send(st, Msg::FileCancel { xfer });
-    st.borrow_mut().files.uploads.remove(&xfer);
+    st.borrow_mut().files.uploads.done(xfer);
     files_note(&format!("Couldn't read {name} on this computer"));
 }
 
@@ -1334,91 +1361,70 @@ fn file_msg(st: &Shared, m: Msg) {
         }
         Msg::FsError { req, msg } if req == st.borrow().files.list_req => files_note(&msg),
         Msg::FileStart { xfer, path, size } => {
-            let mut s = st.borrow_mut();
-            if let Some(d) = s.files.downloads.get_mut(&xfer) {
-                if path.ends_with('/') {
-                    if let Some((_, z)) = d.folder.as_mut() {
-                        z.add(&path, b"");
-                    }
-                } else {
-                    d.name = if d.folder.is_some() {
-                        path
-                    } else {
-                        base_name(&path).to_string()
-                    };
-                    d.data = Vec::with_capacity(
-                        (size as usize).min(DOWNLOAD_MAX - d.total.min(DOWNLOAD_MAX)),
-                    );
+            let big = {
+                let mut s = st.borrow_mut();
+                match s.files.downloads.get_mut(&xfer) {
+                    Some(d) => d.start(&path, size).is_err(),
+                    None => return,
                 }
+            };
+            if big {
+                too_big(st, xfer);
             }
         }
         Msg::FileChunk { xfer, data } => {
-            let over = {
+            let big = {
                 let mut s = st.borrow_mut();
-                let Some(d) = s.files.downloads.get_mut(&xfer) else {
-                    return;
-                };
-                d.total += data.len();
-                if d.total > DOWNLOAD_MAX {
-                    true
-                } else {
-                    d.data.extend_from_slice(&data);
-                    false
+                match s.files.downloads.get_mut(&xfer) {
+                    Some(d) => d.chunk(&data).is_err(),
+                    None => return,
                 }
             };
-            if over {
-                st.borrow_mut().files.downloads.remove(&xfer);
-                send(st, Msg::FileCancel { xfer });
-                files_note("That's over 1 GB, too much to download in a browser. Use the Tether app for it.");
+            if big {
+                too_big(st, xfer);
             }
         }
         Msg::FileEnd { xfer } => {
-            let done = {
-                let mut s = st.borrow_mut();
-                let Some(d) = s
-                    .files
-                    .downloads
-                    .get_mut(&xfer)
-                    .filter(|d| !d.name.is_empty())
-                else {
-                    return;
-                };
-                d.files += 1;
-                let (name, data) = (std::mem::take(&mut d.name), std::mem::take(&mut d.data));
-                match d.folder.as_mut() {
-                    Some((_, z)) => {
-                        z.add(&name, &data);
-                        None
-                    }
-                    None => Some((name, data)),
-                }
-            };
+            let done = st
+                .borrow_mut()
+                .files
+                .downloads
+                .get_mut(&xfer)
+                .and_then(|d| d.end());
             if let Some((name, data)) = done {
-                save(&name, &data);
+                save(&name, data);
             }
         }
         Msg::FileError { xfer, msg } => {
-            if st.borrow().files.downloads.contains_key(&xfer)
-                || st.borrow().files.uploads.contains(&xfer)
-            {
+            let ours = {
+                let mut s = st.borrow_mut();
+                s.files.downloads.contains_key(&xfer) || s.files.uploads.error(xfer)
+            };
+            if ours {
                 files_note(&msg);
             }
         }
         Msg::TransferDone { xfer, error } => {
             let down = st.borrow_mut().files.downloads.remove(&xfer);
-            let up = st.borrow_mut().files.uploads.remove(&xfer);
+            let up = st.borrow_mut().files.uploads.done(xfer);
             if let Some(d) = down {
                 match error {
                     Some(e) => files_note(&format!("The download stopped: {e}")),
                     None => {
-                        if let Some((name, z)) = d.folder {
-                            save(&name, &z.finish());
+                        let (files, skipped) = (d.files, d.skipped);
+                        if let Some((name, data)) = d.finish() {
+                            save(&name, data);
                         }
-                        files_note(&format!(
-                            "Downloaded {} file{}",
-                            d.files,
-                            if d.files == 1 { "" } else { "s" }
-                        ));
+                        let mut note = format!(
+                            "Downloaded {files} file{}",
+                            if files == 1 { "" } else { "s" }
+                        );
+                        if skipped > 0 {
+                            note.push_str(&format!(
+                                "; left out {skipped} (a name that isn't safe to save, or the zip is full)"
+                            ));
+                        }
+                        files_note(&note);
                     }
                 }
             } else if up {
@@ -1492,10 +1498,22 @@ fn show_list(title: &str, rows: &[(String, String, Option<u64>)], roots: bool) {
     }
 }
 
-/// Hand a downloaded file to the browser.
-fn save(name: &str, data: &[u8]) {
+/// Too much to keep in a browser tab: stop the download.
+fn too_big(st: &Shared, xfer: u32) {
+    st.borrow_mut().files.downloads.remove(&xfer);
+    send(st, Msg::FileCancel { xfer });
+    files_note(&format!(
+        "That's over {} MB, too much to download in a browser. Use the Tether app for it.",
+        DOWNLOAD_MAX >> 20
+    ));
+}
+
+/// Hand a downloaded file to the browser, its parts as they are.
+fn save(name: &str, data: Parts) {
     let arr = js_sys::Array::new();
-    arr.push(&js_sys::Uint8Array::from(data));
+    for part in data.0 {
+        arr.push(&part);
+    }
     let Ok(blob) = Blob::new_with_u8_array_sequence(&arr) else {
         return;
     };
