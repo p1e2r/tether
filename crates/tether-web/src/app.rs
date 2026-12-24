@@ -2,6 +2,8 @@
 //! WebSockets, the canvas, mouse and keyboard. All decisions are in
 //! `machine`; this only moves bytes and pixels.
 
+use crate::input::{Buttons, Keyboard, Keys};
+use crate::keys::KeyEvent;
 use crate::machine::{Action, Options, Session};
 use std::{
     cell::RefCell,
@@ -9,7 +11,7 @@ use std::{
     rc::Rc,
 };
 use tether_proto::msg::{
-    FileEntry, Key, MouseButton, Msg, Permissions, RemoteAction, Tile, FILE_CHUNK,
+    FileEntry, MouseButton, Msg, Permissions, RemoteAction, Tile, FILE_CHUNK,
 };
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -38,10 +40,14 @@ struct State {
     relay: Option<WebSocket>,
     frames: VecDeque<Frame>,
     drawing: bool,
-    /// Keys held down here, released if the canvas loses focus.
-    held: HashSet<String>,
-    /// Ctrl/Cmd+V was pressed: the paste event brings the text.
-    paste_pending: bool,
+    /// Keys held down over there, released if the canvas loses focus.
+    keyboard: Keyboard,
+    /// Mouse buttons held over there, released wherever they are let go.
+    buttons: Buttons,
+    /// Ctrl/Cmd+V was pressed (numbered, for its timeout): the paste event
+    /// brings the text. Cleared by the paste, the next key or the timeout.
+    paste_pending: Option<u32>,
+    paste_seq: u32,
     last_move: (i32, i32),
     wheel: (f64, f64),
     /// Bumped per session, so callbacks of an old one do nothing.
@@ -279,11 +285,15 @@ fn start() -> Result<(), JsValue> {
 
     panels(&st);
 
-    // Mouse.
+    // Mouse. Buttons are pressed on the canvas but let go anywhere: a drag
+    // that ends outside the canvas (or the window) still releases there.
     let target: &web_sys::EventTarget = canvas.as_ref();
     {
         let st = st.clone();
-        on(target, "mousemove", move |e: MouseEvent| {
+        on(win.as_ref(), "mousemove", move |e: MouseEvent| {
+            if !on_canvas(&e) && !st.borrow().buttons.any() {
+                return;
+            }
             let (x, y) = remote_xy(&e);
             let same = st.borrow().last_move == (x, y);
             if !same {
@@ -292,24 +302,31 @@ fn start() -> Result<(), JsValue> {
             }
         });
     }
-    for (ev, down) in [("mousedown", true), ("mouseup", false)] {
+    {
         let st = st.clone();
-        on(target, ev, move |e: MouseEvent| {
+        on(target, "mousedown", move |e: MouseEvent| {
             e.prevent_default();
-            if down {
-                ui().canvas.focus().ok();
+            ui().canvas.focus().ok();
+            let Some(button) = mouse_button(&e) else { return };
+            if st.borrow_mut().buttons.down(button) {
+                let (x, y) = remote_xy(&e);
+                send(&st, Msg::MouseMove { x, y });
+                send(&st, Msg::MouseButton { button, down: true });
             }
-            let button = match e.button() {
-                0 => MouseButton::Left,
-                1 => MouseButton::Middle,
-                2 => MouseButton::Right,
-                3 => MouseButton::Back,
-                4 => MouseButton::Forward,
-                _ => return,
-            };
-            let (x, y) = remote_xy(&e);
-            send(&st, Msg::MouseMove { x, y });
-            send(&st, Msg::MouseButton { button, down });
+        });
+    }
+    {
+        let st = st.clone();
+        on(win.as_ref(), "mouseup", move |e: MouseEvent| {
+            let Some(button) = mouse_button(&e) else { return };
+            if st.borrow_mut().buttons.up(button) {
+                if on_canvas(&e) {
+                    e.prevent_default();
+                }
+                let (x, y) = remote_xy(&e);
+                send(&st, Msg::MouseMove { x, y });
+                send(&st, Msg::MouseButton { button, down: false });
+            }
         });
     }
     on(target, "contextmenu", move |e: MouseEvent| {
@@ -344,15 +361,18 @@ fn start() -> Result<(), JsValue> {
     {
         let st = st.clone();
         on(target, "keydown", move |e: KeyboardEvent| {
-            if (e.ctrl_key() || e.meta_key()) && e.code() == "KeyV" {
+            flush_paste(&st);
+            let keys = with_key(&e, |ev| {
+                let mut s = st.borrow_mut();
+                (!s.keyboard.is_paste(ev)).then(|| s.keyboard.down(ev))
+            });
+            match keys {
+                Some(keys) => {
+                    e.prevent_default();
+                    send_keys(&st, keys);
+                }
                 // Let the browser paste; the paste event sends the text.
-                st.borrow_mut().paste_pending = true;
-                return;
-            }
-            e.prevent_default();
-            if let Some(k) = crate::keys::map(&e.code(), &e.key()) {
-                st.borrow_mut().held.insert(e.code());
-                send(&st, Msg::Key { key: k, down: true });
+                None => start_paste(&st),
             }
         });
     }
@@ -360,35 +380,26 @@ fn start() -> Result<(), JsValue> {
         let st = st.clone();
         on(target, "keyup", move |e: KeyboardEvent| {
             e.prevent_default();
-            if e.code() == "KeyV" && st.borrow().paste_pending {
-                return;
-            }
-            if let Some(k) = crate::keys::map(&e.code(), &e.key()) {
-                st.borrow_mut().held.remove(&e.code());
-                send(
-                    &st,
-                    Msg::Key {
-                        key: k,
-                        down: false,
-                    },
-                );
-            }
+            flush_paste(&st);
+            let keys = with_key(&e, |ev| st.borrow_mut().keyboard.up(ev));
+            send_keys(&st, keys);
         });
+    }
+    // Focus lost (another element, another window or tab): let go of
+    // everything held over there.
+    {
+        let st = st.clone();
+        on(target, "blur", move |_: web_sys::FocusEvent| release_all(&st));
     }
     {
         let st = st.clone();
-        on(target, "blur", move |_: web_sys::FocusEvent| {
-            let held: Vec<String> = st.borrow_mut().held.drain().collect();
-            for code in held {
-                if let Some(k) = crate::keys::map(&code, "") {
-                    send(
-                        &st,
-                        Msg::Key {
-                            key: k,
-                            down: false,
-                        },
-                    );
-                }
+        on(win.as_ref(), "blur", move |_: web_sys::FocusEvent| release_all(&st));
+    }
+    {
+        let st = st.clone();
+        on(doc.as_ref(), "visibilitychange", move |_: web_sys::Event| {
+            if ui().doc.hidden() {
+                release_all(&st);
             }
         });
     }
@@ -416,35 +427,114 @@ fn start() -> Result<(), JsValue> {
 }
 
 fn paste(st: &Shared, e: ClipboardEvent) {
-    if !st.borrow().paste_pending && !st.borrow().session.as_ref().is_some_and(|s| s.live()) {
+    let pending = st.borrow_mut().paste_pending.take().is_some();
+    if !pending && !st.borrow().session.as_ref().is_some_and(|s| s.live()) {
         return;
     }
     e.prevent_default();
     e.stop_propagation();
-    st.borrow_mut().paste_pending = false;
     let text = e
         .clipboard_data()
         .and_then(|d| d.get_data("text").ok())
         .unwrap_or_default();
-    if text.is_empty() {
+    if text.is_empty() && !pending {
         return;
     }
-    // Put the text on the other computer's clipboard, then press its paste keys.
-    let mac = st
-        .borrow()
-        .session
-        .as_ref()
-        .is_some_and(|s| s.host_os().contains("mac"));
-    let m = if mac { Key::Meta } else { Key::Control };
-    send(st, Msg::Clipboard(text));
-    for (key, down) in [
-        (m, true),
-        (Key::Char('v'), true),
-        (Key::Char('v'), false),
-        (m, false),
-    ] {
+    // Put the text on the other computer's clipboard, then press its paste
+    // keys (with no text here, its own clipboard is pasted).
+    if !text.is_empty() {
+        send(st, Msg::Clipboard(text));
+    }
+    let keys = st.borrow().keyboard.paste_keys();
+    send_keys(st, keys);
+}
+
+/// Ctrl/Cmd+V went down: the browser's paste event should follow at once.
+fn start_paste(st: &Shared) {
+    let seq = {
+        let mut s = st.borrow_mut();
+        s.paste_seq = s.paste_seq.wrapping_add(1);
+        s.paste_pending = Some(s.paste_seq);
+        s.paste_seq
+    };
+    let st = st.clone();
+    let late = Closure::once_into_js(move || {
+        if st.borrow().paste_pending == Some(seq) {
+            flush_paste(&st);
+        }
+    });
+    if let Some(w) = web_sys::window() {
+        let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(late.unchecked_ref(), 1000);
+    }
+}
+
+/// No paste event came for Ctrl/Cmd+V (Safari doesn't send one to a
+/// canvas): press the other computer's paste keys anyway, so the key isn't
+/// lost and nothing waits for a paste that won't come.
+fn flush_paste(st: &Shared) {
+    if st.borrow_mut().paste_pending.take().is_none() {
+        return;
+    }
+    let keys = st.borrow().keyboard.paste_keys();
+    send_keys(st, keys);
+}
+
+/// Let go of every key and button held over there.
+fn release_all(st: &Shared) {
+    let (keys, buttons) = {
+        let mut s = st.borrow_mut();
+        s.paste_pending = None;
+        (s.keyboard.release_all(), s.buttons.release_all())
+    };
+    for button in buttons {
+        send(st, Msg::MouseButton { button, down: false });
+    }
+    send_keys(st, keys);
+}
+
+fn send_keys(st: &Shared, keys: Keys) {
+    for (key, down) in keys {
         send(st, Msg::Key { key, down });
     }
+}
+
+/// A key event as `keys` reads it.
+fn with_key<R>(e: &KeyboardEvent, f: impl FnOnce(&KeyEvent) -> R) -> R {
+    let (code, key) = (e.code(), e.key());
+    f(&KeyEvent {
+        code: &code,
+        key: &key,
+        ctrl: e.ctrl_key(),
+        alt: e.alt_key(),
+        meta: e.meta_key(),
+        alt_graph: e.get_modifier_state("AltGraph"),
+    })
+}
+
+/// This computer is a Mac (or an iPad or iPhone with a keyboard).
+fn client_mac() -> bool {
+    web_sys::window()
+        .and_then(|w| w.navigator().platform().ok())
+        .is_some_and(|p| p.starts_with("Mac") || p.starts_with("iP"))
+}
+
+fn mouse_button(e: &MouseEvent) -> Option<MouseButton> {
+    Some(match e.button() {
+        0 => MouseButton::Left,
+        1 => MouseButton::Middle,
+        2 => MouseButton::Right,
+        3 => MouseButton::Back,
+        4 => MouseButton::Forward,
+        _ => return None,
+    })
+}
+
+fn on_canvas(e: &MouseEvent) -> bool {
+    let u = ui();
+    let c: &Element = u.canvas.as_ref();
+    e.target()
+        .and_then(|t| t.dyn_into::<Element>().ok())
+        .is_some_and(|t| t == *c)
 }
 
 /// Where a mouse event is on the other computer's screen.
@@ -505,7 +595,9 @@ fn connect(st: &Shared) {
         s.epoch += 1;
         s.session = Some(session);
         s.frames.clear();
-        s.held.clear();
+        s.keyboard = Keyboard::new(client_mac());
+        s.buttons = Buttons::default();
+        s.paste_pending = None;
         s.epoch
     };
     show("w-connect", false);
@@ -702,6 +794,7 @@ fn run(st: &Shared, acts: Vec<Action>) {
                 r.class_list().add_1("live").ok();
                 show("w-pwform", false);
                 set_text("w-title", &name);
+                st.borrow_mut().keyboard.host_mac = os.contains("mac");
                 let mut note = format!(
                     "Connected{}",
                     if os.is_empty() {
