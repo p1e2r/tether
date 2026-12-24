@@ -79,6 +79,21 @@ pub fn safe_name(s: &str) -> String {
     s.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).take(40).collect()
 }
 
+/// A new file `dir/base.ext`, or `dir/base (2).ext` and so on when that is
+/// taken. Never opens a file that is already there.
+pub fn create_unique(dir: &Path, base: &str, ext: &str) -> std::io::Result<(File, PathBuf)> {
+    for n in 1..=1000 {
+        let name = if n == 1 { format!("{base}.{ext}") } else { format!("{base} ({n}).{ext}") };
+        let path = dir.join(name);
+        match File::options().write(true).create_new(true).open(&path) {
+            Ok(f) => return Ok((f, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many files with that name"))
+}
+
 /// Writes one recording.
 pub struct Recorder {
     out: BufWriter<File>,
@@ -100,9 +115,10 @@ impl Recorder {
     pub fn create_named(dir: &Path, label: &str, peer: &str, incoming: bool) -> Result<Recorder> {
         std::fs::create_dir_all(dir).with_context(|| format!("can't make {}", dir.display()))?;
         let started = now_unix();
-        let name = format!("{} {} {}.{EXT}", stamp(started), if incoming { "from" } else { "to" }, safe_name(label));
-        let path = dir.join(name);
-        let f = File::options().write(true).create_new(true).open(&path).with_context(|| format!("can't write {}", path.display()))?;
+        let base = format!("{} {} {}", stamp(started), if incoming { "from" } else { "to" }, safe_name(label));
+        // Two sessions with the same computer can start in the same second
+        // (one per display, say): each gets a file of its own.
+        let (f, path) = create_unique(dir, &base, EXT).with_context(|| format!("can't write {}", dir.join(format!("{base}.{EXT}")).display()))?;
         let mut out = BufWriter::with_capacity(256 * 1024, f);
         let header = serde_json::to_vec(&Header { version: 1, started, peer: peer.to_string(), incoming })?;
         out.write_all(MAGIC)?;
@@ -633,6 +649,21 @@ mod tests {
     fn tile(x: u16, y: u16, w: u16, h: u16, rgb: [u8; 3]) -> Tile {
         let img = image::RgbaImage::from_pixel(w as u32, h as u32, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
         Tile { x, y, w, h, jpeg: jpeg_of(&img).unwrap() }
+    }
+
+    #[test]
+    fn two_recordings_in_the_same_second_both_get_a_file() {
+        let dir = std::env::temp_dir().join(format!("tether-rec-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Recorder::create_named(&dir, "123456789", "a", true).unwrap();
+        let b = Recorder::create_named(&dir, "123456789", "a", true).unwrap();
+        assert_ne!(a.path(), b.path());
+        let (_, p) = create_unique(&dir, "shot", "png").unwrap();
+        let (_, q) = create_unique(&dir, "shot", "png").unwrap();
+        assert_eq!(q.file_name().unwrap(), "shot (2).png");
+        assert_ne!(p, q);
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
