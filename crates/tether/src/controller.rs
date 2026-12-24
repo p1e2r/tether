@@ -676,10 +676,13 @@ async fn run(
                     Msg::Chat(t) => emit(Event::Chat(t)),
                     Msg::TermData(d) => emit(Event::Term(d)),
                     Msg::TermExit { code, error } => emit(Event::TermExit { code, error }),
-                    Msg::PrintJob { name, data } => match tokio::task::spawn_blocking(move || crate::printer::print(&name, &data)).await? {
+                    // Only in a session controlling that computer, while its
+                    // remote printer is on for this session.
+                    Msg::PrintJob { name, data } if print_allowed(kind, &perms) => match tokio::task::spawn_blocking(move || crate::printer::print(&name, &data)).await? {
                         Ok(f) => emit(Event::Printed { file: Some(f), error: None }),
                         Err(e) => emit(Event::Printed { file: None, error: Some(format!("{e:#}")) }),
                     },
+                    Msg::PrintJob { data, .. } => warn!("dropped a print job ({} KB) the remote printer isn't on for", data.len() >> 10),
                     Msg::Perms(p) => {
                         perms = p;
                         if !p.recording {
@@ -900,6 +903,12 @@ fn first_try(key: KeyState, given: bool, saved: bool, default: bool) -> Option<T
     }
 }
 
+/// Print jobs come in only in Control sessions, while the other computer
+/// says its remote printer is on for this session.
+fn print_allowed(kind: SessionKind, perms: &Permissions) -> bool {
+    kind == SessionKind::Control && perms.printer
+}
+
 /// Largest screen side we accept from a host (16K is above any real display).
 const MAX_SIDE: u32 = 16384;
 
@@ -1066,5 +1075,14 @@ mod tests {
         assert_eq!(key_state(&known, "10.0.0.2", &[1, 2]), KeyState::Known);
         assert_eq!(key_state(&known, "10.0.0.2", &[9, 9]), KeyState::Changed);
         assert_eq!(known.len(), 1);
+    }
+
+    #[test]
+    fn print_jobs_only_while_the_remote_printer_is_on_in_control_sessions() {
+        let on = Permissions { printer: true, ..Permissions::NONE };
+        assert!(print_allowed(SessionKind::Control, &on));
+        assert!(!print_allowed(SessionKind::Control, &Permissions::NONE));
+        assert!(!print_allowed(SessionKind::View, &on));
+        assert!(!print_allowed(SessionKind::FileTransfer, &on));
     }
 }
