@@ -2,14 +2,17 @@
 //! WebSockets, the canvas, mouse and keyboard. All decisions are in
 //! `machine`; this only moves bytes and pixels.
 
+use crate::input::{Buttons, Keyboard, Keys};
+use crate::keys::KeyEvent;
 use crate::machine::{Action, Options, Session};
+use crate::transfer::{Download, Next, Store, Uploads, DOWNLOAD_MAX};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     rc::Rc,
 };
 use tether_proto::msg::{
-    FileEntry, Key, MouseButton, Msg, Permissions, RemoteAction, Tile, FILE_CHUNK,
+    FileEntry, MouseButton, Msg, Permissions, RemoteAction, Tile, FILE_CHUNK,
 };
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -19,8 +22,6 @@ use web_sys::{
     MessageEvent, MouseEvent, WebSocket, WheelEvent,
 };
 
-/// The most a single downloaded file may take in the page's memory.
-const DOWNLOAD_MAX: usize = 1 << 30;
 /// Pause sending an upload while the relay socket holds more than this.
 const UPLOAD_BUFFER: u32 = 4 << 20;
 
@@ -38,10 +39,17 @@ struct State {
     relay: Option<WebSocket>,
     frames: VecDeque<Frame>,
     drawing: bool,
-    /// Keys held down here, released if the canvas loses focus.
-    held: HashSet<String>,
-    /// Ctrl/Cmd+V was pressed: the paste event brings the text.
-    paste_pending: bool,
+    /// Keys held down over there, released if the canvas loses focus.
+    keyboard: Keyboard,
+    /// Mouse buttons held over there, released wherever they are let go.
+    buttons: Buttons,
+    /// Ctrl/Cmd+V was pressed (numbered, for its timeout): the paste event
+    /// brings the text. Cleared by the paste, the next key or the timeout.
+    paste_pending: Option<u32>,
+    paste_seq: u32,
+    /// A tile didn't decode: ask for a whole frame (at most once a second).
+    refresh_due: bool,
+    last_refresh: f64,
     last_move: (i32, i32),
     wheel: (f64, f64),
     /// Bumped per session, so callbacks of an old one do nothing.
@@ -59,22 +67,24 @@ struct Files {
     path: Option<String>,
     /// Only the answer to the newest listing is shown.
     list_req: u32,
-    downloads: HashMap<u32, Download>,
-    uploads: HashSet<u32>,
+    downloads: HashMap<u32, Download<Parts>>,
+    uploads: Uploads,
     /// Shown once the folder list that follows comes in.
     note: Option<String>,
 }
 
+/// A download's bytes, kept by the page as they come (outside WebAssembly
+/// memory, which never shrinks), then handed to a Blob without joining them.
 #[derive(Default)]
-struct Download {
-    /// The file coming in now (its path in the transfer).
-    name: String,
-    data: Vec<u8>,
-    files: u32,
-    /// Bytes so far, for the size limit.
-    total: usize,
-    /// A folder: its files go into one zip, saved as `<folder>.zip`.
-    folder: Option<(String, crate::zip::Zip)>,
+struct Parts(Vec<js_sys::Uint8Array>);
+
+impl Store for Parts {
+    fn push(&mut self, bytes: &[u8]) {
+        self.0.push(js_sys::Uint8Array::from(bytes));
+    }
+    fn append(&mut self, mut other: Self) {
+        self.0.append(&mut other.0);
+    }
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -279,11 +289,15 @@ fn start() -> Result<(), JsValue> {
 
     panels(&st);
 
-    // Mouse.
+    // Mouse. Buttons are pressed on the canvas but let go anywhere: a drag
+    // that ends outside the canvas (or the window) still releases there.
     let target: &web_sys::EventTarget = canvas.as_ref();
     {
         let st = st.clone();
-        on(target, "mousemove", move |e: MouseEvent| {
+        on(win.as_ref(), "mousemove", move |e: MouseEvent| {
+            if !on_canvas(&e) && !st.borrow().buttons.any() {
+                return;
+            }
             let (x, y) = remote_xy(&e);
             let same = st.borrow().last_move == (x, y);
             if !same {
@@ -292,24 +306,31 @@ fn start() -> Result<(), JsValue> {
             }
         });
     }
-    for (ev, down) in [("mousedown", true), ("mouseup", false)] {
+    {
         let st = st.clone();
-        on(target, ev, move |e: MouseEvent| {
+        on(target, "mousedown", move |e: MouseEvent| {
             e.prevent_default();
-            if down {
-                ui().canvas.focus().ok();
+            ui().canvas.focus().ok();
+            let Some(button) = mouse_button(&e) else { return };
+            if st.borrow_mut().buttons.down(button) {
+                let (x, y) = remote_xy(&e);
+                send(&st, Msg::MouseMove { x, y });
+                send(&st, Msg::MouseButton { button, down: true });
             }
-            let button = match e.button() {
-                0 => MouseButton::Left,
-                1 => MouseButton::Middle,
-                2 => MouseButton::Right,
-                3 => MouseButton::Back,
-                4 => MouseButton::Forward,
-                _ => return,
-            };
-            let (x, y) = remote_xy(&e);
-            send(&st, Msg::MouseMove { x, y });
-            send(&st, Msg::MouseButton { button, down });
+        });
+    }
+    {
+        let st = st.clone();
+        on(win.as_ref(), "mouseup", move |e: MouseEvent| {
+            let Some(button) = mouse_button(&e) else { return };
+            if st.borrow_mut().buttons.up(button) {
+                if on_canvas(&e) {
+                    e.prevent_default();
+                }
+                let (x, y) = remote_xy(&e);
+                send(&st, Msg::MouseMove { x, y });
+                send(&st, Msg::MouseButton { button, down: false });
+            }
         });
     }
     on(target, "contextmenu", move |e: MouseEvent| {
@@ -344,15 +365,18 @@ fn start() -> Result<(), JsValue> {
     {
         let st = st.clone();
         on(target, "keydown", move |e: KeyboardEvent| {
-            if (e.ctrl_key() || e.meta_key()) && e.code() == "KeyV" {
+            flush_paste(&st);
+            let keys = with_key(&e, |ev| {
+                let mut s = st.borrow_mut();
+                (!s.keyboard.is_paste(ev)).then(|| s.keyboard.down(ev))
+            });
+            match keys {
+                Some(keys) => {
+                    e.prevent_default();
+                    send_keys(&st, keys);
+                }
                 // Let the browser paste; the paste event sends the text.
-                st.borrow_mut().paste_pending = true;
-                return;
-            }
-            e.prevent_default();
-            if let Some(k) = crate::keys::map(&e.code(), &e.key()) {
-                st.borrow_mut().held.insert(e.code());
-                send(&st, Msg::Key { key: k, down: true });
+                None => start_paste(&st),
             }
         });
     }
@@ -360,35 +384,26 @@ fn start() -> Result<(), JsValue> {
         let st = st.clone();
         on(target, "keyup", move |e: KeyboardEvent| {
             e.prevent_default();
-            if e.code() == "KeyV" && st.borrow().paste_pending {
-                return;
-            }
-            if let Some(k) = crate::keys::map(&e.code(), &e.key()) {
-                st.borrow_mut().held.remove(&e.code());
-                send(
-                    &st,
-                    Msg::Key {
-                        key: k,
-                        down: false,
-                    },
-                );
-            }
+            flush_paste(&st);
+            let keys = with_key(&e, |ev| st.borrow_mut().keyboard.up(ev));
+            send_keys(&st, keys);
         });
+    }
+    // Focus lost (another element, another window or tab): let go of
+    // everything held over there.
+    {
+        let st = st.clone();
+        on(target, "blur", move |_: web_sys::FocusEvent| release_all(&st));
     }
     {
         let st = st.clone();
-        on(target, "blur", move |_: web_sys::FocusEvent| {
-            let held: Vec<String> = st.borrow_mut().held.drain().collect();
-            for code in held {
-                if let Some(k) = crate::keys::map(&code, "") {
-                    send(
-                        &st,
-                        Msg::Key {
-                            key: k,
-                            down: false,
-                        },
-                    );
-                }
+        on(win.as_ref(), "blur", move |_: web_sys::FocusEvent| release_all(&st));
+    }
+    {
+        let st = st.clone();
+        on(doc.as_ref(), "visibilitychange", move |_: web_sys::Event| {
+            if ui().doc.hidden() {
+                release_all(&st);
             }
         });
     }
@@ -416,35 +431,114 @@ fn start() -> Result<(), JsValue> {
 }
 
 fn paste(st: &Shared, e: ClipboardEvent) {
-    if !st.borrow().paste_pending && !st.borrow().session.as_ref().is_some_and(|s| s.live()) {
+    let pending = st.borrow_mut().paste_pending.take().is_some();
+    if !pending && !st.borrow().session.as_ref().is_some_and(|s| s.live()) {
         return;
     }
     e.prevent_default();
     e.stop_propagation();
-    st.borrow_mut().paste_pending = false;
     let text = e
         .clipboard_data()
         .and_then(|d| d.get_data("text").ok())
         .unwrap_or_default();
-    if text.is_empty() {
+    if text.is_empty() && !pending {
         return;
     }
-    // Put the text on the other computer's clipboard, then press its paste keys.
-    let mac = st
-        .borrow()
-        .session
-        .as_ref()
-        .is_some_and(|s| s.host_os().contains("mac"));
-    let m = if mac { Key::Meta } else { Key::Control };
-    send(st, Msg::Clipboard(text));
-    for (key, down) in [
-        (m, true),
-        (Key::Char('v'), true),
-        (Key::Char('v'), false),
-        (m, false),
-    ] {
+    // Put the text on the other computer's clipboard, then press its paste
+    // keys (with no text here, its own clipboard is pasted).
+    if !text.is_empty() {
+        send(st, Msg::Clipboard(text));
+    }
+    let keys = st.borrow().keyboard.paste_keys();
+    send_keys(st, keys);
+}
+
+/// Ctrl/Cmd+V went down: the browser's paste event should follow at once.
+fn start_paste(st: &Shared) {
+    let seq = {
+        let mut s = st.borrow_mut();
+        s.paste_seq = s.paste_seq.wrapping_add(1);
+        s.paste_pending = Some(s.paste_seq);
+        s.paste_seq
+    };
+    let st = st.clone();
+    let late = Closure::once_into_js(move || {
+        if st.borrow().paste_pending == Some(seq) {
+            flush_paste(&st);
+        }
+    });
+    if let Some(w) = web_sys::window() {
+        let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(late.unchecked_ref(), 1000);
+    }
+}
+
+/// No paste event came for Ctrl/Cmd+V (Safari doesn't send one to a
+/// canvas): press the other computer's paste keys anyway, so the key isn't
+/// lost and nothing waits for a paste that won't come.
+fn flush_paste(st: &Shared) {
+    if st.borrow_mut().paste_pending.take().is_none() {
+        return;
+    }
+    let keys = st.borrow().keyboard.paste_keys();
+    send_keys(st, keys);
+}
+
+/// Let go of every key and button held over there.
+fn release_all(st: &Shared) {
+    let (keys, buttons) = {
+        let mut s = st.borrow_mut();
+        s.paste_pending = None;
+        (s.keyboard.release_all(), s.buttons.release_all())
+    };
+    for button in buttons {
+        send(st, Msg::MouseButton { button, down: false });
+    }
+    send_keys(st, keys);
+}
+
+fn send_keys(st: &Shared, keys: Keys) {
+    for (key, down) in keys {
         send(st, Msg::Key { key, down });
     }
+}
+
+/// A key event as `keys` reads it.
+fn with_key<R>(e: &KeyboardEvent, f: impl FnOnce(&KeyEvent) -> R) -> R {
+    let (code, key) = (e.code(), e.key());
+    f(&KeyEvent {
+        code: &code,
+        key: &key,
+        ctrl: e.ctrl_key(),
+        alt: e.alt_key(),
+        meta: e.meta_key(),
+        alt_graph: e.get_modifier_state("AltGraph"),
+    })
+}
+
+/// This computer is a Mac (or an iPad or iPhone with a keyboard).
+fn client_mac() -> bool {
+    web_sys::window()
+        .and_then(|w| w.navigator().platform().ok())
+        .is_some_and(|p| p.starts_with("Mac") || p.starts_with("iP"))
+}
+
+fn mouse_button(e: &MouseEvent) -> Option<MouseButton> {
+    Some(match e.button() {
+        0 => MouseButton::Left,
+        1 => MouseButton::Middle,
+        2 => MouseButton::Right,
+        3 => MouseButton::Back,
+        4 => MouseButton::Forward,
+        _ => return None,
+    })
+}
+
+fn on_canvas(e: &MouseEvent) -> bool {
+    let u = ui();
+    let c: &Element = u.canvas.as_ref();
+    e.target()
+        .and_then(|t| t.dyn_into::<Element>().ok())
+        .is_some_and(|t| t == *c)
 }
 
 /// Where a mouse event is on the other computer's screen.
@@ -505,7 +599,10 @@ fn connect(st: &Shared) {
         s.epoch += 1;
         s.session = Some(session);
         s.frames.clear();
-        s.held.clear();
+        s.keyboard = Keyboard::new(client_mac());
+        s.buttons = Buttons::default();
+        s.paste_pending = None;
+        s.refresh_due = false;
         s.epoch
     };
     show("w-connect", false);
@@ -702,6 +799,7 @@ fn run(st: &Shared, acts: Vec<Action>) {
                 r.class_list().add_1("live").ok();
                 show("w-pwform", false);
                 set_text("w-title", &name);
+                st.borrow_mut().keyboard.host_mac = os.contains("mac");
                 let mut note = format!(
                     "Connected{}",
                     if os.is_empty() {
@@ -790,32 +888,33 @@ async fn draw_frames(st: Shared) {
             u.canvas.set_height(f.height);
         }
         let win = web_sys::window().unwrap();
+        // A tile that doesn't decode leaves its area stale until a whole
+        // frame comes: draw the others, then ask for one.
+        let mut failed = false;
         let mut pending = Vec::with_capacity(f.tiles.len());
         for t in &f.tiles {
             let arr = js_sys::Array::new();
             arr.push(&js_sys::Uint8Array::from(&t.jpeg[..]));
             let opts = web_sys::BlobPropertyBag::new();
             opts.set_type("image/jpeg");
-            let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&arr, &opts) else {
-                continue;
-            };
-            let Ok(p) = win.create_image_bitmap_with_blob(&blob) else {
-                continue;
-            };
-            pending.push((t.x, t.y, p));
-        }
-        let all = js_sys::Array::new();
-        for (_, _, p) in &pending {
-            all.push(p);
-        }
-        if let Ok(bitmaps) = JsFuture::from(js_sys::Promise::all(&all)).await {
-            let bitmaps: js_sys::Array = bitmaps.unchecked_into();
-            for (i, (x, y, _)) in pending.iter().enumerate() {
-                if let Ok(b) = bitmaps.get(i as u32).dyn_into::<ImageBitmap>() {
-                    let _ = u.ctx.draw_image_with_image_bitmap(&b, *x as f64, *y as f64);
-                    b.close();
-                }
+            let p = Blob::new_with_u8_array_sequence_and_options(&arr, &opts)
+                .and_then(|blob| win.create_image_bitmap_with_blob(&blob));
+            match p {
+                Ok(p) => pending.push((t.x, t.y, JsFuture::from(p))),
+                Err(_) => failed = true,
             }
+        }
+        // All decode at once; draw them together, as one frame.
+        let mut bitmaps = Vec::with_capacity(pending.len());
+        for (x, y, p) in pending {
+            match p.await.map(|b| b.dyn_into::<ImageBitmap>()) {
+                Ok(Ok(b)) => bitmaps.push((x, y, b)),
+                _ => failed = true,
+            }
+        }
+        for (x, y, b) in bitmaps {
+            let _ = u.ctx.draw_image_with_image_bitmap(&b, x as f64, y as f64);
+            b.close();
         }
         if st.borrow().epoch != epoch {
             continue;
@@ -827,6 +926,20 @@ async fn draw_frames(st: Shared) {
             .map(|s| s.frame_drawn(f.seq))
             .unwrap_or_default();
         run(&st, acts);
+        let refresh = {
+            let mut s = st.borrow_mut();
+            s.refresh_due |= failed;
+            let now = js_sys::Date::now();
+            let due = s.refresh_due && now - s.last_refresh >= 1000.0;
+            if due {
+                s.refresh_due = false;
+                s.last_refresh = now;
+            }
+            due
+        };
+        if refresh {
+            send(&st, Msg::Refresh);
+        }
     }
 }
 
@@ -1089,26 +1202,19 @@ fn list(st: &Shared, path: Option<String>) {
 
 fn download(st: &Shared, path: String, folder: bool) {
     let xfer = next_id(st);
-    let folder = folder.then(|| {
-        (
-            format!("{}.zip", base_name(&path)),
-            crate::zip::Zip::default(),
-        )
-    });
-    st.borrow_mut().files.downloads.insert(
-        xfer,
-        Download {
-            folder,
-            ..Default::default()
-        },
-    );
+    let d = if folder {
+        Download::folder(format!("{}.zip", crate::transfer::file_name(&path)))
+    } else {
+        Download::file()
+    };
+    st.borrow_mut().files.downloads.insert(xfer, d);
     files_note(&format!("Downloading {}…", base_name(&path)));
     send(st, Msg::Download { xfer, path });
 }
 
 async fn upload(st: Shared, files: Vec<web_sys::File>, dir: String, epoch: u32) {
     let xfer = next_id(&st);
-    st.borrow_mut().files.uploads.insert(xfer);
+    st.borrow_mut().files.uploads.start(xfer);
     let n = files.len();
     files_note(&format!(
         "Sending {n} file{}…",
@@ -1122,6 +1228,9 @@ async fn upload(st: Shared, files: Vec<web_sys::File>, dir: String, epoch: u32) 
             .map(|c| if c == '/' || c == '\\' { '_' } else { c })
             .collect();
         let size = f.size();
+        if !upload_goes_on(&st, xfer, epoch) {
+            return;
+        }
         send(
             &st,
             Msg::FileStart {
@@ -1139,7 +1248,7 @@ async fn upload(st: Shared, files: Vec<web_sys::File>, dir: String, epoch: u32) 
             let Ok(buf) = JsFuture::from(part.array_buffer()).await else {
                 return fail_upload(&st, xfer, &name);
             };
-            if st.borrow().epoch != epoch {
+            if !upload_goes_on(&st, xfer, epoch) {
                 return;
             }
             send(
@@ -1162,14 +1271,44 @@ async fn upload(st: Shared, files: Vec<web_sys::File>, dir: String, epoch: u32) 
                 }
             }
         }
+        if !upload_goes_on(&st, xfer, epoch) {
+            return;
+        }
         send(&st, Msg::FileEnd { xfer });
     }
-    send(&st, Msg::TransferDone { xfer, error: None });
+    if upload_goes_on(&st, xfer, epoch) {
+        send(&st, Msg::TransferDone { xfer, error: None });
+    }
+}
+
+/// Whether to send more of an upload. Once the other computer reported an
+/// error or ended the transfer, nothing more is sent; a transfer it still
+/// has open is ended, and its answer says why it stopped.
+fn upload_goes_on(st: &Shared, xfer: u32, epoch: u32) -> bool {
+    if st.borrow().epoch != epoch {
+        return false;
+    }
+    let next = st.borrow().files.uploads.next(xfer);
+    match next {
+        Next::Send => true,
+        Next::Stop { tell_host } => {
+            if tell_host {
+                send(
+                    st,
+                    Msg::TransferDone {
+                        xfer,
+                        error: Some("stopped".into()),
+                    },
+                );
+            }
+            false
+        }
+    }
 }
 
 fn fail_upload(st: &Shared, xfer: u32, name: &str) {
     send(st, Msg::FileCancel { xfer });
-    st.borrow_mut().files.uploads.remove(&xfer);
+    st.borrow_mut().files.uploads.done(xfer);
     files_note(&format!("Couldn't read {name} on this computer"));
 }
 
@@ -1222,91 +1361,70 @@ fn file_msg(st: &Shared, m: Msg) {
         }
         Msg::FsError { req, msg } if req == st.borrow().files.list_req => files_note(&msg),
         Msg::FileStart { xfer, path, size } => {
-            let mut s = st.borrow_mut();
-            if let Some(d) = s.files.downloads.get_mut(&xfer) {
-                if path.ends_with('/') {
-                    if let Some((_, z)) = d.folder.as_mut() {
-                        z.add(&path, b"");
-                    }
-                } else {
-                    d.name = if d.folder.is_some() {
-                        path
-                    } else {
-                        base_name(&path).to_string()
-                    };
-                    d.data = Vec::with_capacity(
-                        (size as usize).min(DOWNLOAD_MAX - d.total.min(DOWNLOAD_MAX)),
-                    );
+            let big = {
+                let mut s = st.borrow_mut();
+                match s.files.downloads.get_mut(&xfer) {
+                    Some(d) => d.start(&path, size).is_err(),
+                    None => return,
                 }
+            };
+            if big {
+                too_big(st, xfer);
             }
         }
         Msg::FileChunk { xfer, data } => {
-            let over = {
+            let big = {
                 let mut s = st.borrow_mut();
-                let Some(d) = s.files.downloads.get_mut(&xfer) else {
-                    return;
-                };
-                d.total += data.len();
-                if d.total > DOWNLOAD_MAX {
-                    true
-                } else {
-                    d.data.extend_from_slice(&data);
-                    false
+                match s.files.downloads.get_mut(&xfer) {
+                    Some(d) => d.chunk(&data).is_err(),
+                    None => return,
                 }
             };
-            if over {
-                st.borrow_mut().files.downloads.remove(&xfer);
-                send(st, Msg::FileCancel { xfer });
-                files_note("That's over 1 GB, too much to download in a browser. Use the Tether app for it.");
+            if big {
+                too_big(st, xfer);
             }
         }
         Msg::FileEnd { xfer } => {
-            let done = {
-                let mut s = st.borrow_mut();
-                let Some(d) = s
-                    .files
-                    .downloads
-                    .get_mut(&xfer)
-                    .filter(|d| !d.name.is_empty())
-                else {
-                    return;
-                };
-                d.files += 1;
-                let (name, data) = (std::mem::take(&mut d.name), std::mem::take(&mut d.data));
-                match d.folder.as_mut() {
-                    Some((_, z)) => {
-                        z.add(&name, &data);
-                        None
-                    }
-                    None => Some((name, data)),
-                }
-            };
+            let done = st
+                .borrow_mut()
+                .files
+                .downloads
+                .get_mut(&xfer)
+                .and_then(|d| d.end());
             if let Some((name, data)) = done {
-                save(&name, &data);
+                save(&name, data);
             }
         }
         Msg::FileError { xfer, msg } => {
-            if st.borrow().files.downloads.contains_key(&xfer)
-                || st.borrow().files.uploads.contains(&xfer)
-            {
+            let ours = {
+                let mut s = st.borrow_mut();
+                s.files.downloads.contains_key(&xfer) || s.files.uploads.error(xfer)
+            };
+            if ours {
                 files_note(&msg);
             }
         }
         Msg::TransferDone { xfer, error } => {
             let down = st.borrow_mut().files.downloads.remove(&xfer);
-            let up = st.borrow_mut().files.uploads.remove(&xfer);
+            let up = st.borrow_mut().files.uploads.done(xfer);
             if let Some(d) = down {
                 match error {
                     Some(e) => files_note(&format!("The download stopped: {e}")),
                     None => {
-                        if let Some((name, z)) = d.folder {
-                            save(&name, &z.finish());
+                        let (files, skipped) = (d.files, d.skipped);
+                        if let Some((name, data)) = d.finish() {
+                            save(&name, data);
                         }
-                        files_note(&format!(
-                            "Downloaded {} file{}",
-                            d.files,
-                            if d.files == 1 { "" } else { "s" }
-                        ));
+                        let mut note = format!(
+                            "Downloaded {files} file{}",
+                            if files == 1 { "" } else { "s" }
+                        );
+                        if skipped > 0 {
+                            note.push_str(&format!(
+                                "; left out {skipped} (a name that isn't safe to save, or the zip is full)"
+                            ));
+                        }
+                        files_note(&note);
                     }
                 }
             } else if up {
@@ -1380,10 +1498,22 @@ fn show_list(title: &str, rows: &[(String, String, Option<u64>)], roots: bool) {
     }
 }
 
-/// Hand a downloaded file to the browser.
-fn save(name: &str, data: &[u8]) {
+/// Too much to keep in a browser tab: stop the download.
+fn too_big(st: &Shared, xfer: u32) {
+    st.borrow_mut().files.downloads.remove(&xfer);
+    send(st, Msg::FileCancel { xfer });
+    files_note(&format!(
+        "That's over {} MB, too much to download in a browser. Use the Tether app for it.",
+        DOWNLOAD_MAX >> 20
+    ));
+}
+
+/// Hand a downloaded file to the browser, its parts as they are.
+fn save(name: &str, data: Parts) {
     let arr = js_sys::Array::new();
-    arr.push(&js_sys::Uint8Array::from(data));
+    for part in data.0 {
+        arr.push(&part);
+    }
     let Ok(blob) = Blob::new_with_u8_array_sequence(&arr) else {
         return;
     };
