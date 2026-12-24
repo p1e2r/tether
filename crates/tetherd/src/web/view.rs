@@ -137,13 +137,15 @@ impl Menu {
         use crate::adminroles::{Grants, On, Perm};
         let g = Grants::of(st, u);
         let has = |p: Perm| g.can(p, On::Any);
+        let any = |ps: &[Perm]| ps.iter().any(|p| has(*p));
+        use super::control::{CONTROL_ROLES, CUSTOM_CLIENTS, DEVICE_GROUPS, STRATEGIES, USER_GROUPS};
         Menu {
             admin: g.admin(),
             users: has(Perm::UsersView),
-            groups: has(Perm::UserGroupsView) || has(Perm::DeviceGroupsView),
-            access: has(Perm::ControlRolesView) || has(Perm::UserGroupsView),
-            strategies: has(Perm::StrategiesView),
-            clients: has(Perm::CustomClientsView),
+            groups: any(USER_GROUPS) || any(DEVICE_GROUPS),
+            access: any(CONTROL_ROLES) || any(USER_GROUPS),
+            strategies: any(STRATEGIES),
+            clients: any(CUSTOM_CLIENTS),
         }
     }
 }

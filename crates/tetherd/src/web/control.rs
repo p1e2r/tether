@@ -33,6 +33,14 @@ use tether_proto::{
 pub type MultiForm = axum::Form<Vec<(String, String)>>;
 
 /// A page for full admins and for admin roles with one of `perms`.
+/// What opens each area's pages: its View permission, or any that changes
+/// something there (the page is where the changes are made).
+pub(super) const USER_GROUPS: &[Perm] = &[Perm::UserGroupsView, Perm::UserGroupsEdit];
+pub(super) const DEVICE_GROUPS: &[Perm] = &[Perm::DeviceGroupsView, Perm::DeviceGroupsEdit, Perm::DeviceGroupsChangeStrategy];
+pub(super) const CONTROL_ROLES: &[Perm] = &[Perm::ControlRolesView, Perm::ControlRolesEdit];
+pub(super) const STRATEGIES: &[Perm] = &[Perm::StrategiesView, Perm::StrategiesEdit];
+pub(super) const CUSTOM_CLIENTS: &[Perm] = &[Perm::CustomClientsView, Perm::CustomClientsEdit];
+
 fn allowed(st: &Shared, c: &Console, nav: Nav, perms: &[Perm]) -> Option<Response> {
     let g = Grants::of(st, &c.user);
     (!perms.iter().any(|p| g.can(*p, On::Any))).then(|| not_found(st, c, nav, "Only admins can see this page."))
@@ -84,11 +92,12 @@ fn strategy_select(name: &str, list: &[StrategyRow], current: Option<i64>, none:
 // --- groups ----------------------------------------------------------------------
 
 pub async fn groups(State(st): State<Shared>, c: Console) -> Response {
-    if let Some(r) = allowed(&st, &c, Nav::Groups, &[Perm::UserGroupsView, Perm::DeviceGroupsView]) {
+    if let Some(r) = allowed(&st, &c, Nav::Groups, &[USER_GROUPS, DEVICE_GROUPS].concat()) {
         return r;
     }
     let gr = Grants::of(&st, &c.user);
-    let (see_u, see_d) = (gr.can(Perm::UserGroupsView, On::Any), gr.can(Perm::DeviceGroupsView, On::Any));
+    let sees = |ps: &[Perm]| ps.iter().any(|p| gr.can(*p, On::Any));
+    let (see_u, see_d) = (sees(USER_GROUPS), sees(DEVICE_GROUPS));
     let (edit_u, edit_d) = (gr.can(Perm::UserGroupsEdit, On::Any), gr.can(Perm::DeviceGroupsEdit, On::Any));
     let ugs = st.db.user_groups().unwrap_or_default();
     let dgs = st.db.device_groups().unwrap_or_default();
@@ -185,7 +194,7 @@ pub async fn group_create(State(st): State<Shared>, c: Console, axum::Form(f): F
 
 pub async fn group(State(st): State<Shared>, c: Console, Path((kind, id)): Path<(String, i64)>) -> Response {
     let device = kind == "device";
-    if let Some(r) = allowed(&st, &c, Nav::Groups, &[if device { Perm::DeviceGroupsView } else { Perm::UserGroupsView }]) {
+    if let Some(r) = allowed(&st, &c, Nav::Groups, if device { DEVICE_GROUPS } else { USER_GROUPS }) {
         return r;
     }
     let gr = Grants::of(&st, &c.user);
@@ -662,12 +671,12 @@ fn states_from_form(f: &HashMap<String, String>) -> Result<(Permissions, Permiss
 }
 
 pub async fn access(State(st): State<Shared>, c: Console) -> Response {
-    if let Some(r) = allowed(&st, &c, Nav::Access, &[Perm::UserGroupsView, Perm::ControlRolesView]) {
+    if let Some(r) = allowed(&st, &c, Nav::Access, &[USER_GROUPS, CONTROL_ROLES].concat()) {
         return r;
     }
     let gr = Grants::of(&st, &c.user);
-    let (see_rules, edit_rules) = (gr.can(Perm::UserGroupsView, On::Any), gr.can(Perm::UserGroupsEdit, On::Any));
-    let (see_roles, edit_roles) = (gr.can(Perm::ControlRolesView, On::Any), gr.can(Perm::ControlRolesEdit, On::Any));
+    let (edit_rules, edit_roles) = (gr.can(Perm::UserGroupsEdit, On::Any), gr.can(Perm::ControlRolesEdit, On::Any));
+    let (see_rules, see_roles) = (edit_rules || gr.can(Perm::UserGroupsView, On::Any), edit_roles || gr.can(Perm::ControlRolesView, On::Any));
     let ugs = st.db.user_groups().unwrap_or_default();
     let dgs = st.db.device_groups().unwrap_or_default();
     let roles = st.db.roles().unwrap_or_default();
@@ -849,7 +858,7 @@ pub async fn role_action(State(st): State<Shared>, c: Console, Path((id, action)
 // --- strategies ------------------------------------------------------------------
 
 pub async fn strategies(State(st): State<Shared>, c: Console) -> Response {
-    if let Some(r) = allowed(&st, &c, Nav::Strategies, &[Perm::StrategiesView]) {
+    if let Some(r) = allowed(&st, &c, Nav::Strategies, STRATEGIES) {
         return r;
     }
     let edit = adminroles::can(&st, &c.user, Perm::StrategiesEdit, On::Any);
@@ -963,7 +972,7 @@ fn num(name: &str, label: &str, help: &str, v: Option<u16>, min: u16, max: Optio
 }
 
 pub async fn strategy(State(st): State<Shared>, c: Console, Path(id): Path<i64>) -> Response {
-    if let Some(r) = allowed(&st, &c, Nav::Strategies, &[Perm::StrategiesView]) {
+    if let Some(r) = allowed(&st, &c, Nav::Strategies, STRATEGIES) {
         return r;
     }
     let edit = adminroles::can(&st, &c.user, Perm::StrategiesEdit, On::Any);
@@ -1523,6 +1532,33 @@ mod tests {
 
     fn form(v: &[(&str, &str)]) -> HashMap<String, String> {
         v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// A role with an area's Edit permission but not its View can still
+    /// open the pages it edits from.
+    #[tokio::test]
+    async fn edit_permissions_open_their_pages() {
+        use crate::adminroles::{Kind, RoleInput};
+        let st = crate::test_state();
+        let mk = |name: &str, role: crate::db::Role| st.db.create_user(name, &crate::auth::hash_password(&crate::auth::random_password()), role, false).unwrap();
+        let (boss, ana) = (mk("boss", crate::db::Role::Admin), mk("ana", crate::db::Role::User));
+        let boss_u = st.db.user(boss).unwrap().unwrap();
+        let a = Actor { user: &boss_u, ip: "127.0.0.1", via: "test" };
+        let perms = vec![Perm::StrategiesEdit, Perm::DeviceGroupsEdit, Perm::UserGroupsEdit, Perm::CustomClientsEdit, Perm::ControlRolesEdit];
+        let r = crate::adminroles::create(&st, &a, &RoleInput { name: "Editors".into(), kind: Some(Kind::Global), permissions: perms, ..Default::default() }).unwrap();
+        crate::adminroles::set_member(&st, &a, r, ana, true).unwrap();
+        let s = st.db.create_strategy("Kiosk", &Default::default()).unwrap();
+        let (dg, ug) = (st.db.create_group(true, "Lab", "").unwrap(), st.db.create_group(false, "Staff", "").unwrap());
+        let c = || Console { user: st.db.user(ana).unwrap().unwrap(), sess: String::new(), csrf: "c".into(), flash: None, ip: "127.0.0.1".into(), https: false };
+        assert_eq!(strategies(State(st.clone()), c()).await.status(), 200);
+        assert_eq!(strategy(State(st.clone()), c(), Path(s)).await.status(), 200);
+        assert_eq!(groups(State(st.clone()), c()).await.status(), 200);
+        assert_eq!(group(State(st.clone()), c(), Path(("device".into(), dg))).await.status(), 200);
+        assert_eq!(group(State(st.clone()), c(), Path(("user".into(), ug))).await.status(), 200);
+        assert_eq!(access(State(st.clone()), c()).await.status(), 200);
+        assert_eq!(super::super::custom::list(State(st.clone()), c(), axum::http::HeaderMap::new()).await.status(), 200);
+        let m = crate::web::view::Menu::of(&st, &c().user);
+        assert!(m.strategies && m.groups && m.access && m.clients);
     }
 
     #[test]

@@ -252,10 +252,10 @@ fn list_body(st: &Shared, c: &Console, headers: &HeaderMap) -> Markup {
     }
 }
 
-/// Custom client pages: full admins and `custom_clients.view` (changes need
-/// `custom_clients.edit`, checked by the actions).
+/// Custom client pages: full admins, `custom_clients.view` and
+/// `custom_clients.edit` (changes need edit, checked by the actions).
 fn clients_view(st: &Shared, c: &Console) -> Option<Response> {
-    let ok = crate::adminroles::can(st, &c.user, crate::adminroles::Perm::CustomClientsView, crate::adminroles::On::Any);
+    let ok = super::control::CUSTOM_CLIENTS.iter().any(|p| crate::adminroles::can(st, &c.user, *p, crate::adminroles::On::Any));
     (!ok).then(|| admins(st, c)).flatten()
 }
 
