@@ -65,7 +65,7 @@ pub async fn run(
             transport::handshake(sink, stream, &keypair, false, pinned).await
         };
         let punched = async {
-            let (sink, stream) = crate::punch::host(&core, &to_server, &session).await.ok_or_else(|| anyhow!("no direct path"))?;
+            let (sink, stream) = crate::punch::host(&core, &to_server, &session, &controller.ip).await.ok_or_else(|| anyhow!("no direct path"))?;
             transport::handshake(sink, stream, &keypair, false, pinned).await
         };
         let (e, direct) = first_ok(relayed, punched).await?;
