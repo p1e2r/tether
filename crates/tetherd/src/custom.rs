@@ -490,14 +490,16 @@ impl Db {
             return Ok(false);
         }
         c.execute("UPDATE devices SET custom_client=?2 WHERE id=?1", params![device, cc.id])?;
+        // Only a group or strategy that still exists (an older version could
+        // leave a deleted one on the custom client).
         if group.is_none() {
             if let Some(g) = cc.device_group {
-                c.execute("UPDATE devices SET group_id=?2 WHERE id=?1", params![device, g])?;
+                c.execute("UPDATE devices SET group_id=?2 WHERE id=?1 AND EXISTS(SELECT 1 FROM device_groups WHERE id=?2 AND builtin=0)", params![device, g])?;
             }
         }
         if strategy.is_none() {
             if let Some(s) = cc.strategy {
-                c.execute("UPDATE devices SET strategy=?2 WHERE id=?1", params![device, s])?;
+                c.execute("UPDATE devices SET strategy=?2 WHERE id=?1 AND EXISTS(SELECT 1 FROM strategies WHERE id=?2)", params![device, s])?;
             }
         }
         Ok(true)
@@ -1063,6 +1065,38 @@ mod tests {
         let d = st.db.device("111222444").unwrap().unwrap();
         assert_eq!(d.owner, Some(boss.id));
         assert!(d.strategy.is_some() && d.group.is_some());
+    }
+
+    /// Deleting a group or strategy clears it from custom clients and
+    /// sign-in providers, and enrolling never files a device in a group that
+    /// isn't there.
+    #[test]
+    fn deleted_groups_and_strategies_leave_no_references() {
+        let st = crate::test_state();
+        let strat = st.db.create_strategy("Kiosk", &Default::default()).unwrap();
+        let dg = st.db.create_group(true, "Office", "").unwrap();
+        let ug = st.db.create_group(false, "Staff", "").unwrap();
+        let mut p = crate::idp::store::ProviderInput { slug: "corp".into(), kind: Some(crate::idp::store::Kind::Oidc), name: "Corp".into(), issuer: "https://id.example.com".into(), client_id: "t".into(), ..Default::default() };
+        p.default_group = Some(ug);
+        let pid = st.db.create_provider(&p).unwrap();
+        let input = ClientInput { name: "Kiosk".into(), app_name: "Acme".into(), server: "wss://a.example.com".into(), strategy: Some(strat), device_group: Some(dg), ..Default::default() };
+        let id = st.db.save_custom_client(None, &input, None).unwrap();
+        st.db.delete_group(true, dg).unwrap();
+        st.db.delete_group(false, ug).unwrap();
+        st.db.delete_strategy(strat).unwrap();
+        let cc = st.db.custom_client(id).unwrap().unwrap();
+        assert_eq!((cc.device_group, cc.strategy), (None, None));
+        assert_eq!(st.db.provider(pid).unwrap().unwrap().default_group, None);
+
+        // A reference left by an older version is ignored.
+        st.db.0.lock().unwrap().execute("UPDATE custom_clients SET device_group=999, strategy=998 WHERE id=?1", [id]).unwrap();
+        let cc = st.db.custom_client(id).unwrap().unwrap();
+        add_device(&st, "111222333");
+        enroll(&st, "111222333", &cc.enroll);
+        let d = st.db.device("111222333").unwrap().unwrap();
+        assert_eq!((d.group, d.strategy), (None, None));
+        let u = st.db.create_external_user("sso-ana", "oidc:corp", "", false, "", Some(ug)).unwrap();
+        assert_eq!(st.db.user(u).unwrap().unwrap().group, None, "a sign-in's missing default group means the default");
     }
 
     #[test]

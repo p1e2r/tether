@@ -530,6 +530,11 @@ impl Db {
         if taken {
             bail!("that username is taken");
         }
+        // A provider's default group that no longer exists means the default.
+        let group = match group {
+            Some(g) if c.query_row("SELECT EXISTS(SELECT 1 FROM user_groups WHERE id=?1 AND builtin=0)", [g], |r| r.get::<_, bool>(0))? => Some(g),
+            _ => None,
+        };
         c.execute(
             "INSERT INTO users (name, pw_hash, role, must_change, created, source, email, email_verified, display_name, group_id)
              VALUES (?1,'','user',0,?2,?3,?4,?5,?6,?7)",
