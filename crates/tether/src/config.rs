@@ -532,6 +532,31 @@ pub fn dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("tether")
 }
 
+/// Write a new file that only this user can read (it holds the private key
+/// and the server's secret): made with mode 0600 from the start on Unix,
+/// never through a file or link already there.
+pub(crate) fn write_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(path)?;
+    #[cfg(unix)]
+    {
+        // The umask can only take bits away; make sure of the rest.
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(data)?;
+    f.sync_all()?;
+    Ok(())
+}
+
 fn path() -> PathBuf {
     dir().join("config.json")
 }
@@ -740,12 +765,7 @@ impl Config {
         std::fs::create_dir_all(dir())?;
         let p = path();
         let tmp = p.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
+        write_private(&tmp, &serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(tmp, p)?;
         Ok(())
     }
@@ -1239,6 +1259,31 @@ impl Config {
 #[cfg(test)]
 mod book_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_settings_file_is_private_from_the_start() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("tether-cfg-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("config.tmp");
+        // A file left there, open to everyone, is replaced, not reused.
+        std::fs::write(&f, b"old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o666)).unwrap();
+        write_private(&f, b"secret").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&f).unwrap(), b"secret");
+        // A link there is replaced too, its target left alone.
+        let target = dir.join("target");
+        std::fs::write(&target, b"keep").unwrap();
+        std::fs::remove_file(&f).unwrap();
+        std::os::unix::fs::symlink(&target, &f).unwrap();
+        write_private(&f, b"secret").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert!(std::fs::symlink_metadata(&f).unwrap().file_type().is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn cfg() -> Config {
         serde_json::from_value(serde_json::json!({
