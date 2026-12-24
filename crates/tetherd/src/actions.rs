@@ -127,7 +127,11 @@ pub fn device_change_id(st: &AppState, a: &Actor, id: &str, new_id: &str) -> Res
     if new == d.id {
         return Ok(new);
     }
-    st.db.change_device_id(&d.id, &new).map_err(|e| if e.to_string().contains("taken") { "That ID is taken".to_string() } else { internal(e) })?;
+    st.db.change_device_id(&d.id, &new).map_err(|e| match e.to_string() {
+        m if m.contains("earlier device") => "That ID belonged to a device that was removed (the audit log keeps its records); choose another".to_string(),
+        m if m.contains("taken") => "That ID is taken".to_string(),
+        _ => internal(e),
+    })?;
     st.hub.renamed(&d.id, &new);
     a.audit(st, "id_change", &new, format!("{} → {new}", d.id));
     Ok(new)
@@ -513,6 +517,26 @@ mod tests {
         assert!(st.db.web_session("s1", 600, 600).unwrap().is_none());
         assert!(st.db.check_token(&auth::hash_token("laptop"), TokenKind::Device).unwrap().is_none(), "the app is signed out");
         assert!(st.db.check_token(&auth::hash_token("ci"), TokenKind::Api).unwrap().is_some());
+    }
+
+    /// A device can't take the ID of a deleted device and with it that
+    /// device's history.
+    #[test]
+    fn ids_with_history_stay_unused() {
+        let st = crate::test_state();
+        let uid = st.db.create_user("ana", &auth::hash_password(&auth::random_password()), Role::User, false).unwrap();
+        let ana = st.db.user(uid).unwrap().unwrap();
+        let a = Actor { user: &ana, ip: "127.0.0.1", via: "test" };
+        let crate::db::RegisterOutcome::Ok(r) = st.db.register("u1", &auth::random_secret(), &[0; 32], "pc", "linux", "x", "0.1", "1.2.3.4").unwrap() else { panic!() };
+        st.db.set_device_owner(&r.id, Some(uid)).unwrap();
+        // Someone else's device, long gone, left its sessions in the log.
+        st.audit(NewAudit { category: "conn", action: "start".into(), device_id: "555666777".into(), detail: "old session".into(), ..Default::default() });
+        st.audit(NewAudit { category: "conn", action: "start".into(), peer_id: "555666888".into(), ..Default::default() });
+        assert!(device_change_id(&st, &a, &r.id, "555666777").is_err());
+        assert!(device_change_id(&st, &a, &r.id, "555666888").is_err());
+        assert_eq!(device_change_id(&st, &a, &r.id, "555666999").unwrap(), "555666999");
+        let rows = st.db.audit_rows(&crate::db::Scope::of(&ana), &crate::db::AuditFilter { limit: 100, ..Default::default() }).unwrap();
+        assert!(rows.iter().all(|r| r.detail != "old session"));
     }
 
     #[test]

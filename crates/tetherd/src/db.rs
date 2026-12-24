@@ -219,6 +219,9 @@ pub struct NewAudit {
     pub kind: String,
 }
 
+/// SQL: the audit log has records of a device with the ID `?1`.
+const ID_USED: &str = "(EXISTS(SELECT 1 FROM audit WHERE device_id=?1) OR EXISTS(SELECT 1 FROM audit WHERE peer_id=?1))";
+
 /// What a user may see of the audit log and the device list.
 #[derive(Debug, Clone)]
 pub enum Scope {
@@ -516,7 +519,7 @@ impl Db {
             }
             None => loop {
                 let id = tether_proto::id::random_id();
-                let taken: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1)", [&id], |r| r.get(0))?;
+                let taken: bool = c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1) OR {ID_USED}"), [&id], |r| r.get(0))?;
                 if taken {
                     continue;
                 }
@@ -602,13 +605,19 @@ impl Db {
         Ok(())
     }
 
-    /// Give a device a new ID. Fails when the new one is taken.
+    /// Give a device a new ID. Fails when the new one is taken, or the audit
+    /// log has records of an earlier device with it.
     pub fn change_device_id(&self, old: &str, new: &str) -> Result<()> {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
         let taken: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1)", [new], |r| r.get(0))?;
         if taken {
             bail!("that ID is taken");
+        }
+        // A deleted device's records keep its ID; a device taking it would
+        // take over that history.
+        if tx.query_row(&format!("SELECT {ID_USED}"), [new], |r| r.get(0))? {
+            bail!("that ID is taken by an earlier device's records");
         }
         if tx.execute("UPDATE devices SET id=?2 WHERE id=?1", params![old, new])? == 0 {
             bail!("no such device");
@@ -954,9 +963,10 @@ impl Db {
         let c = self.0.lock().unwrap();
         let row = c.query_row(&format!("SELECT {AUDIT_COLS} FROM audit WHERE id=?1"), [id], audit_row).optional()?;
         let owner_of = |d: &str| -> rusqlite::Result<Option<i64>> { c.query_row("SELECT owner FROM devices WHERE id=?1", [d], |r| r.get(0)).optional().map(|o| o.flatten()) };
+        let since = |u: i64| -> rusqlite::Result<i64> { Ok(c.query_row("SELECT created FROM users WHERE id=?1", [u], |r| r.get(0)).optional()?.unwrap_or(0)) };
         Ok(match (row, scope) {
             (Some(r), Scope::All) => Some(r),
-            (Some(r), Scope::User { id, name }) => (r.user == *name || owner_of(&r.device_id)? == Some(*id)).then_some(r),
+            (Some(r), Scope::User { id, name }) => ((r.user == *name && r.ts >= since(*id)?) || owner_of(&r.device_id)? == Some(*id)).then_some(r),
             (None, _) => None,
         })
     }
@@ -1001,7 +1011,10 @@ impl Db {
         }
         if let Scope::User { id, name } = scope {
             push(&mut sql, &mut args, " AND (device_id IN (SELECT id FROM devices WHERE owner=?)", (*id).into());
-            push(&mut sql, &mut args, " OR user=?)", name.clone().into());
+            push(&mut sql, &mut args, " OR (user=?", name.clone().into());
+            // Records naming them since their account exists, not those of
+            // an earlier user with the same name.
+            push(&mut sql, &mut args, " AND ts >= COALESCE((SELECT created FROM users WHERE id=?), 0)))", (*id).into());
         }
         if let Some(cat) = &f.category {
             push(&mut sql, &mut args, " AND category=?", cat.clone().into());
@@ -1029,7 +1042,7 @@ impl Db {
         if let Some(u) = f.until {
             push(&mut sql, &mut args, " AND ts<?", u.into());
         }
-        sql.push_str(&format!(" ORDER BY id DESC LIMIT {} OFFSET {}", f.limit.clamp(1, 10_000), f.offset));
+        sql.push_str(&format!(" ORDER BY id DESC LIMIT {} OFFSET {}", f.limit.clamp(1, 10_000), f.offset.min(i64::MAX as usize)));
         let mut stmt = c.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(args), audit_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
@@ -1111,5 +1124,33 @@ mod tests {
 
         db.delete_user(b).unwrap();
         assert!(db.device("office-pc").unwrap().unwrap().owner.is_none());
+    }
+
+    /// A new user with a deleted user's name doesn't see that user's records.
+    #[test]
+    fn reused_names_dont_inherit_history() {
+        let db = Db::memory();
+        let old = db.create_user("carol", "h", Role::User, false).unwrap();
+        db.audit(NewAudit { category: "console", action: "login".into(), user: "carol".into(), detail: "the first carol".into(), ..Default::default() }).unwrap();
+        db.0.lock().unwrap().execute("UPDATE audit SET ts=ts-100", []).unwrap();
+        db.0.lock().unwrap().execute("UPDATE users SET created=created-200 WHERE id=?1", [old]).unwrap();
+        let first = Scope::User { id: old, name: "carol".into() };
+        let f = AuditFilter { limit: 100, ..Default::default() };
+        let row = db.audit_rows(&first, &f).unwrap().remove(0);
+        db.delete_user(old).unwrap();
+        let new = db.create_user("carol", "h", Role::User, false).unwrap();
+        let second = Scope::User { id: new, name: "carol".into() };
+        assert!(db.audit_rows(&second, &f).unwrap().is_empty());
+        assert!(db.audit_row(&second, row.id).unwrap().is_none());
+        db.audit(NewAudit { category: "console", action: "login".into(), user: "carol".into(), ..Default::default() }).unwrap();
+        assert_eq!(db.audit_rows(&second, &f).unwrap().len(), 1, "her own records");
+    }
+
+    #[test]
+    fn huge_audit_offset_is_an_empty_page() {
+        let db = Db::memory();
+        db.audit(NewAudit { category: "conn", action: "start".into(), ..Default::default() }).unwrap();
+        let f = AuditFilter { limit: 10, offset: usize::MAX, ..Default::default() };
+        assert!(db.audit_rows(&Scope::All, &f).unwrap().is_empty());
     }
 }
