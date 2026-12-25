@@ -1715,7 +1715,8 @@ mod tests {
     #[tokio::test]
     async fn locked_accounts_cant_use_the_password_forms() {
         let st = crate::test_state();
-        let pw = "the current password";
+        let pw = auth::random_password();
+        let pw = pw.as_str();
         let uid = st.db.create_user("ana", &auth::hash_password(pw), Role::User, false).unwrap();
         for _ in 0..auth::USER_MAX_FAILS {
             login::failed(&st, "ana", "9.9.9.9", "test", "test");

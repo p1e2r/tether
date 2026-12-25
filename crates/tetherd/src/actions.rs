@@ -513,7 +513,7 @@ mod tests {
         st.db.create_token(uid, TokenKind::Device, "laptop", &auth::hash_token("laptop"), "", None, Some("111")).unwrap();
         st.db.create_token(uid, TokenKind::Api, "ci", &auth::hash_token("ci"), "", None, None).unwrap();
         st.db.create_web_session("s1", uid, "c", "full", 600, "", None).unwrap();
-        reset_password(&st, &a, uid, "a new temporary password").unwrap();
+        reset_password(&st, &a, uid, &auth::random_password()).unwrap();
         assert!(st.db.web_session("s1", 600, 600).unwrap().is_none());
         assert!(st.db.check_token(&auth::hash_token("laptop"), TokenKind::Device).unwrap().is_none(), "the app is signed out");
         assert!(st.db.check_token(&auth::hash_token("ci"), TokenKind::Api).unwrap().is_some());

@@ -1228,30 +1228,61 @@ async fn cc_create(State(st): State<Shared>, u: ApiUser, Json(b): Json<crate::cu
     }
 }
 
+/// The fields of a custom client update; a field left out keeps what is
+/// stored, and `null` clears `relay`, `strategy` or `device_group`.
+#[derive(Deserialize)]
+struct ClientPatch {
+    name: Option<String>,
+    app_name: Option<String>,
+    server: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    relay: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "present")]
+    strategy: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "present")]
+    device_group: Option<Option<i64>>,
+    password: Option<String>,
+    settings: Option<String>,
+    direction: Option<String>,
+    accent: Option<String>,
+    logo_base64: Option<String>,
+    overrides: Option<tether_proto::options::Options>,
+    defaults: Option<tether_proto::options::Options>,
+}
+
+/// A field that was sent, even as `null` (`Some(None)`), as opposed to one
+/// left out (`None`, from `#[serde(default)]`).
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
+
 /// Only the fields sent change: the rest are filled in from what is stored
 /// (`null` clears `relay`, `strategy` or `device_group`).
-async fn cc_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<Value>) -> Response {
+async fn cc_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(p): Json<ClientPatch>) -> Response {
     let cc = match cc_load(&st, &u, id) {
         Ok(c) => c,
         Err(r) => return r,
     };
-    let Value::Object(changes) = b else { return err(StatusCode::BAD_REQUEST, "Send a JSON object with the fields to change") };
     // References to things deleted meanwhile aren't carried over.
     let relay = cc.relay.filter(|r| st.db.relay(*r).ok().flatten().is_some());
     let strategy = cc.strategy.filter(|s| st.db.strategy(*s).ok().flatten().is_some());
     let device_group = cc.device_group.filter(|g| st.db.device_group(*g).ok().flatten().is_some());
     // The password, logo and settings lists are kept when left out (`None`).
-    let mut merged = json!({
-        "name": cc.name, "app_name": cc.app_name, "server": cc.server,
-        "relay": relay, "strategy": strategy, "device_group": device_group,
-        "settings": cc.settings.as_str(), "direction": cc.direction.as_str(), "accent": cc.accent,
-    });
-    for (k, v) in changes {
-        merged[k] = v;
-    }
-    let b: crate::custom::ClientInput = match serde_json::from_value(merged) {
-        Ok(b) => b,
-        Err(e) => return err(StatusCode::BAD_REQUEST, format!("Bad custom client fields: {e}")),
+    let b = crate::custom::ClientInput {
+        name: p.name.unwrap_or(cc.name),
+        app_name: p.app_name.unwrap_or(cc.app_name),
+        server: p.server.unwrap_or(cc.server),
+        relay: p.relay.unwrap_or(relay),
+        strategy: p.strategy.unwrap_or(strategy),
+        device_group: p.device_group.unwrap_or(device_group),
+        password: p.password,
+        settings: Some(p.settings.unwrap_or_else(|| cc.settings.as_str().to_string())),
+        direction: Some(p.direction.unwrap_or_else(|| cc.direction.as_str().to_string())),
+        accent: p.accent.unwrap_or(cc.accent),
+        logo_base64: p.logo_base64,
+        logo: None,
+        overrides: p.overrides,
+        defaults: p.defaults,
     };
     match crate::custom::save(&st, &u.actor(), Some(id), &b) {
         Ok(id) => cc_get(State(st), u, Path(id)).await,
