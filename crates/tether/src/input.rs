@@ -8,7 +8,47 @@ use tether_proto::msg::{Key, MouseButton, Msg, RemoteAction};
 use tracing::warn;
 
 pub struct Injector {
-    tx: mpsc::Sender<Msg>,
+    tx: mpsc::Sender<Cmd>,
+}
+
+enum Cmd {
+    Input(Msg),
+    /// Let go of every key and mouse button the other side holds down.
+    ReleaseAll,
+}
+
+/// Keys and mouse buttons the other side holds down here, so they can be
+/// let go of when its input stops (turned off, or the session ended) before
+/// the "up" arrives.
+#[derive(Default)]
+pub(crate) struct Held {
+    keys: Vec<Key>,
+    buttons: Vec<MouseButton>,
+}
+
+impl Held {
+    /// Follow a message about to be applied.
+    pub(crate) fn note(&mut self, m: &Msg) {
+        fn track<T: PartialEq + Copy>(v: &mut Vec<T>, x: T, down: bool) {
+            if !down {
+                v.retain(|h| *h != x);
+            } else if !v.contains(&x) {
+                v.push(x);
+            }
+        }
+        match *m {
+            Msg::Key { key, down } => track(&mut self.keys, key, down),
+            Msg::MouseButton { button, down } => track(&mut self.buttons, button, down),
+            _ => {}
+        }
+    }
+
+    /// The messages that let go of everything held (forgotten after).
+    pub(crate) fn releases(&mut self) -> Vec<Msg> {
+        let buttons = std::mem::take(&mut self.buttons).into_iter().map(|button| Msg::MouseButton { button, down: false });
+        let keys = std::mem::take(&mut self.keys).into_iter().rev().map(|key| Msg::Key { key, down: false });
+        buttons.chain(keys).collect()
+    }
 }
 
 impl Injector {
@@ -22,13 +62,17 @@ impl Injector {
     #[cfg(target_os = "linux")]
     pub fn spawn(ctl: Arc<Control>, portal: Option<Arc<crate::wayland::Portal>>) -> Self {
         let Some(portal) = portal else { return Self::spawn_enigo(ctl) };
-        let (tx, rx) = mpsc::channel::<Msg>();
+        let (tx, rx) = mpsc::channel::<Cmd>();
         std::thread::Builder::new()
             .name("tether-input".into())
             .spawn(move || {
+                // Dropping it at the end lets go of anything still held.
                 let mut input = crate::wayland::PortalInput::new(portal);
-                while let Ok(m) = rx.recv() {
-                    input.apply(&ctl, m);
+                while let Ok(c) = rx.recv() {
+                    match c {
+                        Cmd::Input(m) => input.apply(&ctl, m),
+                        Cmd::ReleaseAll => input.release_all(),
+                    }
                 }
             })
             .expect("spawn input");
@@ -36,7 +80,7 @@ impl Injector {
     }
 
     fn spawn_enigo(ctl: Arc<Control>) -> Self {
-        let (tx, rx) = mpsc::channel::<Msg>();
+        let (tx, rx) = mpsc::channel::<Cmd>();
         std::thread::Builder::new()
             .name("tether-input".into())
             .spawn(move || {
@@ -47,31 +91,45 @@ impl Injector {
                         return;
                     }
                 };
-                let mut held: Vec<Key> = Vec::new();
+                let mut held = Held::default();
                 let mut desk = crate::desktop::Follow::default();
-                while let Ok(m) = rx.recv() {
+                let release = |enigo: &mut Enigo, held: &mut Held| {
+                    for m in held.releases() {
+                        let _ = apply(enigo, &ctl, m);
+                    }
+                };
+                while let Ok(c) = rx.recv() {
                     desk.sync();
-                    if let Err(e) = apply(&mut enigo, &ctl, &mut held, m) {
-                        warn!("input: {e}");
+                    match c {
+                        Cmd::Input(m) => {
+                            held.note(&m);
+                            if let Err(e) = apply(&mut enigo, &ctl, m) {
+                                warn!("input: {e}");
+                            }
+                        }
+                        Cmd::ReleaseAll => release(&mut enigo, &mut held),
                     }
                 }
-                // Release anything still held so the host isn't left with a stuck key.
-                for k in held {
-                    if let Some(k) = map_key(k) {
-                        let _ = enigo.key(k, Direction::Release);
-                    }
-                }
+                // Release anything still held so the host isn't left with a
+                // stuck key or a button down mid-drag.
+                release(&mut enigo, &mut held);
             })
             .expect("spawn input");
         Injector { tx }
     }
 
     pub fn send(&self, m: Msg) {
-        let _ = self.tx.send(m);
+        let _ = self.tx.send(Cmd::Input(m));
+    }
+
+    /// Let go of every key and button held from the other side (its input
+    /// was just turned off, so their "up" won't come through).
+    pub fn release_all(&self) {
+        let _ = self.tx.send(Cmd::ReleaseAll);
     }
 }
 
-fn apply(e: &mut Enigo, ctl: &Control, held: &mut Vec<Key>, m: Msg) -> Result<(), enigo::InputError> {
+fn apply(e: &mut Enigo, ctl: &Control, m: Msg) -> Result<(), enigo::InputError> {
     match m {
         Msg::MouseMove { x, y } => {
             let g = *ctl.geometry.lock().unwrap();
@@ -99,13 +157,6 @@ fn apply(e: &mut Enigo, ctl: &Control, held: &mut Vec<Key>, m: Msg) -> Result<()
         Msg::Key { key, down } => {
             if let Some(k) = map_key(key) {
                 e.key(k, if down { Direction::Press } else { Direction::Release })?;
-                if down {
-                    if !held.contains(&key) {
-                        held.push(key);
-                    }
-                } else {
-                    held.retain(|h| *h != key);
-                }
             }
         }
         Msg::Text(s) => e.text(&s)?,
@@ -185,4 +236,38 @@ fn map_key(k: Key) -> Option<enigo::Key> {
         #[allow(unreachable_patterns)]
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_keys_and_buttons_are_let_go() {
+        let mut h = Held::default();
+        for m in [
+            Msg::Key { key: Key::Shift, down: true },
+            Msg::MouseButton { button: MouseButton::Left, down: true },
+            Msg::Key { key: Key::Char('a'), down: true },
+            Msg::Key { key: Key::Char('a'), down: false },
+            Msg::MouseButton { button: MouseButton::Right, down: true },
+            Msg::MouseButton { button: MouseButton::Right, down: false },
+            Msg::Key { key: Key::Control, down: true },
+        ] {
+            h.note(&m);
+        }
+        let r = h.releases();
+        assert_eq!(
+            format!("{r:?}"),
+            format!(
+                "{:?}",
+                [
+                    Msg::MouseButton { button: MouseButton::Left, down: false },
+                    Msg::Key { key: Key::Control, down: false },
+                    Msg::Key { key: Key::Shift, down: false },
+                ]
+            )
+        );
+        assert!(h.releases().is_empty(), "forgotten once let go");
+    }
 }

@@ -230,12 +230,19 @@ fn state(down: bool) -> KeyState {
 /// Mouse and keyboard through the portal, for the input thread.
 pub struct PortalInput {
     portal: Arc<Portal>,
-    held: Vec<i32>,
+    held: crate::input::Held,
 }
 
 impl PortalInput {
     pub fn new(portal: Arc<Portal>) -> Self {
-        PortalInput { portal, held: Vec::new() }
+        PortalInput { portal, held: Default::default() }
+    }
+
+    /// Let go of every key and mouse button held from the other side.
+    pub fn release_all(&mut self) {
+        for m in self.held.releases() {
+            self.apply_rest(m);
+        }
     }
 
     fn send(&self, m: Input) {
@@ -243,6 +250,7 @@ impl PortalInput {
     }
 
     pub fn apply(&mut self, ctl: &Control, m: Msg) {
+        self.held.note(&m);
         match m {
             Msg::MouseMove { x, y } => {
                 let idx = (ctl.display.load(Ordering::Relaxed) as usize).min(self.portal.screens.len().saturating_sub(1));
@@ -254,6 +262,13 @@ impl PortalInput {
                 let y = y.clamp(0, ih as i32 - 1) as f64 * s.h.max(1) as f64 / ih as f64;
                 self.send(Input::Motion { node: s.node, x, y });
             }
+            m => self.apply_rest(m),
+        }
+    }
+
+    /// Everything but moves (which need the picture's size).
+    fn apply_rest(&mut self, m: Msg) {
+        match m {
             Msg::MouseButton { button, down } => {
                 // Linux evdev button codes.
                 let code = match button {
@@ -269,13 +284,6 @@ impl PortalInput {
             Msg::Key { key, down } => {
                 if let Some(sym) = keysym(key) {
                     self.send(Input::Key { sym, down });
-                    if down {
-                        if !self.held.contains(&sym) {
-                            self.held.push(sym);
-                        }
-                    } else {
-                        self.held.retain(|h| *h != sym);
-                    }
                 }
             }
             Msg::Text(s) => {
@@ -297,10 +305,8 @@ impl PortalInput {
 
 impl Drop for PortalInput {
     fn drop(&mut self) {
-        // Let go of anything still held so no key stays stuck over there.
-        for sym in std::mem::take(&mut self.held) {
-            self.send(Input::Key { sym, down: false });
-        }
+        // Let go of anything still held so no key or button stays down here.
+        self.release_all();
     }
 }
 

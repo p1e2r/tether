@@ -174,8 +174,17 @@ pub fn resolve(st: &AppState, p: &Provider, ext: &ExternalUser, ip: &str) -> Res
     domain_check(p, ext)?;
     let who = if ext.email.is_empty() { ext.username.clone() } else { ext.email.clone() };
     if let Some(id) = st.db.identity_by_subject(p.id, &ext.subject).map_err(|e| e.to_string())? {
-        let _ = st.db.touch_identity(id.id, &ext.email, if ext.username.is_empty() { &ext.name } else { &ext.username });
-        return st.db.user(id.user_id).ok().flatten().ok_or_else(|| "That user no longer exists".to_string());
+        match st.db.user(id.user_id).map_err(|e| e.to_string())? {
+            Some(u) => {
+                let _ = st.db.touch_identity(id.id, &ext.email, if ext.username.is_empty() { &ext.name } else { &ext.username });
+                return Ok(u);
+            }
+            // Left behind by a user deleted before deleting took its links
+            // along: forget it and carry on as a first sign-in.
+            None => {
+                let _ = st.db.unlink_identity(id.user_id, id.id);
+            }
+        }
     }
     let email = super::mail::normalize_email(&ext.email);
     // Link to a user who confirmed the same email, only when the admin
@@ -313,6 +322,20 @@ pub fn start_device(st: &AppState, slug: &str, device_id: &str, device_name: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An account linked to a user that no longer exists (left by an older
+    /// version) doesn't stop that person signing in again.
+    #[test]
+    fn leftover_links_dont_block_sign_in() {
+        let st = crate::test_state();
+        let input = crate::idp::store::ProviderInput { slug: "corp".into(), kind: Some(crate::idp::store::Kind::Oidc), name: "Corp".into(), enabled: true, issuer: "https://id.example.com".into(), client_id: "t".into(), auto_create: true, ..Default::default() };
+        let p = st.db.provider(st.db.create_provider(&input).unwrap()).unwrap().unwrap();
+        st.db.link_identity(999, p.id, "sub-1", "", "Old").unwrap();
+        let ext = ExternalUser { subject: "sub-1".into(), username: "ana".into(), ..Default::default() };
+        let u = resolve(&st, &p, &ext, "127.0.0.1").unwrap();
+        assert_ne!(u.id, 999);
+        assert_eq!(st.db.identity_by_subject(p.id, "sub-1").unwrap().unwrap().user_id, u.id);
+    }
 
     #[test]
     fn device_codes() {

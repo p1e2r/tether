@@ -336,8 +336,12 @@ pub fn main_geo(st: &Shared) -> Option<Point> {
 /// What a relay node last reported.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Health {
-    /// Unix seconds of the last heartbeat.
+    /// Unix seconds of the last heartbeat, by this server's clock.
     pub last: u64,
+    /// The time the relay wrote in that heartbeat (its own clock), to
+    /// tell a replayed or reordered heartbeat from a new one.
+    #[serde(skip)]
+    pub ts: u64,
     pub active: u64,
     pub total: u64,
     pub bytes: u64,
@@ -468,10 +472,15 @@ fn sign(secret: &str, body: &[u8]) -> String {
 /// `POST /api/relays/heartbeat` from a relay node.
 pub async fn heartbeat(State(st): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
     let ip = crate::client_ip(&headers, peer);
-    let bad = |m: &str| (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": m }))).into_response();
-    if !st.throttle.allow(&format!("relay-hb:{ip}"), 60, 60, crate::now()) {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": "too many heartbeats" }))).into_response();
-    }
+    let too_many = || (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": "too many heartbeats" }))).into_response();
+    // Failed heartbeats are limited per address; they don't count against a
+    // real relay's own limit below.
+    let bad = |m: &str| {
+        if !st.throttle.allow(&format!("relay-hb-bad:{ip}"), 60, 60, crate::now()) {
+            return too_many();
+        }
+        (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": m }))).into_response()
+    };
     let Some((id, mac)) = headers.get("x-tether-relay").and_then(|v| v.to_str().ok()).and_then(|v| v.split_once('.')) else {
         return bad("missing x-tether-relay");
     };
@@ -480,6 +489,9 @@ pub async fn heartbeat(State(st): State<Shared>, ConnectInfo(peer): ConnectInfo<
     if !tether_proto::crypto::ct_eq(sign(&node.secret, &body).as_bytes(), mac.as_bytes()) {
         warn!("relay heartbeat for {} from {ip} with a wrong key", node.name);
         return bad("unknown relay or wrong key");
+    }
+    if !st.throttle.allow(&format!("relay-hb:{id}"), 60, 60, crate::now()) {
+        return too_many();
     }
     let Ok(hb) = serde_json::from_slice::<Heartbeat>(&body) else {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "bad heartbeat" }))).into_response();
@@ -490,8 +502,9 @@ pub async fn heartbeat(State(st): State<Shared>, ConnectInfo(peer): ConnectInfo<
     }
     let mut health = st.relays.health.lock().unwrap();
     let prev = health.get(&id).cloned().unwrap_or_default();
-    // A replayed or reordered heartbeat changes nothing.
-    if hb.ts < prev.last {
+    // A replayed or reordered heartbeat changes nothing (one with the same
+    // time only when it says the node is stopping).
+    if hb.ts < prev.ts || (hb.ts == prev.ts && !(hb.stopping && !prev.stopping)) {
         return Json(serde_json::json!({ "ok": true, "name": node.name })).into_response();
     }
     if !prev.online(now) && !hb.stopping {
@@ -503,7 +516,10 @@ pub async fn heartbeat(State(st): State<Shared>, ConnectInfo(peer): ConnectInfo<
     health.insert(
         id,
         Health {
-            last: hb.ts.max(prev.last),
+            // Liveness by this server's clock: a relay whose clock runs
+            // ahead doesn't look online after its heartbeats stop.
+            last: now,
+            ts: hb.ts,
             active: hb.active,
             total: hb.total,
             bytes: hb.bytes,
@@ -946,6 +962,41 @@ mod tests {
         let stopping = Health { last: now, stopping: true, ..Default::default() };
         assert!(live.online(now));
         assert!(!stale.online(now) && !stopping.online(now) && !Health::default().online(now));
+    }
+
+    async fn beat(st: &Shared, node: &RelayNode, ip: &str, ts: u64, good: bool) -> StatusCode {
+        let body = serde_json::to_vec(&serde_json::json!({ "ts": ts, "active": 0, "total": 0, "bytes": 0, "started": 1 })).unwrap();
+        let mac = if good { sign(&node.secret, &body) } else { "0".repeat(64) };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tether-relay", format!("{}.{mac}", node.id).parse().unwrap());
+        let peer: SocketAddr = format!("{ip}:4000").parse().unwrap();
+        heartbeat(State(st.clone()), ConnectInfo(peer), headers, Bytes::from(body)).await.status()
+    }
+
+    #[tokio::test]
+    async fn heartbeats() {
+        let st = crate::test_state();
+        let node = st.db.create_relay(&RelayInput { name: "eu".into(), url: "wss://eu.example.com".into(), ..Default::default() }.clean().unwrap()).unwrap();
+        // Bad heartbeats from the relay's address don't use up its own.
+        for i in 0..100 {
+            let want = if i < 60 { StatusCode::UNAUTHORIZED } else { StatusCode::TOO_MANY_REQUESTS };
+            assert_eq!(beat(&st, &node, "198.51.100.7", crate::now(), false).await, want);
+        }
+        assert_eq!(beat(&st, &node, "198.51.100.7", crate::now(), true).await, StatusCode::OK);
+        // A clock a little ahead: still online by the server's own clock,
+        // so it goes stale when the heartbeats stop.
+        let now = crate::now();
+        assert_eq!(beat(&st, &node, "198.51.100.7", now + 100, true).await, StatusCode::OK);
+        let h = st.relays.health(node.id).unwrap();
+        assert!(h.last <= crate::now(), "liveness from the relay's clock: {} > {}", h.last, crate::now());
+        assert!(!h.online(crate::now() + STALE_SECS + 1));
+        // Its next heartbeat (clock still ahead) isn't taken for a replay.
+        assert_eq!(beat(&st, &node, "198.51.100.7", now + 105, true).await, StatusCode::OK);
+        // A replay of an older one, or of the last one, changes nothing.
+        st.relays.health.lock().unwrap().get_mut(&node.id).unwrap().last = 5;
+        assert_eq!(beat(&st, &node, "198.51.100.7", now + 50, true).await, StatusCode::OK);
+        assert_eq!(beat(&st, &node, "198.51.100.7", now + 105, true).await, StatusCode::OK);
+        assert_eq!(st.relays.health(node.id).unwrap().last, 5, "a replay kept the relay online");
     }
 
     #[test]

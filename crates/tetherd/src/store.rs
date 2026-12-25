@@ -548,9 +548,12 @@ impl Db {
         }
         tx.execute(&format!("UPDATE {members} SET group_id=NULL WHERE group_id=?1"), [id])?;
         tx.execute("DELETE FROM access_rules WHERE target_kind=?1 AND target=?2", params![kind, id])?;
-        if !device {
+        if device {
+            tx.execute("UPDATE custom_clients SET device_group=NULL WHERE device_group=?1", [id])?;
+        } else {
             tx.execute("DELETE FROM access_rules WHERE user_group=?1", [id])?;
             tx.execute("DELETE FROM book_shares WHERE kind='group' AND target=?1", [id])?;
+            tx.execute("UPDATE sso_providers SET default_group=NULL WHERE default_group=?1", [id])?;
         }
         crate::adminroles::forget_group(&tx, device, id)?;
         tx.execute(&format!("DELETE FROM {table} WHERE id=?1"), [id])?;
@@ -843,6 +846,7 @@ impl Db {
         tx.execute("UPDATE device_groups SET strategy=NULL WHERE strategy=?1", [id])?;
         tx.execute("UPDATE user_groups SET strategy=NULL WHERE strategy=?1", [id])?;
         tx.execute("UPDATE users SET strategy=NULL WHERE strategy=?1", [id])?;
+        tx.execute("UPDATE custom_clients SET strategy=NULL WHERE strategy=?1", [id])?;
         tx.execute("DELETE FROM settings WHERE key='default_strategy' AND value=?1", [id.to_string()])?;
         tx.execute("DELETE FROM strategies WHERE id=?1", [id])?;
         tx.commit()?;

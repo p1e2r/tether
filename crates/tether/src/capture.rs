@@ -530,7 +530,7 @@ mod tests {
         let (part_ms, part_bytes) = time(&mut || jpeg_frame(Some(&a), &b, 70).0.iter().map(|t| t.jpeg.len()).sum());
         let (same_ms, _) = time(&mut || changed_rects(&a, &a).len());
         let tiles = jpeg_frame(None, &a, 70).0;
-        let (dec_ms, _) = time(&mut || crate::controller::decode_tiles(tiles.clone()).len());
+        let (dec_ms, _) = time(&mut || crate::controller::decode_tiles(tiles.clone(), w, h).len());
         println!("BENCH {w}x{h}: full frame {full_ms:.1} ms ({full_bytes} bytes), changed window {part_ms:.2} ms ({part_bytes} bytes), unchanged diff {same_ms:.2} ms, viewer decode full {dec_ms:.1} ms");
     }
 }

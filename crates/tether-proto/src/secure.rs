@@ -13,7 +13,11 @@ use std::sync::Arc;
 const MAX_NOISE: usize = 65535;
 const TAG: usize = 16;
 const CHUNK: usize = MAX_NOISE - TAG - 1;
-const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+/// The largest message once the peer is trusted.
+pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+/// A limit for messages from a peer that hasn't authenticated yet (its
+/// hello, password proof and the like are far smaller).
+pub const PRE_AUTH_MAX_MESSAGE: usize = 1024 * 1024;
 
 pub struct Handshake {
     hs: snow::HandshakeState,
@@ -58,7 +62,7 @@ impl Handshake {
         let remote = self.hs.get_remote_static().ok_or_else(|| anyhow!("no remote key"))?.to_vec();
         let hash = self.hs.get_handshake_hash().to_vec();
         let st = Arc::new(self.hs.into_stateless_transport_mode()?);
-        Ok((Encryptor { st: st.clone(), nonce: 0 }, Decryptor { st, nonce: 0, buf: Vec::new() }, remote, hash))
+        Ok((Encryptor { st: st.clone(), nonce: 0 }, Decryptor { st, nonce: 0, buf: Vec::new(), max: MAX_MESSAGE }, remote, hash))
     }
 }
 
@@ -97,9 +101,18 @@ pub struct Decryptor {
     st: Arc<snow::StatelessTransportState>,
     nonce: u64,
     buf: Vec<u8>,
+    max: usize,
 }
 
 impl Decryptor {
+    /// The largest message `open` puts together from chunks (default
+    /// [`MAX_MESSAGE`]). A receiver sets [`PRE_AUTH_MAX_MESSAGE`] until the
+    /// peer has authenticated, so it can't make it buffer much before then.
+    /// Only the receiving side changes; the frames on the wire are the same.
+    pub fn set_max_message(&mut self, max: usize) {
+        self.max = max.min(MAX_MESSAGE);
+    }
+
     /// Feed one frame; returns a complete message when the last chunk arrives.
     pub fn open(&mut self, frame: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut out = vec![0u8; frame.len()];
@@ -109,10 +122,10 @@ impl Decryptor {
             bail!("empty frame");
         }
         let more = out[0] == 1;
-        self.buf.extend_from_slice(&out[1..n]);
-        if self.buf.len() > MAX_MESSAGE {
+        if self.buf.len() + (n - 1) > self.max {
             bail!("message too large");
         }
+        self.buf.extend_from_slice(&out[1..n]);
         if more {
             Ok(None)
         } else {
@@ -148,5 +161,51 @@ mod tests {
         assert_eq!(got.unwrap(), big);
         let f = ie.seal(b"").unwrap();
         assert_eq!(rd.open(&f[0]).unwrap().unwrap(), Vec::<u8>::new());
+    }
+
+    fn pair() -> (Encryptor, Decryptor) {
+        let (a, b) = (KeyPair::generate(), KeyPair::generate());
+        let mut i = Handshake::initiator(&a).unwrap();
+        let mut r = Handshake::responder(&b).unwrap();
+        r.read(&i.write().unwrap()).unwrap();
+        i.read(&r.write().unwrap()).unwrap();
+        r.read(&i.write().unwrap()).unwrap();
+        let (ie, _, _, _) = i.finish().unwrap();
+        let (_, rd, _, _) = r.finish().unwrap();
+        (ie, rd)
+    }
+
+    #[test]
+    fn smaller_limit_before_authentication() {
+        let (mut ie, mut rd) = pair();
+        rd.set_max_message(PRE_AUTH_MAX_MESSAGE);
+        // A message just under the limit still goes through.
+        let ok = vec![7u8; PRE_AUTH_MAX_MESSAGE];
+        let mut got = None;
+        for f in ie.seal(&ok).unwrap() {
+            got = rd.open(&f).unwrap();
+        }
+        assert_eq!(got.unwrap().len(), PRE_AUTH_MAX_MESSAGE);
+        // A bigger one is refused before it is all buffered.
+        let big = vec![7u8; 2 * PRE_AUTH_MAX_MESSAGE];
+        let frames = ie.seal(&big).unwrap();
+        let mut refused_at = None;
+        for (n, f) in frames.iter().enumerate() {
+            if rd.open(f).is_err() {
+                refused_at = Some(n);
+                break;
+            }
+        }
+        let n = refused_at.expect("a 2 MiB message was put together");
+        assert!(n * CHUNK <= PRE_AUTH_MAX_MESSAGE + CHUNK);
+        // After authentication the receiver raises it again.
+        let (mut ie, mut rd) = pair();
+        rd.set_max_message(PRE_AUTH_MAX_MESSAGE);
+        rd.set_max_message(MAX_MESSAGE);
+        let mut got = None;
+        for f in ie.seal(&big).unwrap() {
+            got = rd.open(&f).unwrap();
+        }
+        assert_eq!(got.unwrap().len(), big.len());
     }
 }

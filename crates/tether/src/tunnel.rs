@@ -6,16 +6,31 @@
 //! `TunnelClose` if it can't), then bytes flow both ways as `TunnelData`
 //! until either end closes. Both sides use [`Tunnels`] for the sockets.
 
-use std::{collections::HashMap, net::SocketAddr};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
     task::AbortHandle,
 };
 
 /// Bytes read from a tunnel socket at a time (well under the 1 MiB frame cap).
 const CHUNK: usize = 32 * 1024;
+/// Bytes from the other side waiting for one tunnel's socket, at most. More
+/// waits, which holds up the session, so the other side slows down too.
+const QUEUE_BYTES: usize = 1 << 20;
+/// How long a full queue may wait for its socket to take bytes before the
+/// tunnel is closed.
+const STALL: Duration = Duration::from_secs(20);
+
+/// One open tunnel: bytes for its socket (each with its share of the
+/// queue), the queue's room, and its reader and writer tasks.
+struct Open {
+    to_sock: mpsc::UnboundedSender<(Vec<u8>, OwnedSemaphorePermit)>,
+    room: Arc<Semaphore>,
+    reader: AbortHandle,
+    writer: AbortHandle,
+}
 
 /// Something happened on one of the tunnel sockets.
 pub enum Ev {
@@ -31,17 +46,18 @@ pub enum Ev {
 
 /// The open tunnels of one session.
 pub struct Tunnels {
-    open: HashMap<u32, (mpsc::UnboundedSender<Vec<u8>>, AbortHandle)>,
+    open: HashMap<u32, Open>,
     /// Controller: accepted sockets waiting for the host's `TunnelOpened`.
     pending: HashMap<u32, TcpStream>,
     pub ev_tx: mpsc::Sender<Ev>,
+    stall: Duration,
 }
 
 impl Tunnels {
     /// The tunnels, and where their socket events arrive.
     pub fn new() -> (Tunnels, mpsc::Receiver<Ev>) {
         let (ev_tx, ev_rx) = mpsc::channel(64);
-        (Tunnels { open: HashMap::new(), pending: HashMap::new(), ev_tx }, ev_rx)
+        (Tunnels { open: HashMap::new(), pending: HashMap::new(), ev_tx, stall: STALL }, ev_rx)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -68,7 +84,7 @@ impl Tunnels {
     pub fn attach(&mut self, id: u32, stream: TcpStream) {
         let _ = stream.set_nodelay(true);
         let (mut rd, mut wr) = stream.into_split();
-        let (to_sock, mut from_session) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (to_sock, mut from_session) = mpsc::unbounded_channel::<(Vec<u8>, OwnedSemaphorePermit)>();
         let ev = self.ev_tx.clone();
         let reader = tokio::spawn(async move {
             let mut buf = vec![0u8; CHUNK];
@@ -85,8 +101,9 @@ impl Tunnels {
             let _ = ev.send(Ev::Closed { id }).await;
         });
         let ev = self.ev_tx.clone();
-        tokio::spawn(async move {
-            while let Some(d) = from_session.recv().await {
+        let writer = tokio::spawn(async move {
+            // The bytes' room in the queue comes free once they are written.
+            while let Some((d, _room)) = from_session.recv().await {
                 if wr.write_all(&d).await.is_err() {
                     let _ = ev.send(Ev::Closed { id }).await;
                     return;
@@ -94,13 +111,29 @@ impl Tunnels {
             }
             let _ = wr.shutdown().await;
         });
-        self.open.insert(id, (to_sock, reader.abort_handle()));
+        let room = Arc::new(Semaphore::new(QUEUE_BYTES));
+        self.open.insert(id, Open { to_sock, room, reader: reader.abort_handle(), writer: writer.abort_handle() });
     }
 
-    /// Bytes from the other side for tunnel `id`.
-    pub fn data(&self, id: u32, data: Vec<u8>) {
-        if let Some((tx, _)) = self.open.get(&id) {
-            let _ = tx.send(data);
+    /// Bytes from the other side for tunnel `id`. Waits while its queue is
+    /// full; `false` when the socket took nothing for too long and the
+    /// tunnel was closed (the other side should hear about it).
+    pub async fn data(&mut self, id: u32, data: Vec<u8>) -> bool {
+        let Some(o) = self.open.get(&id) else { return true };
+        let n = data.len().clamp(1, QUEUE_BYTES) as u32;
+        match tokio::time::timeout(self.stall, o.room.clone().acquire_many_owned(n)).await {
+            Ok(Ok(room)) => {
+                let _ = o.to_sock.send((data, room));
+                true
+            }
+            _ => {
+                tracing::info!("tunnel {id}: the connection here stopped taking data; closing it");
+                if let Some(o) = self.open.remove(&id) {
+                    o.reader.abort();
+                    o.writer.abort();
+                }
+                false
+            }
         }
     }
 
@@ -111,8 +144,8 @@ impl Tunnels {
         match self.open.remove(&id) {
             // Dropping the sender lets the writer flush what's queued, then
             // shut the socket down.
-            Some((_, reader)) => {
-                reader.abort();
+            Some(o) => {
+                o.reader.abort();
                 true
             }
             None => pending,
@@ -203,6 +236,33 @@ pub async fn listen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A socket here that never reads can't make the other side's bytes
+    /// pile up without end: `data` waits, then gives up on the tunnel.
+    #[tokio::test]
+    async fn a_reader_that_never_reads_holds_up_the_data() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (server, _) = l.accept().await.unwrap();
+        let (mut t, _ev) = Tunnels::new();
+        t.stall = Duration::from_millis(300);
+        t.attach(1, server);
+        let chunk = vec![7u8; CHUNK];
+        let mut sent = 0usize;
+        let mut closed = false;
+        // Socket buffers take a few MB; far more than that must not be queued.
+        while sent < 64 << 20 {
+            if !t.data(1, chunk.clone()).await {
+                closed = true;
+                break;
+            }
+            sent += CHUNK;
+        }
+        assert!(closed, "{} MB queued for a socket nobody reads", sent >> 20);
+        assert_eq!(t.count(), 0);
+        // Data for a closed tunnel is dropped without waiting.
+        assert!(t.data(1, chunk).await);
+    }
 
     #[test]
     fn parse_forwards() {

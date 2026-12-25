@@ -830,13 +830,21 @@ impl RemoteWindow {
             p[3] = 255;
         }
         let dir = dirs::picture_dir().or_else(dirs::home_dir).unwrap_or_else(|| std::path::PathBuf::from(".")).join("Tether");
-        let name = format!("{} {}.png", crate::recording::stamp(crate::recording::now_unix()), crate::recording::safe_name(&t.target));
-        let path = dir.join(name);
+        let base = format!("{} {}", crate::recording::stamp(crate::recording::now_unix()), crate::recording::safe_name(&t.target));
+        // Two in the same second get files of their own.
         let res = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| {
-            image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or_else(|| "bad size".to_string())?.save(&path).map_err(|e| e.to_string())
+            let img = image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or_else(|| "bad size".to_string())?;
+            let (f, path) = crate::recording::create_unique(&dir, &base, "png").map_err(|e| e.to_string())?;
+            let mut out = std::io::BufWriter::new(f);
+            let r = img.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string()).and_then(|_| std::io::Write::flush(&mut out).map_err(|e| e.to_string()));
+            if r.is_err() {
+                drop(out);
+                let _ = std::fs::remove_file(&path);
+            }
+            r.map(|_| path)
         });
         match res {
-            Ok(()) => self.toast(trf("Screenshot saved to {0}", &[&path.display()]), cx),
+            Ok(path) => self.toast(trf("Screenshot saved to {0}", &[&path.display()]), cx),
             Err(e) => self.toast(trf("Couldn't save the screenshot: {0}", &[&e]), cx),
         }
     }

@@ -275,7 +275,7 @@ pub fn user_card(st: &Shared, c: &Console, u: &User) -> Markup {
             }
             form.gap method="post" action={ (base) "/email" } {
                 (view::csrf(&c.csrf))
-                div.field { label for="ue" { "Email address" } input #ue type="text" inputmode="email" spellcheck="false" name="email" value=(u.email) maxlength="254" placeholder="Empty: none"; span.help { "An address you set here counts as confirmed." } }
+                div.field { label for="ue" { "Email address" } input #ue type="text" inputmode="email" spellcheck="false" name="email" value=(u.email) maxlength="254" placeholder="Empty: none"; span.help { (if c.user.is_admin() { "An address you set here counts as confirmed." } else { "A new address counts once they confirm it from their account page." }) } }
                 label.check { input type="checkbox" name="email_login" value="1" checked[u.email_login]; span { "Emailed code after the password" } }
                 div.row.end { button.btn.tonal type="submit" { "Save" } }
             }
@@ -308,14 +308,29 @@ pub fn admin_user_action(st: &Shared, c: &Console, id: i64, action: &str, f: &Ha
                 return Some(flash_to(st, c, false, "Another user already uses that address", &back));
             }
             let login_on = !field(f, "email_login").is_empty() && !email.is_empty();
-            let _ = st.db.set_user_email(u.id, &email, !email.is_empty());
+            let changed = email != u.email;
+            // A full admin's address counts as confirmed; anyone else's (an
+            // admin role's) waits for the user to confirm it, so it can't
+            // receive their reset links or login codes before that.
+            let confirmed = if changed { !email.is_empty() && c.user.is_admin() } else { u.email_verified };
+            let _ = st.db.set_user_email(u.id, &email, confirmed);
+            if changed {
+                // A reset link or invite sent to the old address stops working.
+                let _ = st.db.delete_reset_tokens(u.id);
+            }
             let _ = st.db.set_email_login(u.id, login_on);
             st.audit(NewAudit {
                 category: "console",
                 action: "email_changed".into(),
                 user: c.user.name.clone(),
                 ip: c.ip.clone(),
-                detail: format!("{}: address {}, emailed login codes {}", u.name, if email.is_empty() { "removed".into() } else { mail::mask(&email) }, if login_on { "on" } else { "off" }),
+                detail: format!(
+                    "{}: address {}{}, emailed login codes {}",
+                    u.name,
+                    if email.is_empty() { "removed".into() } else { mail::mask(&email) },
+                    if changed && !email.is_empty() && !confirmed { " (to be confirmed by the user)" } else { "" },
+                    if login_on { "on" } else { "off" }
+                ),
                 ..Default::default()
             });
             flash_to(st, c, true, "Saved", &back)
@@ -323,4 +338,54 @@ pub fn admin_user_action(st: &Shared, c: &Console, id: i64, action: &str, f: &Ha
         _ => return None,
     };
     Some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        actions::Actor,
+        adminroles::{self, Kind, Perm, RoleInput},
+        db::Role,
+    };
+
+    fn console(st: &Shared, id: i64) -> Console {
+        Console { user: st.db.user(id).unwrap().unwrap(), sess: String::new(), csrf: "c".into(), flash: None, ip: "127.0.0.1".into(), https: false }
+    }
+
+    fn form(v: &[(&str, &str)]) -> HashMap<String, String> {
+        v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// An address someone else sets isn't the user's until they confirm it,
+    /// so it can't receive their reset links or login codes.
+    #[test]
+    fn addresses_set_by_role_holders_start_unconfirmed() {
+        let st = crate::test_state();
+        let mk = |name: &str, role: Role| st.db.create_user(name, &auth::hash_password(&auth::random_password()), role, false).unwrap();
+        let (boss, ana, bob) = (mk("boss", Role::Admin), mk("ana", Role::User), mk("bob", Role::User));
+        let boss_u = st.db.user(boss).unwrap().unwrap();
+        let a = Actor { user: &boss_u, ip: "127.0.0.1", via: "test" };
+        let r = adminroles::create(&st, &a, &RoleInput { name: "Email desk".into(), kind: Some(Kind::Global), permissions: vec![Perm::UsersEditEmail], ..Default::default() }).unwrap();
+        adminroles::set_member(&st, &a, r, ana, true).unwrap();
+        st.db.set_user_email(bob, "bob@example.com", true).unwrap();
+        st.db.put_reset_token("pending-link", bob, 600).unwrap();
+
+        admin_user_action(&st, &console(&st, ana), bob, "email", &form(&[("email", "ana@example.com"), ("email_login", "1")])).unwrap();
+        let u = st.db.user(bob).unwrap().unwrap();
+        assert_eq!(u.email, "ana@example.com");
+        assert!(!u.email_verified, "a role holder's address isn't confirmed");
+        assert_eq!(st.db.reset_token_user("pending-link").unwrap(), None, "a reset link sent before the change stops working");
+        assert!(st.db.users_by_verified_email("ana@example.com").unwrap().is_empty(), "nor does it link by email");
+
+        // Saving again without changing the address keeps its state.
+        st.db.set_user_email(bob, "ana@example.com", true).unwrap();
+        admin_user_action(&st, &console(&st, ana), bob, "email", &form(&[("email", "ana@example.com")])).unwrap();
+        assert!(st.db.user(bob).unwrap().unwrap().email_verified);
+
+        // A full admin's address counts as confirmed, as before.
+        admin_user_action(&st, &console(&st, boss), bob, "email", &form(&[("email", "bob@example.org")])).unwrap();
+        let u = st.db.user(bob).unwrap().unwrap();
+        assert!(u.email == "bob@example.org" && u.email_verified);
+    }
 }

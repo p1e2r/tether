@@ -212,8 +212,10 @@ async fn device(State(st): State<Shared>, u: ApiUser, Path(id): Path<String>) ->
     }
 }
 
-/// Device actions. Every field is optional; the ones given are applied in
-/// this order: alias/note, owner, disabled, new_id.
+/// Device actions. Every field is optional. All of them are checked first
+/// (permissions, and that names and IDs exist), so a refusal changes
+/// nothing; then they're applied in this order: alias/note, names, owner,
+/// disabled, group, strategy, new_id.
 #[derive(Deserialize)]
 struct DeviceUpdate {
     alias: Option<String>,
@@ -242,6 +244,7 @@ async fn update_device(State(st): State<Shared>, u: ApiUser, Path(id): Path<Stri
     let mut id = id;
     let r: actions::Res = (|| {
         let d = actions::device(&st, &a, &id)?;
+        check_device_update(&st, &a, &d, &b)?;
         if b.alias.is_some() || b.note.is_some() {
             actions::device_info(&st, &a, &id, b.alias.as_deref().unwrap_or(&d.alias), b.note.as_deref().unwrap_or(&d.note))?;
         }
@@ -269,6 +272,49 @@ async fn update_device(State(st): State<Shared>, u: ApiUser, Path(id): Path<Stri
         Ok(()) => device(State(st), u, Path(id)).await,
         Err(m) => refused(m),
     }
+}
+
+/// What each change of a device update needs, checked before any is made.
+fn check_device_update(st: &Shared, a: &actions::Actor, d: &crate::db::Device, b: &DeviceUpdate) -> actions::Res {
+    let mine = a.user.is_admin() || d.owner == Some(a.user.id);
+    let on = On::Device(d);
+    if (b.alias.is_some() || b.note.is_some() || b.username.is_some() || b.hostname.is_some()) && !mine {
+        a.need(st, Perm::DevicesEditInfo, on)?;
+    }
+    if [&b.username, &b.hostname].iter().any(|v| v.as_deref().is_some_and(|v| v.trim().chars().count() > 64)) {
+        return Err("Names are up to 64 characters".into());
+    }
+    if let Some(o) = b.owner.as_deref().map(str::trim) {
+        a.need(st, Perm::DevicesAssignToUser, on)?;
+        if !o.is_empty() && st.db.user_by_name(o).map_err(|e| e.to_string())?.is_none() {
+            return Err(format!("No user named {o}"));
+        }
+    }
+    if b.disabled.is_some() && !mine {
+        a.need(st, Perm::DevicesEnableDisable, on)?;
+    }
+    if let Some(g) = b.group {
+        a.need(st, Perm::DevicesChangeGroup, On::Any)?;
+        a.need(st, Perm::DevicesChangeGroup, on)?;
+        policy::group_name(st, true, g)?;
+    }
+    if let Some(s) = b.strategy {
+        a.need(st, Perm::DevicesChangeStrategy, On::Any)?;
+        a.need(st, Perm::DevicesChangeStrategy, on)?;
+        if let Some(s) = s {
+            policy::strategy(st, s)?;
+        }
+    }
+    if let Some(n) = &b.new_id {
+        if !mine {
+            return Err("Only admins and the device's owner can change its ID".into());
+        }
+        let new = crate::auth::validate_new_id(n).map_err(str::to_string)?;
+        if new != d.id && st.db.exists(&new).map_err(|e| e.to_string())? {
+            return Err("That ID is taken".into());
+        }
+    }
+    Ok(())
 }
 
 async fn delete_device(State(st): State<Shared>, u: ApiUser, Path(id): Path<String>) -> Response {
@@ -1182,10 +1228,62 @@ async fn cc_create(State(st): State<Shared>, u: ApiUser, Json(b): Json<crate::cu
     }
 }
 
-async fn cc_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(b): Json<crate::custom::ClientInput>) -> Response {
-    if let Err(r) = cc_load(&st, &u, id) {
-        return r;
-    }
+/// The fields of a custom client update; a field left out keeps what is
+/// stored, and `null` clears `relay`, `strategy` or `device_group`.
+#[derive(Deserialize)]
+struct ClientPatch {
+    name: Option<String>,
+    app_name: Option<String>,
+    server: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    relay: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "present")]
+    strategy: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "present")]
+    device_group: Option<Option<i64>>,
+    password: Option<String>,
+    settings: Option<String>,
+    direction: Option<String>,
+    accent: Option<String>,
+    logo_base64: Option<String>,
+    overrides: Option<tether_proto::options::Options>,
+    defaults: Option<tether_proto::options::Options>,
+}
+
+/// A field that was sent, even as `null` (`Some(None)`), as opposed to one
+/// left out (`None`, from `#[serde(default)]`).
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
+
+/// Only the fields sent change: the rest are filled in from what is stored
+/// (`null` clears `relay`, `strategy` or `device_group`).
+async fn cc_update(State(st): State<Shared>, u: ApiUser, Path(id): Path<i64>, Json(p): Json<ClientPatch>) -> Response {
+    let cc = match cc_load(&st, &u, id) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    // References to things deleted meanwhile aren't carried over.
+    let relay = cc.relay.filter(|r| st.db.relay(*r).ok().flatten().is_some());
+    let strategy = cc.strategy.filter(|s| st.db.strategy(*s).ok().flatten().is_some());
+    let device_group = cc.device_group.filter(|g| st.db.device_group(*g).ok().flatten().is_some());
+    // The password, logo and settings lists are kept when left out (`None`).
+    let b = crate::custom::ClientInput {
+        name: p.name.unwrap_or(cc.name),
+        app_name: p.app_name.unwrap_or(cc.app_name),
+        server: p.server.unwrap_or(cc.server),
+        relay: p.relay.unwrap_or(relay),
+        strategy: p.strategy.unwrap_or(strategy),
+        device_group: p.device_group.unwrap_or(device_group),
+        password: p.password,
+        settings: Some(p.settings.unwrap_or_else(|| cc.settings.as_str().to_string())),
+        direction: Some(p.direction.unwrap_or_else(|| cc.direction.as_str().to_string())),
+        accent: p.accent.unwrap_or(cc.accent),
+        logo_base64: p.logo_base64,
+        logo: None,
+        overrides: p.overrides,
+        defaults: p.defaults,
+    };
     match crate::custom::save(&st, &u.actor(), Some(id), &b) {
         Ok(id) => cc_get(State(st), u, Path(id)).await,
         Err(m) => refused(m),
@@ -1357,6 +1455,75 @@ async fn admin_role_members(State(st): State<Shared>, u: ApiUser, Path(id): Path
 mod tests {
     use super::*;
     use crate::db::Role;
+
+    async fn serve(st: &Shared) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes().with_state(st.clone());
+        tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    fn api_token(st: &Shared, user: i64) -> String {
+        let (t, h) = auth::new_token(auth::API_PREFIX);
+        st.db.create_token(user, TokenKind::Api, "test", &h, "", None, None).unwrap();
+        t
+    }
+
+    /// Updating a custom client changes only the fields sent.
+    #[tokio::test]
+    async fn custom_client_update_is_partial() {
+        let st = crate::test_state();
+        let boss = st.db.create_user("boss", "h", Role::Admin, false).unwrap();
+        let s = st.db.create_strategy("Kiosk", &Default::default()).unwrap();
+        let (base, t) = (serve(&st).await, api_token(&st, boss));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = json!({ "name": "Staff", "app_name": "Acme", "server": "wss://a.example.com", "settings": "locked", "direction": "incoming", "accent": "#0b57d0", "strategy": s, "defaults": { "theme": "dark" } });
+        let r: Value = http.post(format!("{base}/api/custom-clients")).bearer_auth(&t).json(&body).send().await.unwrap().json().await.unwrap();
+        let id = r["id"].as_i64().unwrap();
+        let r = http.post(format!("{base}/api/custom-clients/{id}")).bearer_auth(&t).json(&json!({ "app_name": "Acme 2" })).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let r: Value = r.json().await.unwrap();
+        assert_eq!(r["app_name"], "Acme 2");
+        assert_eq!((r["name"].as_str(), r["server"].as_str()), (Some("Staff"), Some("wss://a.example.com")));
+        assert_eq!((r["settings"].as_str(), r["direction"].as_str(), r["accent"].as_str()), (Some("locked"), Some("incoming"), Some("#0b57d0")));
+        assert_eq!(r["strategy"], json!(s));
+        assert_eq!(r["defaults"]["theme"], "dark");
+        // null takes a reference off.
+        let r: Value = http.post(format!("{base}/api/custom-clients/{id}")).bearer_auth(&t).json(&json!({ "strategy": null })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["strategy"], Value::Null);
+        assert_eq!(r["settings"], "locked");
+        // A bad value is still refused, and nothing changes.
+        let r = http.post(format!("{base}/api/custom-clients/{id}")).bearer_auth(&t).json(&json!({ "accent": "red" })).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+    }
+
+    /// A device update that asks for something the caller may not do
+    /// changes nothing.
+    #[tokio::test]
+    async fn device_update_is_all_or_nothing() {
+        let st = crate::test_state();
+        let mk = |name: &str, role: Role| st.db.create_user(name, "h", role, false).unwrap();
+        let (boss, ana) = (mk("boss", Role::Admin), mk("ana", Role::User));
+        let boss_u = st.db.user(boss).unwrap().unwrap();
+        let a = Actor { user: &boss_u, ip: "127.0.0.1", via: "test" };
+        let r = adminroles::create(&st, &a, &adminroles::RoleInput { name: "Desk".into(), kind: Some(adminroles::Kind::Global), permissions: vec![Perm::DevicesView, Perm::DevicesEditInfo], ..Default::default() }).unwrap();
+        adminroles::set_member(&st, &a, r, ana, true).unwrap();
+        let crate::db::RegisterOutcome::Ok(d) = st.db.register("u1", &auth::random_secret(), &[0; 32], "pc", "linux", "x", "0.1", "1.2.3.4").unwrap() else { panic!() };
+        let (base, t) = (serve(&st).await, api_token(&st, ana));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("{base}/api/devices/{}", d.id);
+        let r = http.post(&url).bearer_auth(&t).json(&json!({ "alias": "Front desk", "owner": "boss" })).send().await.unwrap();
+        assert_eq!(r.status(), 403);
+        let dev = st.db.device(&d.id).unwrap().unwrap();
+        assert_eq!((dev.alias.as_str(), dev.owner), ("", None), "nothing was saved");
+        let r = http.post(&url).bearer_auth(&t).json(&json!({ "alias": "Front desk", "group": 999 })).send().await.unwrap();
+        assert_ne!(r.status(), 200);
+        assert_eq!(st.db.device(&d.id).unwrap().unwrap().alias, "");
+        let r = http.post(&url).bearer_auth(&t).json(&json!({ "alias": "Front desk" })).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(st.db.device(&d.id).unwrap().unwrap().alias, "Front desk");
+    }
 
     /// A real HTTP round trip: an admin makes a group role over the API, and
     /// a user holding it sees exactly the users it covers.

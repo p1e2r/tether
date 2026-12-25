@@ -28,6 +28,10 @@ const PUNCH_TIME: Duration = Duration::from_secs(3);
 /// How long to wait for the other side's addresses.
 const ADDRS_TIME: Duration = Duration::from_secs(4);
 const ALPN: &[u8] = b"tether/1";
+/// The host punches toward at most this many of the controller's addresses.
+const HOST_MAX_PEERS: usize = 4;
+/// Punch packets sent in all, at most, by one side in one try.
+const MAX_PUNCHES: usize = 400;
 
 /// A UDP socket ready to punch from, and the addresses to give the other side.
 struct Prepared {
@@ -91,12 +95,14 @@ async fn punch_through(sock: &UdpSocket, peers: &[SocketAddr], tag: &[u8; 16], h
     let deadline = Instant::now() + PUNCH_TIME;
     let mut every = tokio::time::interval(Duration::from_millis(60));
     let mut buf = [0u8; 1500];
+    let mut sent = 0;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => return None,
-            _ = every.tick() => {
+            _ = every.tick(), if sent < MAX_PUNCHES => {
                 for p in peers {
                     let _ = sock.send_to(&ping, p).await;
+                    sent += 1;
                 }
             }
             r = sock.recv_from(&mut buf) => {
@@ -165,7 +171,26 @@ pub async fn controller(core: &CoreRef, session: &str) -> Option<(transport::Fra
 
 /// The host's side, while it also waits on the relay: tell the controller
 /// where this computer can be reached and accept its QUIC connection.
-pub async fn host(core: &CoreRef, to_server: &mpsc::UnboundedSender<ToServer>, session: &str) -> Option<(transport::FrameSink, transport::FrameStream)> {
+/// The controller's addresses the host punches toward: only the public
+/// address the server saw it connect from, and local network addresses
+/// (two computers behind one router), a few at most.
+fn host_peers(addrs: &[String], controller_ip: &str) -> Vec<SocketAddr> {
+    let seen: Option<IpAddr> = controller_ip.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+    let local = |ip: IpAddr| match ip {
+        IpAddr::V4(a) => a.is_private() || a.is_link_local(),
+        IpAddr::V6(a) => a.segments()[0] & 0xffc0 == 0xfe80 || a.segments()[0] & 0xfe00 == 0xfc00,
+    };
+    punch::clean_candidates(addrs)
+        .into_iter()
+        .filter(|a| {
+            let ip = a.ip().to_canonical();
+            Some(ip) == seen || local(ip)
+        })
+        .take(HOST_MAX_PEERS)
+        .collect()
+}
+
+pub async fn host(core: &CoreRef, to_server: &mpsc::UnboundedSender<ToServer>, session: &str, controller_ip: &str) -> Option<(transport::FrameSink, transport::FrameStream)> {
     let say = |addrs: Vec<String>| {
         let _ = to_server.send(ToServer::Punch { session: session.to_string(), addrs });
     };
@@ -184,7 +209,7 @@ pub async fn host(core: &CoreRef, to_server: &mpsc::UnboundedSender<ToServer>, s
         }
     };
     say(prep.addrs.clone());
-    let peers = punch::clean_candidates(&core.punch_wait(session, ADDRS_TIME).await?);
+    let peers = host_peers(&core.punch_wait(session, ADDRS_TIME).await?, controller_ip);
     if peers.is_empty() {
         return None;
     }
@@ -372,6 +397,35 @@ mod tests {
         host.write_all(b"back!").await.unwrap();
         ctl.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"back!");
+    }
+
+    #[test]
+    fn the_host_punches_only_toward_the_controller() {
+        let addrs: Vec<String> = ["203.0.113.5:4000", "198.51.100.9:53", "192.168.1.7:4000", "10.0.0.3:4001", "8.8.8.8:53", "172.20.1.1:1", "169.254.1.1:2", "10.9.9.9:3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let got: Vec<String> = host_peers(&addrs, "203.0.113.5").iter().map(|a| a.to_string()).collect();
+        assert_eq!(got, ["203.0.113.5:4000", "192.168.1.7:4000", "10.0.0.3:4001", "172.20.1.1:1"]);
+        // The server's view of the address may be IPv4 in IPv6.
+        assert_eq!(host_peers(&addrs[..2], "::ffff:203.0.113.5").len(), 1);
+        // Without the controller's address, only local ones.
+        assert!(host_peers(&addrs[..2], "").is_empty());
+    }
+
+    #[tokio::test]
+    async fn punches_stop_after_a_few() {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = sink.local_addr().unwrap();
+        let peers = vec![to; 8];
+        assert_eq!(punch_through(&a, &peers, &punch::punch_tag("x"), false).await, None);
+        let mut n = 0;
+        let mut buf = [0u8; 64];
+        while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(50), sink.recv_from(&mut buf)).await {
+            n += 1;
+        }
+        assert!(n <= MAX_PUNCHES, "{n} punch packets");
     }
 
     #[tokio::test]
